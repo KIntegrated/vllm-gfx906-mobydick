@@ -153,7 +153,19 @@ Narrowed, not yet fixed:
   for the 25 CUSTOM sliding layers and `None` for the 5 Triton layers; dynamo's
   attribute guard then runs `call_size(None, i)`. With TRITON everywhere the
   attribute is uniformly cleared, which is why that arm boots.
-- Fix direction: keep the metadata type stable and carry the per-layer
-  "apply spans" decision as a scalar the kernel reads (gemma-4's rule is
-  `use_bidirectional_attention == "vision"` ⇒ spans on sliding layers only),
-  instead of mutating the attribute mid-graph.
+- **The crash is flaky, and the compiled path does work.** Of five boots of the
+  same config, two came up and served correctly (including the full vision gate
+  in `graph` mode, logs `/local/tmp/serve_gemma4_mm4.log`,
+  `/local/tmp/mm_repro_1.log`) and three died in the profile run. Instrumenting
+  dynamo's `call_size` with a `None` guard (no behaviour change) booted 2/2 and
+  never printed a hit, so the failure is a cold-trace interleaving, not a
+  deterministic guard: treat it as a *boot-reliability* bug in the compiled mm
+  path, not a correctness bug (eager and the two successful compiled boots give
+  identical answers).
+- Best remaining hypothesis, and the fix to try next: the span tensor is
+  **rebuilt every step** (`compute_mm_prefix_range_tensor` → `async_tensor_h2d`,
+  shape `[B, R, 2]` with a batch-dependent `R`), so dynamo re-guards a
+  shape-changing tensor argument on a cold trace. Fix: keep one **persistent**
+  `[max_num_seqs, R_MAX, 2]` int32 buffer, zero it, fill the batch's spans in
+  place, and pass it with a runtime range count — a stable shape/identity across
+  steps. That also removes the per-step H2D alloc.
