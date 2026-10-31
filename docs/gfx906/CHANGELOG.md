@@ -8,6 +8,37 @@ the date an investigation began. Since 2026-09-27 open work is tracked as
 GitHub issues on `KIntegrated/vllm-gfx906-mobydick`; `ROADMAP.md` is the ordered
 index, and closing an item means recording it here and deleting its roadmap line.
 
+## 2026-10-30 (Qwen3.8-27B VL 256k serving recipe validated; DFlash2 measured slower than MTP k=3)
+
+- **New validated configuration** (`docs/gfx906/_serve_qwen38_vl_gfx906.sh`, README
+  "Validated configuration" block): TP=2, fp16, maxlen 262144, 4 seqs, bt4096,
+  util **0.82**, vision ON (`--limit-mm-per-prompt {image:4,video:1}`), packed KV
+  `auto`, prefix caching OFF. Serves text + images + 4-way concurrency + 256k
+  without a crash.
+- **The util ceiling is the multimodal/FA transient, not the decoder profile.**
+  0.92/bt8192 boots (350,092-token pool) and dies on the **first image request**
+  (FA guard: activation demand 1.58 GiB vs 0.91 GiB free); 0.87/bt8192 survives
+  vision but dies on an **8k text prefill** (268 MiB alloc). 0.82/bt4096 is clean.
+  The FA backend names the failing lever in its own boot-time advisory — read it
+  before blaming a model.
+- **Client-side numbers (TTFT + ITL; the only basis that counts here):**
+  MTP k=3 — 46.0-49.3 t/s @1k (ITL 20.3-21.7 ms), 42.9 @8k, 38.0 @32k, B=4
+  18.4/req (73.4 aggregate), TTFT 2.89/20.0/92.3 s, KV **428,871** tok (1.64x
+  @262k). DFlash2 k=7 (`syvai/Qwen3.8-27B-DFlash2-W4A16`) — 26.6-37.4 @1k, 38.8-40.7
+  @8k, 31.1 @32k, B=4 14.1/req (56.3 aggregate), KV **273,403** tok (1.04x).
+- **DFlash2 is the slower arm on 0.32.1 and is not the serving default here.**
+  It runs end-to-end (drafter on CUSTOM FA — no ROCM_ATTN fallback), but the
+  2026-10-17 `DFLASH2-GATE` record (73.2 t/s, 51.9 % accept/draft) was the 0.31
+  line at maxlen 16384 without the VL tower; reproducing it on this build is
+  **open**. It also costs ~155k tokens of KV vs MTP (drafter weights + its own
+  KV group).
+- **Measurement correction (new skill `mi50-serving-benchmarking`):** an earlier
+  round of this session reported 12-14 t/s for every arm because the decode
+  token count was taken from *streamed chunk count* — the qwen3 reasoning parser
+  coalesces several tokens into one `delta.reasoning`, so chunks undercount
+  tokens ~3x and make `t/s` look 3x slow. Count tokens from
+  `usage.completion_tokens`, and time TTFT separately from the decode window.
+
 ## 2026-10-26 (#44 recon: stock expert offload is unusable; hot-set is the only viable axis)
 
 - **Both GPUs are PCIe 4.0 x16** (16 GT/s, measured from sysfs), not x8 as #44

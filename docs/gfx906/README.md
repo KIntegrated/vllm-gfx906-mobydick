@@ -204,6 +204,8 @@ survived.
 | **cyankiwi/Muse-Glimmer-30B-AWQ-INT4** (dense hybrid: GDN + full + sliding-2048, CT W4A16) | **supported (2026-08-27; in main 2026-08-28; TP=1 + TP=2). V2-validated 2026-09-16** (TP=1, util 0.90, maxlen 8192, greedy, chat template, filler body — the first non-ngram-filler serving numbers: **27.1 t/s decode @2k / 26.7 @8k, TTFT 4.77 / 11.74 s**; V1 measures 27.6 / 26.9, i.e. V2 is at TTFT parity and −1–2 % decode, KV pool 53 k vs 68 k tokens) | TP=1 in-process: **27.90** @B=1 all-CUSTOM window FA (1.59× vs hybrid 17.54) · **20.53** @B=4 (1.23× vs 16.75). TP=2 ngram n=5 serving (repetitive filler, **100 % acceptance ceiling**): bt2048 (boot K): **114.6** @2k/256 · 112.0 @2k/512 · **79.1** @8k/256 · 79.2 @8k/512 · **57.0** @16k/256 · 56.8 @16k/512 · B=4 @2k/256: **45.3** aggregate (~11.3/req); bt4096 (boot L, post q_pad fix + M1 gather clip): **111.5** @2k/256 · **~99** @8k/256 · B=4 @2k/256: **46.7** aggregate · real-prompt checks ~11.5/req (1–4 parallel) | TP=2 prefill (prefix-cache WARM): bt2048 **542** @2k · **491** @8k · **438** @16k; bt4096 (boot L): 496.9 @8k (cold first-chunk 452.4); TP=1 in-process prefill baseline: **~240 t/s** (32k prompt pass 135–137 s, bt4096 — the TRUE TP=1 rate, re-measured on the fresh boot of 2026-08-29 after boot M's ~2×-vs-TP=2-records scare; the ~450–540 t/s figures are TP=2, prefill scales ~2× with TP; `degradation*.md` 2026-08-29 rows); TP=1 gates: pp2048 tg256, 4 samples, prefix cache off | **Working TP=2 example** (boot K, 2026-08-27): `HIP_VISIBLE_DEVICES=0,1 FLASH_ATTENTION_TRITON_AMD_ENABLE=TRUE vllm serve <snap> --served-model-name Muse-Glimmer-30B --tensor-parallel-size 2 --dtype float16 --max-model-len 131072 --max-num-seqs 4 --max-num-batched-tokens 4096 --kv-cache-memory-bytes 6442450944 --speculative-config '{"method":"dflash","model":"<Muse-Glimmer-30B-assistant snapshot>","num_speculative_tokens":7}' --compilation-config '{"cudagraph_capture_sizes":[8,16,24,32]}' --enable-auto-tool-choice --tool-call-parser muse_glimmer --reasoning-parser muse_glimmer --generation-config auto` — pool 848–904k tok (6.5–7× the 128k max), weights 12.7 GiB/GPU, graphs ~0.9 GiB; 256k ctx: add `VLLM_ALLOW_LONG_MAX_MODEL_LEN=1` (boot J, 1.36M-tok pool). First-prefill memory: boot J/K's "bt4096 OOMs the first 4096-chunk prefill" was the **per-impl q_pad bug** (52 impls × 256 MiB [num_seqs,Hq,Sq_pad,D] fp32 grown per impl on first prefill — DEVLOG-muse-glimmer.md round 4; fixed 2026-08-27, ClassVar) — **bt4096 re-validated clean on boot L** (cold 452 t/s @8k, 8.7 GiB headroom/GPU); the byte cap is still required (at util 0.82 the pool is sized from that profile — the engine logs the correction itself: 7.59 GiB fits the line, 9.02 was allocated). The filler is 100 % ngram-accepted (acceptance length 6.0) — decode numbers are a ceiling, not real-text. 52 layers (13 full + 39 sliding window-2048): sliding-window Q8 FA (window arg, both kernel copies) + direct-paged split-K + Phase C clip (direct-paged B≥2 decode dispatch; `GFX906_FA_LEGACY` orthogonal); TP=1 bench gates need an explicit 0.75 GiB KV cap + bt1024; `muse_glimmer` tool/reasoning parsers; records: `DEVLOG-muse-glimmer.md`, `degradation*.md` boot J/K |
 | **Qwen3.8-27B-AWQ-INT4** (dense) | **fully functional (TP=1 + TP=2)** | MTP k=2 TP=2 (2026-08-24 final): **59.2** @2k / 44.9 @8k / 25.2 @32k · **long-context post kv_split fix (2026-09-03): 37.95 @64k / 29.88 @96k / 25.70 @120k** · **depth default since 2026-09-11: k=3** (mixed corpus: 27.44 @64k / 24.76 @120k vs k=2 27.30/22.65 = +9.3 % @120k, tie @64k; k=4 a loss on real payloads — `DEVLOG-mtp-depth-matrix.md`) · **agentic Python-coding headline (our CAT-1 corpus, 2026-09-13): 33.3 @64k / 25.0 @120k t/s with k=3 + CAT-1 (greedy 19.8/13.2 = 1.68×/1.89×)** · greedy TP=2: 40.8/38.1/30.5/24.1 @2k/8k/32k/64k · 28.62 @4k TP=1 (record) · 104.2 (N=8, W4 on) | — | `--dtype float16` required (auto-bf16→fp16 fallback landed); **kv_split clamp fix (`a6ff64a71b`) removed the old "MTP < greedy beyond ~20k ctx" live-ctx tax — MTP k=2 now ≈2× greedy at 64k+** (pre-fix 15.95/11.19/9.18 @64k/96k/120k vs post-fix 37.95/29.88/25.70; §Long-context decode with MTP below); MTP k=2 41.41 TP=1 (record, 2026-08-23; lifecycle fix byte-identical in graph mode); N=8 needs `--gpu-memory-utilization 0.90` (64 layers, FA KV 655 KB/token); TP=2 needs the official amdgpu DKMS driver + trimmed capture `[1,2,3,4]`; 445k-token KV pool — **256k context validated** (FA gather fix 2026-08-24, `oom-256k-prefill.md` §9); non-deterministic at temp=0 (token-identity gates unusable); records: `DEVLOG-tp2-dense.md` S1–S9, `DEVLOG-masked-fa.md`, `DEVLOG-qwen38.md` |
 | ↳ **same, post-0.30.0 re-measure (TP=2, 2026-09-24)** | **MTP k=3 (current default) + `GFX906_FA_LEGACY=0` KV read** | **2k 79.1 · 64k 42.0 · 120k 40.7 t/s** (filler, prefix caching OFF, bt4096, max-seqs 4, util 0.82, capture `[4,8,12,16]`, maxlen 131072; TTFT 4.2/185.3/442.2 s) | — | PPL **10.5472** (359 tok, 0 top-20 misses) on the same build; standard `vllm bench serve` random 2048→256 **52.9 t/s** @ TPOT 18.90 ms (acceptance 59.9 %/2.80); KV pool 365,661 tok; logs `/local/tmp/bench_lc_030.log`, `/local/tmp/bench_2k_k3.log` |
+| ↳ **same, VL + 256k + 4 slots, vision ON (TP=2, 2026-10-30)** | **validated serving config** — `_serve_qwen38_vl_gfx906.sh start mtp3` | **46.0-49.3** @1k · **42.9** @8k · **38.0** @32k · **B=4 18.4/req (73.4 aggregate)** t/s — client-side ITL, ITL 20.3/23.3/26.3 ms | TTFT **2.89 / 20.0 / 92.3 s** @1k/8k/32k (~350 tok/s prefill) | KV pool **428,871** tokens (1.64× a 262,144-token request); util **0.82** + bt4096 is the ceiling (0.92/0.87 die on vision / 8k prefill — see the validated-configuration block below) |
+| ↳ same + **DFlash2 k=7** (`syvai/…-DFlash2-W4A16` drafter) | runs end-to-end, **slower than MTP k=3 on this build** | **26.6-37.4** @1k · **38.8-40.7** @8k · **31.1** @32k · **B=4 14.1/req (56.3 aggregate)** t/s — ITL 26.7-37.5/24.6-25.8/32.2 ms | TTFT 2.88 / 19.9 / 90.2 s | KV pool **273,403** tokens (drafter weights + its own KV group cost ~155k tokens vs MTP); the 2026-10-17 `DFLASH2-GATE` 73.2 t/s record was the 0.31 line at maxlen 16384 without the VL tower — like-for-like re-check is open |
 | **Qwen3.6-27B / 3.6-35B-A3B** (fp16) | **not supported** | — | — | 52/67 GB fp16 checkpoints do not fit a 32 GB card; 3.6 GGUF only used as a llama.cpp reference point |
 | small AWQ models (e.g. Qwen3.5-9B-AWQ, 0.8B) | supported | — | 590–1483 (9B, eager) | fine on ≤0.85 util; FA prefill benchmarks in top-level README |
 
@@ -483,6 +485,53 @@ export VLLM_PLUGINS=quark_online_quant
 # (DFL2-2 closed; V1 was unpinned in this file's recipe above). V1 is the
 # rollback: VLLM_USE_V2_MODEL_RUNNER=0 (Qwen4Exp needs V2 — see QSA-FN-2).
 ```
+
+### Validated configuration — Qwen3.8-27B VL, 256k, 4 seqs, vision on (2026-10-30)
+
+`_serve_qwen38_vl_gfx906.sh start [mtp3|dflash2] [port]` · `wait` · `stop`
+(TP=2, fp16, `--max-model-len 262144`, `--max-num-seqs 4`, bt 4096,
+util 0.82, packed KV `auto`, prefix caching OFF, capture `[4,8,12,16]` for
+MTP k=3 / `[8,16,24,32]` for DFlash2 k=7, `--limit-mm-per-prompt
+'{"image":4,"video":1}'`, qwen3_coder/qwen3 parsers). Both arms serve text,
+images, 4-way concurrency and 256k context without a crash.
+
+| measured client-side (512-token decodes, distinct prompts) | MTP k=3 | DFlash2 k=7 |
+|---|---|---|
+| decode @1k ctx | **46.0-49.3 t/s** (ITL 20.3-21.7 ms) | 26.6-37.4 t/s (ITL 26.7-37.5 ms) |
+| decode @8k ctx | **42.9** (23.3) | 38.8-40.7 (24.6-25.8) |
+| decode @32k ctx | **38.0** (26.3) | 31.1 (32.2) |
+| B=4 @1k, per req / aggregate | **18.4 / 73.4** | 14.1 / 56.3 |
+| TTFT @1k/8k/32k | 2.89 / 20.0 / 92.3 s | 2.88 / 19.9 / 90.2 s |
+| KV pool | **428,871 tok** (1.64x @262k) | 273,403 tok (1.04x @262k) |
+
+**Use MTP k=3 for this model; DFlash2 is the slower arm here** (its 2026-10-17
+gate record, 73.2 t/s, was the 0.31 line, maxlen 16384, no VL tower — a
+like-for-like re-check on 0.32.1 is open, `CHANGELOG.md` 2026-10-30). DFlash2
+additionally costs ~155k tokens of KV capacity (drafter weights + its own KV
+group).
+
+**The util ceiling is set by the multimodal/FA transients, not by the decoder
+profile** — at 256k max-model-len the vision path and the FA prefill buffers are
+not in the profile that sizes the pool:
+
+| util / bt | pool | what breaks |
+|---|---|---|
+| 0.92 / 8192 | 350,092 | **first image request OOMs** (FA guard: demand 1.58 GiB vs 0.91 GiB free), engine dies |
+| 0.87 / 8192 | 317,536 | vision OK, **8k text prefill OOMs** (268 MiB alloc, FA guard warned at boot) |
+| **0.82 / 4096** | **273k (dflash2) / 429k (mtp3)** | clean: vision + 8k + 32k + B=4 |
+
+After any flag change, read the FA backend's own verdict in the boot log
+(`GFX906_FA: long-context activation demand … exceeds free device memory`) —
+it names the failing lever (util / max-model-len / batch size) before the OOM
+does. Numbers above are **client-side TTFT + ITL**; the engine log's throughput
+lines are not a measurement instrument (top-level AGENTS.md).
+
+Not directly comparable to the older `2k 79.1 t/s` MTP k=3 row above: that was
+measured at maxlen 131072 without the VL tower on a filler prompt (≈2.2 tok/step
+acceptance), while this block is 256k + vision on distinct text (1.5-1.7 tok/step).
+Like-for-like at 131072/no-vision the same harness reads 48.9-59.8 t/s @1k on this
+boot, so the gap is prompt/acceptance and the 256k+vision budget, not a build
+regression.
 
 MoE (**`/data/models/QuantTrio/Qwen3.5-35B-A3B-AWQ`** — the `/local` copy is
 gone since 2026-09; a wrong path makes vLLM treat it as an HF repo id and abort
