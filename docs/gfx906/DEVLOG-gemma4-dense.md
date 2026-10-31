@@ -209,3 +209,28 @@ Answers for issue #14 (U30-3):
 Also recorded for the record: the asymmetric checkpoint reads 25.7/19.0 t/s
 against the QAT symmetric one's 26.0/19.0 at the same settings, i.e. the
 zero-point layout costs nothing on the Exllama rail.
+
+## 2026-10-31 — 31B quality rail: QAT-CT matches the AWQ reference (top-1 exact)
+
+**VERDICT:** `SHIPPED` (either checkpoint is safe; the choice is speed-neutral and
+quality-neutral on the shipped gate)
+
+**GATE:** `benchmarks/kernels/gfx906/ift_chat_gate.py`, in-process, TP=1,
+util 0.95, the model's own chat template; `BENCH_SAVE_REF` on the plain-AWQ
+checkpoint, then `BENCH_REF` on the QAT compressed-tensors checkpoint.
+
+```
+AWQ ref:   rc=0  (2 prompts recorded, top1 logprob -0.0 / confident)
+QAT check: rc=0  GATE PASS: 2 prompts match (top-1 exact, <= 0.5 nats)
+```
+
+So `google/gemma-4-31B-it-qat-w4a16-ct` and `QuantTrio/gemma-4-31B-it-AWQ`
+agree on the first token for every prompt in the shipped gate, with logprobs
+inside the 0.5-nat tolerance — on top of the earlier speed measurement (26.0 vs
+26.6 t/s TP=1, i.e. inside noise). The two rails are interchangeable at this
+gate; a wider accuracy eval (MMLU-style) is the only thing that could separate
+them and is out of scope for a serving bring-up.
+
+Incidental, recorded per protocol: the first reference run died with
+`hipErrorLaunchFailure` during load (2026-10-31 19:20 UTC), the known
+load-lottery wedge class — logged in `degradation.md`; the retry was clean.
