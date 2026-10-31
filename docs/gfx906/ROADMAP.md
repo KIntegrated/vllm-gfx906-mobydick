@@ -125,6 +125,14 @@ Evaluated, non-applicable: the MoE checkpoint has **no** zero points (symmetric)
 the dense asymmetric one must stay on Exllama — forcing the Triton WNA16 rail where
 #54965 lives measured **2.8 t/s vs 25.7** (9.2x slower). Ref: `DEVLOG-gemma4-dense.md`.
 
+### GEMMA4-31B-SCALE — prefill at length and B=4 do not scale · [#78](../../issues/78)
+
+TP=2 has the capacity (231k-token pool at maxlen 131072) but prefill falls
+383 -> 200 -> 142 -> **91 tok/s** at 3.8k/16k/31k/62k tokens (Triton attention on
+all 60 layers, no custom FA possible for hd 512) and B=4 aggregates **20.6 t/s**,
+below the 27.7 t/s single request. Port upstream **#60317** first (it targets
+exactly these shapes), then attribute B=4 per kernel.
+
 ### KVLAYOUT-2 — packed-KV `auto` gate is capacity-only · [#75](../../issues/75)
 
 `GFX906_FA_PACKED=auto` decides on predicted capacity gain alone; on
