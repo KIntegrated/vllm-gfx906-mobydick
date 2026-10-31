@@ -300,4 +300,36 @@ static __device__ __forceinline__ float gfx906_warp_reduce_max(float x) {
     return gfx906_warp_reduce_max_f32<width>(x);
 }
 
+// Multimodal-prefix (PrefixLM) spans, as upstream vLLM defines them for
+// gemma-3/gemma-4/bagel/molmo2: inside a span a query attends its keys
+// BIDIRECTIONALLY, i.e. the causal cutoff does not apply. Bounds are inclusive
+// absolute positions, laid out [sequence, r, 0]=start, [sequence, r, 1]=end;
+// degenerate spans (start >= end) are skipped, matching the Triton kernel's
+// validity test. gemma-4's sliding layers clamp the span by the window instead
+// of overriding it; that is equivalent here because the scan already starts at
+// the tile's window start (kv_start) and a span never reaches further forward
+// than its own length.
+static __device__ __forceinline__ bool gfx906_mm_span_allows(
+        const int32_t * const __restrict__ mm_ranges,
+        const int mm_max_ranges,
+        const int sequence,
+        const int q_abs_row,
+        const int k_abs) {
+    if (mm_ranges == nullptr) {
+        return false;
+    }
+    const int32_t * const base = mm_ranges + (sequence * mm_max_ranges) * 2;
+    const int lo = q_abs_row < k_abs ? q_abs_row : k_abs;
+    const int hi = q_abs_row < k_abs ? k_abs : q_abs_row;
+    #pragma unroll 1
+    for (int r = 0; r < mm_max_ranges; ++r) {
+        const int s = base[2*r + 0];
+        const int e = base[2*r + 1];
+        if (s < e && lo >= s && hi <= e) {
+            return true;
+        }
+    }
+    return false;
+}
+
 #endif

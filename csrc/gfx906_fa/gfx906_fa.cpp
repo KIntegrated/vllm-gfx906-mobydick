@@ -61,6 +61,10 @@ extern "C" hipError_t gfx906_fa_launch(
     // (mask_ptr тогда ДОЛЖЕН быть nullptr). q_abs_offset[b] = seq_len_total[b] - n_q[b].
     const int32_t * Q_ABS_OFFSET_d,
     int window,
+    // Multimodal-prefix spans [B, R, 2] int32 (PrefixLM); nullptr = none.
+    const int32_t * MM_RANGES_d,
+    int mm_max_ranges,
+    int mm_clamp_sw,
     // M1 gather-path window clip start [B] (nullptr = full scan); the K
     // buffer must contain rows [kv_start[b], seq_len[b]) (see
     // launch_gather_paged_kv_quant_persistent).
@@ -260,6 +264,9 @@ extern "C" hipError_t gfx906_fa_launch_paged(
     int32_t         mask_seq_kv_padded,
     const int32_t * Q_ABS_OFFSET_d,
     int             window,
+    const int32_t * MM_RANGES_d,
+    int             mm_max_ranges,
+    int             mm_clamp_sw,
     const int32_t * KV_START_d,
     int             tile_clip,
     int             batch,
@@ -390,6 +397,12 @@ torch::Tensor gfx906_fa_forward(
     // [kv_start[b], seq_len[b]); the backend pairs it with the
     // kv_start-aware persistent gather.
     c10::optional<torch::Tensor> kv_start = c10::nullopt,
+    // Multimodal-prefix (PrefixLM) spans: int32 [B, R, 2] absolute inclusive
+    // [start, end] bounds. Inside a span a query attends its keys
+    // bidirectionally; mm_clamp_sw keeps the sliding window in force inside
+    // the span (gemma-4 sliding layers), otherwise a span overrides it.
+    c10::optional<torch::Tensor> mm_prefix_range = c10::nullopt,
+    int64_t mm_clamp_sw = 0,
     // Explicit KV-split override (VIT-1). The shape-aware default is tuned for
     // DECODE (Sq in {1,2,4,8}), where splitting the KV scan across grid.y buys
     // parallelism cheaply; for a PREFILL-shaped bidirectional call (the Qwen
@@ -592,6 +605,22 @@ torch::Tensor gfx906_fa_forward(
         kv_start_ptr = kv_start_c.data_ptr<int32_t>();
     }
 
+    const int32_t * mm_ranges_ptr = nullptr;
+    int mm_max_ranges = 0;
+    torch::Tensor mm_ranges_c;
+    if (mm_prefix_range.has_value()) {
+        auto mr = mm_prefix_range.value();
+        TORCH_CHECK_CUDA(mr);
+        TORCH_CHECK(mr.dtype() == torch::kInt32, "mm_prefix_range must be int32");
+        TORCH_CHECK(mr.dim() == 3 && mr.size(0) == batch && mr.size(2) == 2,
+            "mm_prefix_range must be [B, R, 2]");
+        TORCH_CHECK(q_abs_offset.has_value(),
+            "mm_prefix_range requires q_abs_offset (absolute query positions)");
+        mm_ranges_c = mr.contiguous();
+        mm_ranges_ptr = mm_ranges_c.data_ptr<int32_t>();
+        mm_max_ranges = (int) mm_ranges_c.size(1);
+    }
+
     hipError_t err = gfx906_fa_launch(
         q.data_ptr<float>(),
         k_q8.data_ptr<uint8_t>(),
@@ -603,6 +632,9 @@ torch::Tensor gfx906_fa_forward(
         mask_seq_kv_padded,
         q_abs_offset_ptr,
         window,
+        mm_ranges_ptr,
+        mm_max_ranges,
+        (int) mm_clamp_sw,
         kv_start_ptr,
         tile_clip,
         batch, heads_q, heads_kv, seq_q, seq_kv, head_dim,
@@ -1252,6 +1284,9 @@ torch::Tensor gfx906_fa_forward_paged_direct(
     c10::optional<torch::Tensor> q_abs_offset = c10::nullopt,
     int64_t window = 0,
     c10::optional<torch::Tensor> kv_start = c10::nullopt,
+    // Multimodal-prefix spans (see gfx906_fa_forward).
+    c10::optional<torch::Tensor> mm_prefix_range = c10::nullopt,
+    int64_t mm_clamp_sw = 0,
     // Per-call launch-config override (P32-4/#63); nullopt keeps the default.
     // No nc2 here: this path has no GQA head packing.
     c10::optional<int64_t> tile_clip_override = c10::nullopt
@@ -1432,6 +1467,22 @@ torch::Tensor gfx906_fa_forward_paged_direct(
     }
 
     auto stream = c10::hip::getCurrentHIPStream().stream();
+    const int32_t * mm_ranges_ptr = nullptr;
+    int mm_max_ranges = 0;
+    torch::Tensor mm_ranges_c;
+    if (mm_prefix_range.has_value()) {
+        auto mr = mm_prefix_range.value();
+        TORCH_CHECK_CUDA(mr);
+        TORCH_CHECK(mr.dtype() == torch::kInt32, "mm_prefix_range must be int32");
+        TORCH_CHECK(mr.dim() == 3 && mr.size(0) == batch && mr.size(2) == 2,
+            "mm_prefix_range must be [B, R, 2]");
+        TORCH_CHECK(q_abs_offset.has_value(),
+            "mm_prefix_range requires q_abs_offset (absolute query positions)");
+        mm_ranges_c = mr.contiguous();
+        mm_ranges_ptr = mm_ranges_c.data_ptr<int32_t>();
+        mm_max_ranges = (int) mm_ranges_c.size(1);
+    }
+
     hipError_t err = gfx906_fa_launch_paged(
         q.data_ptr<float>(),
         key_cache_q8.data_ptr<uint8_t>(),
@@ -1444,6 +1495,9 @@ torch::Tensor gfx906_fa_forward_paged_direct(
         mask_seq_kv_padded,
         q_abs_offset_ptr,
         window,
+        mm_ranges_ptr,
+        mm_max_ranges,
+        (int) mm_clamp_sw,
         kv_start_ptr,
         tile_clip,
         batch, heads_q, heads_kv, seq_q, max_seq_kv, head_dim,
@@ -1481,6 +1535,8 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
           py::arg("q_abs_offset")  = c10::nullopt,
           py::arg("window")        = 0,
           py::arg("kv_start")      = c10::nullopt,
+          py::arg("mm_prefix_range") = c10::nullopt,
+          py::arg("mm_clamp_sw")   = 0,
           py::arg("kv_split")      = c10::nullopt,
           py::arg("nc2")           = c10::nullopt,
           py::arg("tile_clip")     = c10::nullopt);
@@ -1565,5 +1621,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
           py::arg("q_abs_offset") = c10::nullopt,
           py::arg("window")       = 0,
           py::arg("kv_start")     = c10::nullopt,
+          py::arg("mm_prefix_range") = c10::nullopt,
+          py::arg("mm_clamp_sw")  = 0,
           py::arg("tile_clip")    = c10::nullopt);
 }

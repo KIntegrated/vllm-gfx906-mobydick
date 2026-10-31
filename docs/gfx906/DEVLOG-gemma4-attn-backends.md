@@ -104,3 +104,43 @@ layers, coherent output, graphs captured) and win 24 % on prefill, but the
 packed/Q8 KV read path costs 9–30 % of decode on this sliding-window-dominated
 model; with the alias KV layout the arm is ≥ Triton at 2 k. VL gemma-4 cannot
 use it at all until `mm_prefix` is implemented (#73).
+
+## 2026-10-31 (later) — issue #73 option B implemented
+
+**VERDICT:** `OPEN` (works; the torch.compile path is the remaining blocker)
+
+**GATE:** kernel-vs-torch numeric test + the gemma-4 VL image prompt in eager serving.
+
+What landed (uncommitted at time of writing; see the commit for the final list):
+
+- `gfx906_mm_span_allows()` in `csrc/gfx906_fa/kernel/gfx906-common.cuh`; both live
+  kernels (`fattn-q8.cuh`, `fattn-q8-paged.cuh` — the `*_hip.cuh` copies are
+  gitignored leftovers and were not touched) take `mm_ranges` / `mm_max_ranges` /
+  `mm_clamp_sw` and apply `(causal AND window) OR in-span` with the gemma-4
+  window clamp, matching the Triton `apply_mm_prefix` rule and its **inclusive**
+  bounds.
+- Launcher + pybind (`gfx906_fa_launcher.cu`, `gfx906_fa.cpp`): `mm_prefix_range`
+  `[B, R, 2]` int32, validated, nullptr when absent.
+- Backend: `Gfx906FAMetadata.mm_prefix_range`, built from
+  `common_attn_metadata.mm_req_doc_ranges` via the upstream
+  `compute_mm_prefix_range_tensor`; `supports_mm_prefix()` → `True`; the impl
+  forwards the tensor **only when it exists** (a text-only step keeps the exact
+  call shape it had before).
+
+Gate results:
+
+| gate | result |
+|---|---|
+| kernel vs torch ref, causal-only control | rel_err 2.4e-3 (Q8 noise) |
+| kernel vs torch ref, span without clamp | rel_err 2.4e-3 |
+| span vs causal-only output delta | **26.5 %** (the span really binds) |
+| kernel vs torch ref, span + window 16 + clamp | rel_err 2.1e-3 |
+| gemma-4-26B VL, CUSTOM on 25 sliding layers, image prompt (eager) | `A red triangle, a blue circle, a green rectangle, and the number 42.` — **text-identical to the TRITON baseline**; control image negative; `Paris` unchanged |
+
+Remaining blocker (the reason the knob stays default-off): **CUSTOM + mm + torch.compile** dies during the
+profiling/dummy run with `AttributeError: 'NoneType' object has no attribute 'size'`
+from dynamo's pre-graph `call_size` inside `Gemma4Model.forward`. Eager serves
+correctly (the gates above), and text-only + CUSTOM + compile is unchanged, so
+the trigger is the mm-enabled compiled path — most likely dynamo tracing into
+`forward_paged` with an mm tensor argument. Next: make the impl's call opaque to
+dynamo (or keep mm batches out of the compiled graph) before flipping anything.

@@ -359,6 +359,10 @@ class Gfx906FAMetadata:
     # lets forward_paged skip the per-seq int(cu[...]) D2H syncs)
     use_cascade: bool = False
     common_prefix_len: int = 0
+    # Multimodal-prefix (PrefixLM) spans: int32 [B, R, 2] absolute inclusive
+    # [start, end] bounds, or None when the batch has none. Inside a span a
+    # query attends its keys bidirectionally (gemma-4 image blocks).
+    mm_prefix_range: torch.Tensor | None = None
     # Per-batch causality, taken from CommonAttentionMetadata.causal. False means a
     # bidirectional batch (a spec-decode drafter: DFlash assistants build their
     # layers with causal=False), which must not get the inline causal clip. A
@@ -377,6 +381,26 @@ _FALLBACK_HEAD_DIMS = (64, 128, 256)
 
 
 _DEBUG_SHAPES = [0]  # GFX906_FA_DEBUG_SHAPES prints the first few calls
+
+
+def _mm_prefix_range_tensor(common_attn_metadata) -> torch.Tensor | None:
+    """PrefixLM spans as the kernel's [B, R, 2] int32 tensor.
+
+    ``CommonAttentionMetadata.mm_req_doc_ranges`` is {req: [(start, end), ...]}
+    with absolute, inclusive bounds; None means no multimodal span is scheduled
+    in this step, which is the text-only fast path (the kernel then keeps its
+    causal-only mask).
+    """
+    mm_ranges = getattr(common_attn_metadata, "mm_req_doc_ranges", None)
+    if not mm_ranges:
+        return None
+    from vllm.v1.attention.backends.utils import compute_mm_prefix_range_tensor
+
+    return compute_mm_prefix_range_tensor(
+        mm_ranges,
+        common_attn_metadata.num_reqs,
+        common_attn_metadata.seq_lens.device,
+    )
 
 
 def _batch_causal(common_attn_metadata) -> bool:
@@ -616,6 +640,7 @@ class Gfx906FAMetadataBuilder(AttentionMetadataBuilder[Gfx906FAMetadata]):
             use_cascade=(common_prefix_len > 0),
             common_prefix_len=common_prefix_len,
             causal=_batch_causal(common_attn_metadata),
+            mm_prefix_range=_mm_prefix_range_tensor(common_attn_metadata),
         )
 
 
@@ -894,7 +919,7 @@ class Gfx906FABackend(AttentionBackend):
 
     @classmethod
     def supports_mm_prefix(cls) -> bool:
-        return False
+        return True
 
     @classmethod
     def supports_sink(cls) -> bool:
@@ -1961,6 +1986,20 @@ class Gfx906FAImpl(AttentionImpl):
             v_gather_buf=v_gather_buf,
             window=self.sliding_window,
             non_causal=not attn_metadata.causal,
+            # Only forwarded when the batch really has a multimodal span: a
+            # text-only step must keep the exact call shape it had before
+            # mm_prefix support (torch.compile guards the extra kwargs, and a
+            # None-valued tensor kwarg trips its size guard).
+            **(
+                {
+                    "mm_prefix_range": attn_metadata.mm_prefix_range,
+                    "mm_clamp_sw": bool(
+                        getattr(layer, "mm_prefix_clamp_sliding_window", False)
+                    ),
+                }
+                if attn_metadata.mm_prefix_range is not None
+                else {}
+            ),
         )  # [num_tokens, Hq*D] fp32
 
         if self._head_pad:

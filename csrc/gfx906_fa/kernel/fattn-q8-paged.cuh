@@ -130,6 +130,13 @@ static __device__ __forceinline__ void flash_attn_tile_q8_q8_iter_paged(
         // (tests cover both via test_forward_sliding_window* /
         // test_forward_paged_direct_sliding_window*).
         const int window,
+        // Multimodal-prefix spans (PrefixLM, e.g. gemma-4 image blocks):
+        // [B, R, 2] int32 absolute [start, end] bounds, nullptr = none.
+        // mm_clamp_sw != 0 keeps the sliding window in force inside a span
+        // (gemma-4 sliding layers); otherwise a span overrides it.
+        const int32_t * const __restrict__ mm_ranges,
+        const int mm_max_ranges,
+        const int mm_clamp_sw,
         const int sequence,
         const int col_Q_0_iter) {
     constexpr int cpy_ne = ggml_cuda_get_max_cpy_bytes() / 4;
@@ -211,8 +218,14 @@ static __device__ __forceinline__ void flash_attn_tile_q8_q8_iter_paged(
                     // num_i_KQ_iters>1 site below): overflow-free window
                     // cutoff — `q_abs_row - k_pos_abs >= window` is
                     // equivalent for all int32 window and cannot wrap.
-                    if (k_pos_abs > q_abs_row ||
-                        (window > 0 && q_abs_row - k_pos_abs >= window)) {
+                    const bool mm_window_ok =
+                        mm_clamp_sw == 0 || window <= 0 ||
+                        (q_abs_row - k_pos_abs < window);
+                    if ((k_pos_abs > q_abs_row ||
+                         (window > 0 && q_abs_row - k_pos_abs >= window)) &&
+                        !(mm_window_ok &&
+                          gfx906_mm_span_allows(mm_ranges, mm_max_ranges,
+                                                sequence, q_abs_row, k_pos_abs))) {
                         KQ_acc[jc0] = -INFINITY;
                     }
                 }
@@ -245,8 +258,14 @@ static __device__ __forceinline__ void flash_attn_tile_q8_q8_iter_paged(
                         // M3 #10 (LOCKSTEP with the num_i_KQ_iters==1 site
                         // above and fattn-q8.cuh): overflow-free window
                         // cutoff.
-                        if (k_pos_abs > q_abs_row ||
-                            (window > 0 && q_abs_row - k_pos_abs >= window)) {
+                        const bool mm_window_ok =
+                            mm_clamp_sw == 0 || window <= 0 ||
+                            (q_abs_row - k_pos_abs < window);
+                        if ((k_pos_abs > q_abs_row ||
+                             (window > 0 && q_abs_row - k_pos_abs >= window)) &&
+                            !(mm_window_ok &&
+                              gfx906_mm_span_allows(mm_ranges, mm_max_ranges,
+                                                    sequence, q_abs_row, k_pos_abs))) {
                             KQ_acc[(i_KQ_0/(np*warp_size))*cpw + jc0] = -INFINITY;
                         }
                     }
@@ -423,6 +442,13 @@ static __global__ void flash_attn_tile_q8_paged(
         const int  * __restrict__ KV_max,
         const int32_t * __restrict__ q_abs_offset,
         const int window,
+        // Multimodal-prefix spans (PrefixLM, e.g. gemma-4 image blocks):
+        // [B, R, 2] int32 absolute [start, end] bounds, nullptr = none.
+        // mm_clamp_sw != 0 keeps the sliding window in force inside a span
+        // (gemma-4 sliding layers); otherwise a span overrides it.
+        const int32_t * const __restrict__ mm_ranges,
+        const int mm_max_ranges,
+        const int mm_clamp_sw,
         // Per-row KV scan start (sliding-window clip, phase C): the k-loop
         // walks [k0_base, k_VKQ_max) instead of [0, k_VKQ_max). Bit-identical
         // to scanning [0, k0_base) when k0_base >= q_abs_row - window + 1
@@ -620,7 +646,7 @@ static __global__ void flash_attn_tile_q8_paged(
             flash_attn_tile_q8_q8_iter_paged<warp_size, nwarps, ncols1, ncols2, DKQ, DV, nbatch_fa, nbatch_K, use_logit_softcap, oob_check>
                 (Q_values, Q_scales, paged_K, paged_V, maskh, logit_softcap, slope, KQ, K_values, K_scales, KV_tmp,
                 stride_mask, KQ_max, KQ_sum, VKQ, k_VKQ_0, k_VKQ_max,
-                q_abs_offset, window, sequence, col_Q_0);
+                q_abs_offset, window, mm_ranges, mm_max_ranges, mm_clamp_sw, sequence, col_Q_0);
             k_VKQ_0 += gridDim.y*nbatch_fa;
         }
         if (k_VKQ_0 < k_VKQ_max) {
@@ -628,7 +654,7 @@ static __global__ void flash_attn_tile_q8_paged(
             flash_attn_tile_q8_q8_iter_paged<warp_size, nwarps, ncols1, ncols2, DKQ, DV, nbatch_fa, nbatch_K, use_logit_softcap, oob_check>
                 (Q_values, Q_scales, paged_K, paged_V, maskh, logit_softcap, slope, KQ, K_values, K_scales, KV_tmp,
                 stride_mask, KQ_max, KQ_sum, VKQ, k_VKQ_0, k_VKQ_max,
-                q_abs_offset, window, sequence, col_Q_0);
+                q_abs_offset, window, mm_ranges, mm_max_ranges, mm_clamp_sw, sequence, col_Q_0);
         }
     } else {
         for (int k_VKQ_0 = k0_base + blockIdx.y*nbatch_fa; k_VKQ_0 < k_VKQ_max; k_VKQ_0 += gridDim.y*nbatch_fa) {
@@ -638,13 +664,13 @@ static __global__ void flash_attn_tile_q8_paged(
                 flash_attn_tile_q8_q8_iter_paged<warp_size, nwarps, ncols1, ncols2, DKQ, DV, nbatch_fa, nbatch_K, use_logit_softcap, oob_check>
                     (Q_values, Q_scales, paged_K, paged_V, maskh, logit_softcap, slope, KQ, K_values, K_scales, KV_tmp,
                     stride_mask, KQ_max, KQ_sum, VKQ, k_VKQ_0, k_VKQ_max,
-                    q_abs_offset, window, sequence, col_Q_0);
+                    q_abs_offset, window, mm_ranges, mm_max_ranges, mm_clamp_sw, sequence, col_Q_0);
             } else {
                 constexpr bool oob_check = false;
                 flash_attn_tile_q8_q8_iter_paged<warp_size, nwarps, ncols1, ncols2, DKQ, DV, nbatch_fa, nbatch_K, use_logit_softcap, oob_check>
                     (Q_values, Q_scales, paged_K, paged_V, maskh, logit_softcap, slope, KQ, K_values, K_scales, KV_tmp,
                     stride_mask, KQ_max, KQ_sum, VKQ, k_VKQ_0, k_VKQ_max,
-                    q_abs_offset, window, sequence, col_Q_0);
+                    q_abs_offset, window, mm_ranges, mm_max_ranges, mm_clamp_sw, sequence, col_Q_0);
             }
         }
     }

@@ -399,6 +399,11 @@ def forward_paged(
     k_gather_buf: torch.Tensor | None = None,  # [B,Hkv,Sk_pad,bytes_per_row] uint8
     v_gather_buf: torch.Tensor | None = None,  # [B,Hkv,Sk_pad,D]             fp16
     window: int = 0,  # sliding-window size in tokens (0 = off)
+    # Multimodal-prefix (PrefixLM) spans, int32 [B, R, 2] absolute inclusive
+    # bounds from the builder; None = no span in this batch (today's path).
+    mm_prefix_range: torch.Tensor | None = None,
+    # Keep the sliding window in force inside a span (gemma-4 sliding layers).
+    mm_clamp_sw: bool = False,
     non_causal: bool = False,  # bidirectional batch (spec-decode drafter)
     cu_seqlens_q_host: torch.Tensor | None = None,  # [B+1] CPU int — avoids
     # the per-seq int(cu[...]) D2H syncs in the variable-Q branches (M3).
@@ -609,6 +614,8 @@ def forward_paged(
                 q_abs_offset_tensor,      # inline causal
                 window=kv_window,
                 kv_start=kv_start_tensor,
+                mm_prefix_range=mm_prefix_range,
+                mm_clamp_sw=1 if mm_clamp_sw else 0,
             )
             if _DBG:
                 torch.cuda.synchronize()
@@ -992,6 +999,8 @@ def forward_paged(
             q_abs_offset=q_abs_offset_tensor,
             window=window,
             kv_start=kv_start_tensor,
+            mm_prefix_range=mm_prefix_range,
+            mm_clamp_sw=1 if mm_clamp_sw else 0,
             nc2=_cfg.nc2,
             tile_clip=1 if _cfg.clip else 0,
         )
