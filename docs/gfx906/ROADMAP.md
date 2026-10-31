@@ -216,6 +216,14 @@ KV re-read elimination across q-tiles (~6–9 %), online-softmax rescale batchin
 (~2.5–4 %), and the PPL-gated M6 Q4-KV bet, plus four housekeeping items.
 Ref: `DEVLOG-fa-verify-sq8.md`, `DEVLOG-fa-kernel-batches.md`.
 
+### GEMMA4-MOE — remaining MoE levers for gemma-4 · [#77](../../issues/77)
+
+The 26B-A4B decode step is ~50 % MoE (measured 2026-10-31, `DEVLOG-gemma4-moe.md`).
+Ranked: the **v2 M=1 tile for gemm1** (the kernel's `output_topk == 0` epilogue
+already exists, only the dispatch gate blocks it), a **2-wave x NPT=2** sweep for
+K=704 (the plain 2-wave variant measured -2.6 %), then C5 (#21) / C7 (#29) /
+routing attribution.
+
 ### C7 — persistent/cooperative MoE block · [#29](../../issues/29)
 
 Verify HIP cooperative-launch support and resident-grid capacity on Vega 20
