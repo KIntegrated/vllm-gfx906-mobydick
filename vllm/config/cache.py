@@ -184,19 +184,6 @@ class CacheConfig:
     Overridden by the GFX906_FA_PACKED env var (1/0), which is a debug escape
     hatch.
     """
-    gfx906_fa_legacy: Literal["auto", "off", "on"] = "auto"
-    """gfx906 custom FA only: KV *read* path (independent of the cell layout).
-
-    "off" reads K through the Q8 side view (KVLAYOUT-1: -15.5 %/-19.1 % ms/step
-    with MTP k=3 at 64k/120k, acceptance unchanged, hence the global default).
-    "on" is the validated rollback: the inline-quant fp16 read path, ~6 % faster
-    for B=1 greedy decode and 30 % faster for a *window-dominated* model, where
-    every layer's scan is bounded and the Q8 read path has nothing to amortise.
-    "auto" selects "on" for such models (>= 50 % of layers sliding over
-    <= 2048 tokens, e.g. gemma-4) and "off" otherwise. Overridden by the
-    GFX906_FA_LEGACY env var (1/0). Packed cells require the "off" path, so
-    "on" also implies the alias layout.
-    """
     mamba_page_size_padded: int | None = None
     """ Optional override for mamba page size; used by hybrid mamba/attention
     models to ensure exact alignment with attention page size."""

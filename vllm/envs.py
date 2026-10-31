@@ -1545,7 +1545,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # CUSTOM FA, full hd512 -> selector fallback) instead of the model config
     # forcing TRITON_ATTN for the whole model
     "VLLM_GFX906_GEMMA4_MIXED_ATTN": lambda: (
-        os.environ.get("VLLM_GFX906_GEMMA4_MIXED_ATTN", "1") == "1"
+        os.environ.get("VLLM_GFX906_GEMMA4_MIXED_ATTN", "0") == "1"
     ),
     # int8 GEMV rows/thread (C++ reader)
     "VLLM_GFX906_GEMV_I8_RPT": lambda: os.getenv("VLLM_GFX906_GEMV_I8_RPT"),

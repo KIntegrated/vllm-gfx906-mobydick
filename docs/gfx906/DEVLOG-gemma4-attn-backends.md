@@ -216,3 +216,30 @@ compilation mode from the default `VLLM_COMPILE` to `DYNAMO_TRACE_ONCE`
 (single dynamo trace, no guard re-evaluation). Text-only deployments keep the
 default. Observed since: **5/5 boots OK** (5 sequential mode-2 boots, each passing
 the vision gate in graph mode).
+
+## 2026-10-31 (regression check) — the new KV policy does not touch the flagship
+
+**VERDICT:** `NEUTRAL` (no change; the recorded band is stale for this build line)
+
+**GATE:** `docs/gfx906/_bench_gfx906.py`, Qwen3.5-35B-A3B-AWQ, pp2048/tg256,
+graph mode, util 0.95, `BENCH_MAX_SEQS=32`, default (V2) runner, 3-4 samples.
+
+The #75 change (window-aware KV layout + per-layer attention default) only fires
+on models whose config is window-dominated, so Qwen3.5-35B (DeltaNet + full
+attention, no sliding layers) must be untouched. Measured A/B on the same build
+lineage, same boot state:
+
+| tree | samples (t/s) | mean |
+|---|---|---|
+| pre-change (`dd47531e3a` reverted, Python only) | 61.757 / 61.537 / 61.646 | 61.65 |
+| **current (with #75 + knob default)** | 62.143 / 62.165 / 62.097 | 62.14 |
+
+So the policy costs nothing here (+0.8 %, inside the process-to-process spread),
+and the layout log confirms the mechanism: `packed KV layout enabled`, no
+window rule, no read-path override.
+
+**The 65.9-67.0 band in `AGENTS.md`/`README.md` is not reachable on this build:**
+the current tree reads ~62 with the *same instrument and flags* both with and
+without today's changes, so it is a 0.28-lineage record, not a regression.
+`VLLM_USE_V2_MODEL_RUNNER=0` is not a valid control any more (the V1 runner is
+removed upstream in 0.32.0): pinning it dies in a dynamo compiler error.

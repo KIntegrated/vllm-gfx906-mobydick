@@ -152,30 +152,6 @@ def set_packed_config_mode(mode: str) -> None:
     _PACKED_CONFIG_MODE = mode
 
 
-# Value of CacheConfig.gfx906_fa_legacy, published by the platform's config path
-# (the backend has no vllm_config access at spec/forward time). "off" = Q8
-# side-view read path (default), "on" = inline-quant fp16 read path.
-_LEGACY_CONFIG_MODE: str = "off"
-
-
-def set_legacy_config_mode(mode: str) -> None:
-    """Publish CacheConfig.gfx906_fa_legacy to the backend (platform config path)."""
-    global _LEGACY_CONFIG_MODE
-    if mode not in ("auto", "off", "on"):
-        raise ValueError(f"gfx906_fa_legacy must be auto/off/on, got {mode!r}")
-    _LEGACY_CONFIG_MODE = mode
-
-
-def get_legacy_config_mode() -> str:
-    """Current 'on' / 'off' read-path resolution (env var wins over the config)."""
-    return "on" if _resolve_legacy_mode() else "off"
-
-
-def get_packed_config_mode() -> str:
-    """Current 'on' / 'off' / 'auto' resolution (env var wins over the config)."""
-    return _packed_choice()
-
-
 def _packed_choice() -> str:
     """'on' / 'off' / 'auto': the env var wins, then the cache config field."""
     value = _os.environ.get(_PACKED_ENV)
@@ -531,10 +507,7 @@ def _resolve_legacy_mode() -> bool:
     ``GFX906_FA_LEGACY_ALLOW_UNVERIFIED`` is obsolete and ignored.
     See docs/gfx906/DEVLOG-fa-legacy0-b1-decode.md (ROADMAP KVLAYOUT-1).
     """
-    value = _os.environ.get("GFX906_FA_LEGACY")
-    if value is not None:
-        return value == "1"
-    return _LEGACY_CONFIG_MODE == "on"
+    return _os.environ.get("GFX906_FA_LEGACY", "0") == "1"
 
 
 class Gfx906FAMetadataBuilder(AttentionMetadataBuilder[Gfx906FAMetadata]):
@@ -1205,11 +1178,13 @@ class Gfx906FAImpl(AttentionImpl):
         # bytes ARE the K store - so the LEGACY inline-quantize path cannot
         # be used there. Bind it at this single assignment site instead of
         # inside the A5 state block, which this line would overwrite.
-        # Resolved lazily (see _use_legacy_read): the platform publishes the
-        # config-level read-path decision in the *worker* after the model is
-        # built, so resolving here would always see the "off" default. One
-        # assignment site, first use wins (car #6).
-        self._legacy: bool | None = None
+        self._legacy = _resolve_legacy_mode() and not getattr(
+            self, "_packed", False)
+        if self._legacy and getattr(self, "_packed", False):
+            logger.warning(
+                "GFX906_FA_PACKED=1 overrides GFX906_FA_LEGACY=1: the "
+                "packed layout has no fp16 K half, the Q8 side view "
+                "IS the K store.")
 
         # ------------------------------------------------------------------
         # q_pad buffers for forward_paged are CLASS-level (see the
@@ -1850,24 +1825,6 @@ class Gfx906FAImpl(AttentionImpl):
         # count - never on the data.
         _packed_v_scatter(value, v_view, sm)
 
-    def _use_legacy_read(self) -> bool:
-        """Inline-quant fp16 KV read path (KVLAYOUT-1 rollback / KVLAYOUT-2 auto).
-
-        Resolved on first use because the platform publishes the decision in the
-        worker after model construction; env GFX906_FA_LEGACY still wins.
-        """
-        legacy = self._legacy
-        if legacy is None:
-            legacy = _resolve_legacy_mode() and not getattr(
-                self, "_packed", False)
-            if legacy and getattr(self, "_packed", False):
-                logger.warning(
-                    "GFX906_FA_PACKED=1 overrides GFX906_FA_LEGACY=1: the "
-                    "packed layout has no fp16 K half, the Q8 side view "
-                    "IS the K store.")
-            self._legacy = legacy
-        return legacy
-
     def _use_packed_views(self, kv_cache: torch.Tensor) -> bool:
         """Whether THIS pool needs the packed split; decided from geometry.
 
@@ -1951,7 +1908,7 @@ class Gfx906FAImpl(AttentionImpl):
         # page. The Q8 bytes are NEVER read for a slot whose fp16 K has
         # not been written in this same call or an earlier one (attention
         # seq_lens only cover written slots).
-        if not self._use_legacy_read():
+        if not self._legacy:
             self._ensure_q8_sidebuffer(key_cache)
             from vllm import _gfx906_fa_C as gfx906_fa
 
@@ -2061,9 +2018,7 @@ class Gfx906FAImpl(AttentionImpl):
             max_seqlen_q=attn_metadata.max_query_len,
             max_seqlen_k=attn_metadata.max_seq_len,
             scale=self.scale,
-            key_cache_q8=(
-                self._k_cache_q8 if not self._use_legacy_read() else None
-            ),
+            key_cache_q8=self._k_cache_q8 if not self._legacy else None,
             q_pad_buf=self._q_pad_buf,
             q_pad_decode_buf=self._q_pad_decode_buf,
             k_gather_buf=k_gather_buf,

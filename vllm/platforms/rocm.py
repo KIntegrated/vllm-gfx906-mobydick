@@ -1383,36 +1383,6 @@ class RocmPlatform(Platform):
         on_req = -(-max_model_len // on_bs)
         return (off_page * off_req) / (on_page * on_req) - 1.0
 
-    # A window of this size (or smaller) bounds every scan in that layer, so the
-    # packed cell's Q8 read path can never amortise a long KV walk. Measured on
-    # gemma-4-26B-A4B (25/30 layers window 1024): packed costs 30 % of
-    # short-context decode and ~9 % at 2 k versus the alias layout, while the
-    # capacity gate still chose packed. KVLAYOUT-2 / issue #75.
-    _GFX906_PACKED_MAX_WINDOW = 2048
-    _GFX906_PACKED_MAX_SLIDING_FRACTION = 0.5
-
-    @classmethod
-    def _gfx906_window_dominated(cls, model_config) -> tuple[bool, str]:
-        """True when most attention layers are window-bounded (packed can't pay)."""
-        text_config = getattr(model_config, "hf_text_config", None)
-        layer_types = getattr(text_config, "layer_types", None) or []
-        window = getattr(text_config, "sliding_window", None)
-        if not layer_types or not window:
-            return False, ""
-        sliding = sum(
-            1 for lt in layer_types if isinstance(lt, str) and "sliding" in lt
-        )
-        fraction = sliding / len(layer_types)
-        if (
-            fraction >= cls._GFX906_PACKED_MAX_SLIDING_FRACTION
-            and int(window) <= cls._GFX906_PACKED_MAX_WINDOW
-        ):
-            return True, (
-                f"{sliding}/{len(layer_types)} layers slide over {int(window)} "
-                "tokens"
-            )
-        return False, ""
-
     @classmethod
     def _gfx906_publish_packed_mode(cls, vllm_config: "VllmConfig") -> None:
         """Publish CacheConfig.gfx906_fa_packed to the gfx906 FA backend.
@@ -1451,29 +1421,11 @@ class RocmPlatform(Platform):
             )
         if cache_config is not None and on_gfx906():
             try:
-                from vllm.gfx906_fa.gfx906_fa_backend import (
-                    set_legacy_config_mode,
-                    set_packed_config_mode,
-                )
+                from vllm.gfx906_fa.gfx906_fa_backend import set_packed_config_mode
             except Exception:  # noqa: BLE001 - the custom FA may not be present
                 pass
             else:
                 mode = getattr(cache_config, "gfx906_fa_packed", "off")
-                window_dominated, window_why = (
-                    cls._gfx906_window_dominated(model_config)
-                    if model_config is not None
-                    else (False, "")
-                )
-                if mode == "auto" and window_dominated:
-                    logger.info_once(
-                        "gfx906 FA: packed KV layout left off under "
-                        "gfx906_fa_packed=auto: %s, so every scan in those "
-                        "layers is window-bounded and the Q8 read path has "
-                        "nothing to amortise (measured 9-30 %% decode loss). "
-                        "Pass gfx906_fa_packed=on to force it.",
-                        window_why,
-                    )
-                    mode = "off"
                 if (
                     mode == "auto"
                     and model_config is not None
@@ -1519,32 +1471,6 @@ class RocmPlatform(Platform):
                                 on_geom[0],
                             )
                 set_packed_config_mode(mode)
-
-                # KV read path (KVLAYOUT-2 / #75). A window-dominated model wants
-                # the inline-quant fp16 read: with every layer's scan bounded, the
-                # Q8 side-view read costs 9-30 % of decode. That path requires the
-                # alias cell, so the two decisions are published together.
-                legacy_mode = getattr(cache_config, "gfx906_fa_legacy", "auto")
-                if legacy_mode == "auto":
-                    if window_dominated:
-                        logger.info_once(
-                            "gfx906 FA: gfx906_fa_legacy=auto -> inline-quant "
-                            "read path: %s, so the Q8 side-view read cannot "
-                            "amortise (measured 30 %% of short-context decode). "
-                            "Pass gfx906_fa_legacy=off to force the Q8 path.",
-                            window_why,
-                        )
-                        legacy_mode = "on"
-                    else:
-                        legacy_mode = "off"
-                if legacy_mode == "on" and mode == "on":
-                    logger.warning_once(
-                        "gfx906 FA: gfx906_fa_legacy=on needs the alias KV cell; "
-                        "overriding gfx906_fa_packed=on to keep the boot legal."
-                    )
-                    mode = "off"
-                    set_packed_config_mode(mode)
-                set_legacy_config_mode(legacy_mode)
 
     @classmethod
     def update_block_size_for_backend(cls, vllm_config: "VllmConfig") -> None:
