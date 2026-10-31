@@ -351,3 +351,45 @@ block, and the Triton routing kernel.
 Caveat recorded with the numbers: short-context decode varies **+-10 % per
 process** on this box (the same default arm measured 85.0 and 94.4 t/s in two
 boots), so anything below ~10 % needs interleaved, repeated boots to be believed.
+
+### MoE knobs swept on the live stack (interleaved) — both inert, and the real gate is now named
+
+**GATE:** `vllm serve` (fork defaults), 6 boots interleaved A,B,C,A,B,C
+(default / `VLLM_GFX906_MOE_NPT=2` / `VLLM_GFX906_MOE_M1=0`), 256-token decode at
+~40-token context, client-side ITL. Boots 16:43-17:03. Canary before the run:
+**38.8 t/s** (healthy band 40-47, degraded <25) -> host not degraded.
+
+| arm | rep 1 | rep 2 | mean |
+|---|---|---|---|
+| default (`GFX906_HIP` WNA16, legacy `<1,4>` M=1 tile) | 94.2 | 94.6 | **94.4 t/s** |
+| `VLLM_GFX906_MOE_NPT=2` | 94.6 | 94.4 | 94.5 t/s |
+| `VLLM_GFX906_MOE_M1=0` | 94.2 | 94.1 | 94.15 t/s |
+
+Spread **+-0.25 t/s (0.3 %)** across 6 boots, so both knobs are inert for this
+model, exactly as the code predicts:
+
+- `VLLM_GFX906_MOE_BM` only pins the **mid bucket** (32 < em <= 512); gemma-4
+  decode is `em = M*topk = 8` -> BM=1, so the knob cannot apply.
+- The M=1 **v2** tile (the 26.8 -> 22.3 us/call win on Qwen) is shape-gated on
+  `size_k % 256 == 0 && size_k <= 2048 && (size_k/groups) % 32 == 0`. gemma-4's
+  two MoE calls are **gemm1 K=2816** (256-aligned, but **> 2048**) and **gemm2
+  K=704** (`704/8 = 88`, not 32-aligned) — **both fail**, so this model runs the
+  legacy tile on every MoE call and `VLLM_GFX906_MOE_M1` has nothing to switch.
+- `VLLM_GFX906_MOE_NPT` re-tiles columns/thread at BM>=8 (prefill); at BM=1 it is
+  a no-op, consistent with the 0.3 % arm spread.
+
+Priority for any future MoE work on gemma-4 (in order):
+1. **v2 M=1 tile for K=704** — needs a k-slice of 32 elements (K/32 = 22,
+   group 32 -> aligned) instead of the current 8-wave/32-element layout; this is
+   the gemm2 call that Qwen won 17 % on.
+2. **v2 M=1 tile for gemm1 K=2816** — already 256-aligned; the blocker is only
+   the `size_k <= 2048` cap (an 11 x 256 ksplit would fit the alignment math).
+3. `C5` shared-expert chain fusion and `C7` persistent block, unchanged.
+
+**Measurement-hygiene correction recorded with this run:** the earlier single-boot
+85.0 t/s reading (same flags) was a cold-boot outlier. Under the interleaved
+protocol the same default arm reads **94.1-94.6** across four boots, i.e. the
+per-process spread here is ~0.3 %, not +-10 %. That also retires the earlier
+"mixed backends cost 10 % at short context" claim: the fork default is at
+**parity with all-`TRITON_ATTN` (94.4 vs 94.8)** at short context and at 2 k
+(67.0 vs 67.4), with the +24 % prefill win intact.
