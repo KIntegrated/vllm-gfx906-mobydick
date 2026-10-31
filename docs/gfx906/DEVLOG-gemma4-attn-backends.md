@@ -139,8 +139,21 @@ Gate results:
 
 Remaining blocker (the reason the knob stays default-off): **CUSTOM + mm + torch.compile** dies during the
 profiling/dummy run with `AttributeError: 'NoneType' object has no attribute 'size'`
-from dynamo's pre-graph `call_size` inside `Gemma4Model.forward`. Eager serves
-correctly (the gates above), and text-only + CUSTOM + compile is unchanged, so
-the trigger is the mm-enabled compiled path — most likely dynamo tracing into
-`forward_paged` with an mm tensor argument. Next: make the impl's call opaque to
-dynamo (or keep mm batches out of the compiled graph) before flipping anything.
+from dynamo's pre-graph `call_size` inside `Gemma4Model.forward`.
+
+Narrowed, not yet fixed:
+
+- Eager is correct (the gates above), and text-only + CUSTOM + compile is unchanged,
+  so the trigger is the mm-enabled compiled path.
+- Making our Python call opaque (`@torch._dynamo.disable` around the mm branch of
+  `forward_paged`) did **not** help — dynamo was not tracing that call.
+- Most likely mechanism: `Gemma4MultimodalModel._clear_mm_prefix_for_full_attn_layers()`
+  sets `metadata.mm_prefix_range = None` **for the full-attention layers only**, so
+  inside one compiled backbone graph the very same metadata attribute is a Tensor
+  for the 25 CUSTOM sliding layers and `None` for the 5 Triton layers; dynamo's
+  attribute guard then runs `call_size(None, i)`. With TRITON everywhere the
+  attribute is uniformly cleared, which is why that arm boots.
+- Fix direction: keep the metadata type stable and carry the per-layer
+  "apply spans" decision as a scalar the kernel reads (gemma-4's rule is
+  `use_bidirectional_attention == "vision"` ⇒ spans on sliding layers only),
+  instead of mutating the attribute mid-graph.
