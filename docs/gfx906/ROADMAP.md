@@ -119,17 +119,11 @@ locally — then attribute the indexer's share of a 64k decode step (ms/step,
 mclk 1000) and decide whether a 48 KiB single-pass variant pays. Ref:
 `DEVLOG-u30-2-persistent-topk.md`.
 
-### U30-3 — W4A16 packed zero-points for Gemma-4 AWQ · [#14](../../issues/14)
+### ~~U30-3 — W4A16 packed zero-points for Gemma-4 AWQ~~ · [#14](../../issues/14) · CLOSED 2026-10-31
 
-**Layout confirmed 2026-10-31** (`DEVLOG-gemma4-dense.md`): the served **MoE**
-checkpoint (`cyankiwi/gemma-4-26B-A4B-it-AWQ-4bit`) is symmetric, no zero
-points — upstream #54965 (already merged in-tree, `dc2e8f1157`) is therefore
-inert for it, and the fork's no-zp expert kernel serves it. The **dense** arms
-are the opposite: `QuantTrio/gemma-4-31B-it-AWQ` is asymmetric with stored int8
-zero points and `google/gemma-4-31B-it-qat-w4a16-ct` is symmetric no-zp; both
-load and serve (26.6 / 26.0 t/s), so what remains is deciding whether forcing
-the *Triton* WNA16 arm (where #54965 applies) beats the Exllama `q_gemm` arm on
-the asymmetric checkpoint — the only path on which the upstream rail can pay.
+Evaluated, non-applicable: the MoE checkpoint has **no** zero points (symmetric), and
+the dense asymmetric one must stay on Exllama — forcing the Triton WNA16 rail where
+#54965 lives measured **2.8 t/s vs 25.7** (9.2x slower). Ref: `DEVLOG-gemma4-dense.md`.
 
 ### KVLAYOUT-2 — packed-KV `auto` gate is capacity-only · [#75](../../issues/75)
 
