@@ -162,10 +162,18 @@ Narrowed, not yet fixed:
   deterministic guard: treat it as a *boot-reliability* bug in the compiled mm
   path, not a correctness bug (eager and the two successful compiled boots give
   identical answers).
-- Best remaining hypothesis, and the fix to try next: the span tensor is
-  **rebuilt every step** (`compute_mm_prefix_range_tensor` → `async_tensor_h2d`,
-  shape `[B, R, 2]` with a batch-dependent `R`), so dynamo re-guards a
-  shape-changing tensor argument on a cold trace. Fix: keep one **persistent**
-  `[max_num_seqs, R_MAX, 2]` int32 buffer, zero it, fill the batch's spans in
-  place, and pass it with a runtime range count — a stable shape/identity across
-  steps. That also removes the per-step H2D alloc.
+- ~~Shape-churning span tensor~~ **falsified**: a persistent
+  `[max_num_seqs, 8, 2]` int32 buffer filled in place (and the matching C++
+  `size(0) >= batch` validation) still failed 1/1. Kept anyway — it removes the
+  per-step `async_tensor_h2d` allocation, and the eager arm with it passes the
+  vision gate unchanged.
+- ~~dynamo tracing our Python~~ **falsified**: ROCm sets
+  `opaque_attention_op() = True` (`use_direct_call = False`), so the impl runs
+  inside the opaque op; a `@torch._dynamo.disable` wrapper on the mm branch
+  changed nothing. `TORCHDYNAMO_SUPPRESS_ERRORS=1` does not rescue the boot
+  either.
+- Boot-rate attribution today (same flags, knob the only difference):
+  **TRITON + mm 2/2 OK**, **CUSTOM + mm 2/5 OK**, CUSTOM text-only 3/3 OK,
+  CUSTOM + mm + `--enforce-eager` 1/1 OK (vision gate passed). Tracked as
+  issue **#74** with the next diagnostic steps (dynamo trace logging to name the
+  offending `.size(i)`).

@@ -383,24 +383,23 @@ _FALLBACK_HEAD_DIMS = (64, 128, 256)
 _DEBUG_SHAPES = [0]  # GFX906_FA_DEBUG_SHAPES prints the first few calls
 
 
-def _mm_prefix_range_tensor(common_attn_metadata) -> torch.Tensor | None:
-    """PrefixLM spans as the kernel's [B, R, 2] int32 tensor.
+# Multimodal-prefix spans: one persistent [max_num_seqs, R, 2] int32 buffer per
+# builder, filled in place. A per-step `async_tensor_h2d` rebuild gives the
+# compiled graph a shape/identity-varying tensor argument, which is what the
+# cold-trace crash in issue #73 latched onto; a stable buffer keeps the guards
+# quiescent (and removes the per-step allocation).
+_MM_MAX_RANGES = 8
 
-    ``CommonAttentionMetadata.mm_req_doc_ranges`` is {req: [(start, end), ...]}
-    with absolute, inclusive bounds; None means no multimodal span is scheduled
-    in this step, which is the text-only fast path (the kernel then keeps its
-    causal-only mask).
-    """
-    mm_ranges = getattr(common_attn_metadata, "mm_req_doc_ranges", None)
-    if not mm_ranges:
-        return None
-    from vllm.v1.attention.backends.utils import compute_mm_prefix_range_tensor
 
-    return compute_mm_prefix_range_tensor(
-        mm_ranges,
-        common_attn_metadata.num_reqs,
-        common_attn_metadata.seq_lens.device,
-    )
+def _fill_mm_prefix_buffer(buf: torch.Tensor, mm_ranges: dict, num_reqs: int) -> None:
+    """Overwrite ``buf[:num_reqs]`` with this step's spans; unused rows stay (0, 0)."""
+    rows = [[(0, 0)] * _MM_MAX_RANGES for _ in range(num_reqs)]
+    for req, spans in mm_ranges.items():
+        if req >= num_reqs:
+            continue
+        for k, (start, end) in enumerate(spans[:_MM_MAX_RANGES]):
+            rows[req][k] = (int(start), int(end))
+    buf[:num_reqs].copy_(torch.tensor(rows, dtype=torch.int32, device=buf.device))
 
 
 def _batch_causal(common_attn_metadata) -> bool:
@@ -576,6 +575,9 @@ class Gfx906FAMetadataBuilder(AttentionMetadataBuilder[Gfx906FAMetadata]):
     ):
         super().__init__(kv_cache_spec, layer_names, vllm_config, device)
         self.block_size = kv_cache_spec.block_size
+        # Persistent PrefixLM span buffer (see _MM_MAX_RANGES).
+        self._mm_buf: torch.Tensor | None = None
+        self._mm_warned_ranges = False
         # A3 (revived 2026-09-14 on the V2 bring-up branch): opt in to the
         # upstream fused-draft protocol, whose only consumer is V2's
         # `_generate_fused_drafts` loop. It builds the draft metadata ONCE per
@@ -620,6 +622,43 @@ class Gfx906FAMetadataBuilder(AttentionMetadataBuilder[Gfx906FAMetadata]):
         # get_cudagraph_support (M2).
         return self.build(0, common_attn_metadata)
 
+    def _mm_prefix_range(
+        self, common_attn_metadata: CommonAttentionMetadata
+    ) -> torch.Tensor | None:
+        """This step's PrefixLM spans, or None when the batch has none.
+
+        ``mm_req_doc_ranges`` is {req: [(start, end), ...]} with absolute,
+        inclusive bounds. Filled into a persistent [max_num_seqs, R, 2] buffer so
+        the tensor handed to the kernel has a stable shape and identity across
+        steps.
+        """
+        mm_ranges = getattr(common_attn_metadata, "mm_req_doc_ranges", None)
+        if not mm_ranges:
+            return None
+        num_reqs = common_attn_metadata.num_reqs
+        max_spans = max(len(v) for v in mm_ranges.values())
+        if max_spans > _MM_MAX_RANGES:
+            if not self._mm_warned_ranges:
+                self._mm_warned_ranges = True
+                logger.warning_once(
+                    "gfx906 FA: batch needs %d multimodal spans but only %d are "
+                    "served; extra spans are ignored (expect degraded image "
+                    "attention). Raise _MM_MAX_RANGES.",
+                    max_spans,
+                    _MM_MAX_RANGES,
+                )
+        if self._mm_buf is None or self._mm_buf.shape[0] < num_reqs:
+            capacity = max(num_reqs, self.vllm_config.scheduler_config.max_num_seqs)
+            self._mm_buf = torch.zeros(
+                capacity,
+                _MM_MAX_RANGES,
+                2,
+                dtype=torch.int32,
+                device=common_attn_metadata.seq_lens.device,
+            )
+        _fill_mm_prefix_buffer(self._mm_buf, mm_ranges, num_reqs)
+        return self._mm_buf
+
     def build(
         self,
         common_prefix_len: int,
@@ -640,7 +679,7 @@ class Gfx906FAMetadataBuilder(AttentionMetadataBuilder[Gfx906FAMetadata]):
             use_cascade=(common_prefix_len > 0),
             common_prefix_len=common_prefix_len,
             causal=_batch_causal(common_attn_metadata),
-            mm_prefix_range=_mm_prefix_range_tensor(common_attn_metadata),
+            mm_prefix_range=self._mm_prefix_range(common_attn_metadata),
         )
 
 

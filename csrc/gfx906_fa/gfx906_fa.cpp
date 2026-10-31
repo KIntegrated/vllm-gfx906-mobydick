@@ -612,8 +612,10 @@ torch::Tensor gfx906_fa_forward(
         auto mr = mm_prefix_range.value();
         TORCH_CHECK_CUDA(mr);
         TORCH_CHECK(mr.dtype() == torch::kInt32, "mm_prefix_range must be int32");
-        TORCH_CHECK(mr.dim() == 3 && mr.size(0) == batch && mr.size(2) == 2,
-            "mm_prefix_range must be [B, R, 2]");
+        // Row 0 indexes the sequence, so a persistent buffer with spare rows
+        // (capacity >= batch) is accepted; the kernel only reads rows < batch.
+        TORCH_CHECK(mr.dim() == 3 && mr.size(0) >= batch && mr.size(2) == 2,
+            "mm_prefix_range must be [>=B, R, 2]");
         TORCH_CHECK(q_abs_offset.has_value(),
             "mm_prefix_range requires q_abs_offset (absolute query positions)");
         mm_ranges_c = mr.contiguous();
@@ -1474,8 +1476,10 @@ torch::Tensor gfx906_fa_forward_paged_direct(
         auto mr = mm_prefix_range.value();
         TORCH_CHECK_CUDA(mr);
         TORCH_CHECK(mr.dtype() == torch::kInt32, "mm_prefix_range must be int32");
-        TORCH_CHECK(mr.dim() == 3 && mr.size(0) == batch && mr.size(2) == 2,
-            "mm_prefix_range must be [B, R, 2]");
+        // Row 0 indexes the sequence, so a persistent buffer with spare rows
+        // (capacity >= batch) is accepted; the kernel only reads rows < batch.
+        TORCH_CHECK(mr.dim() == 3 && mr.size(0) >= batch && mr.size(2) == 2,
+            "mm_prefix_range must be [>=B, R, 2]");
         TORCH_CHECK(q_abs_offset.has_value(),
             "mm_prefix_range requires q_abs_offset (absolute query positions)");
         mm_ranges_c = mr.contiguous();
