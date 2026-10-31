@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright Kevin Read <me@kevin-read.com>
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import functools
@@ -1540,6 +1541,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_GFX906_FA_STRICT": lambda: os.environ.get("VLLM_GFX906_FA_STRICT", "0") == "1",
     # fused drafter
     "VLLM_GFX906_FUSED_DRAFT": lambda: os.environ.get("VLLM_GFX906_FUSED_DRAFT", "0") == "1",
+    # Gemma-4: let each layer pick its own attention backend (sliding hd256 ->
+    # CUSTOM FA, full hd512 -> selector fallback) instead of the model config
+    # forcing TRITON_ATTN for the whole model
+    "VLLM_GFX906_GEMMA4_MIXED_ATTN": lambda: (
+        os.environ.get("VLLM_GFX906_GEMMA4_MIXED_ATTN", "0") == "1"
+    ),
     # int8 GEMV rows/thread (C++ reader)
     "VLLM_GFX906_GEMV_I8_RPT": lambda: os.getenv("VLLM_GFX906_GEMV_I8_RPT"),
     # GEMV-M rows/thread (C++ reader)

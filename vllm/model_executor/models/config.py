@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright Kevin Read <me@kevin-read.com>
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 from typing import TYPE_CHECKING
 
@@ -282,6 +283,19 @@ class Gemma4Config(VerifyAndUpdateConfig):
                         head_dims,
                     )
         elif vllm_config.attention_config.backend is None:
+            from vllm import envs
+            from vllm.platforms.rocm import on_gfx906
+
+            if on_gfx906() and envs.VLLM_GFX906_GEMMA4_MIXED_ATTN:
+                # Leave the backend unset so Attention selects per layer:
+                # sliding hd256 layers can reach the custom gfx906 FA, the
+                # hd512 full-attention layers fall back on their own.
+                logger.info(
+                    "gfx906: Gemma4 heterogeneous head dimensions %s; "
+                    "per-layer attention backend selection left enabled.",
+                    head_dims,
+                )
+                return
             vllm_config.attention_config.backend = AttentionBackendEnum.TRITON_ATTN
             logger.info(
                 "Gemma4 model has heterogeneous head dimensions "

@@ -667,6 +667,16 @@ class Gfx906FABackend(AttentionBackend):
     @classmethod
     def _packed_spec(cls, spec):
         """Publish the packed cell, or raise for a shape the layout cannot express."""
+        if _resolve_legacy_mode():
+            # The packed cell is read through the Q8 side view; LEGACY=1 keeps
+            # the fused fp16 row and reads it with the inline-quant gather,
+            # which asserts on a non-fp16 key cache mid-boot. Reject it here so
+            # auto mode falls back to the alias layout with a logged reason and
+            # an explicit GFX906_FA_PACKED=1 fails early and legibly.
+            raise NotImplementedError(
+                "GFX906_FA_PACKED needs the Q8 side-view read path; it cannot "
+                "be combined with GFX906_FA_LEGACY=1 (the fp16 fused-row read "
+                "path expects a fp16 key cache)")
         if spec.head_size_v not in (None, spec.head_size):
             raise NotImplementedError(
                 "GFX906_FA_PACKED assumes head_size_v == head_size, got "
