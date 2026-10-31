@@ -225,36 +225,36 @@ The custom ViT path quantises K to q8_0 (~0.9-2.6e-2 absolute error vs an fp32
 reference, 20-25x the fp16 backends), which is the trade being opted out of here;
 see FA-VIT-ACC (#72) and `DEVLOG-vit-window.md`.
 
-### Gemma-4 (VL): per-layer attention backends, and which KV layout to use
+### Gemma-4 (VL): attention backends and KV layout are automatic
 
 Gemma-4's 30 layers split into 25 `sliding_attention` (hd 256) and 5
-`full_attention` (hd 512) layers, and the model config forces `TRITON_ATTN` for
-the whole model because no backend was believed to handle both. The fork can
-dispatch per layer instead (`DEVLOG-gemma4-attn-backends.md`, issue #73):
+`full_attention` (hd 512); the upstream model config forces `TRITON_ATTN` for the
+whole model. On gfx906 the fork now serves it **per layer, by default** — no env
+vars needed (`DEVLOG-gemma4-attn-backends.md`, `DEVLOG-gemma4-dense.md`, issues
+#73/#74/#75):
 
-```bash
-# per-layer: CUSTOM (custom gfx906 FA) on the 25 hd-256 sliding layers,
-# TRITON_ATTN on the 5 hd-512 layers (unfixable: D=512 does not fit 64 KiB LDS)
-VLLM_GFX906_GEMMA4_MIXED_ATTN=1 vllm serve <gemma-4 snapshot> ...
-
-# decode-heavy serving: keep the alias KV layout — the packed/Q8 default costs
-# 30 % of short-context decode on this window-dominated model
-GFX906_FA_LEGACY=1 VLLM_GFX906_GEMMA4_MIXED_ATTN=1 vllm serve <gemma-4 snapshot> ...
-```
+| decision | default for gemma-4 | why |
+|---|---|---|
+| attention backend | `CUSTOM` (custom gfx906 FA) on the 25 hd-256 sliding layers, `TRITON_ATTN` on the 5 hd-512 layers | D=512 does not fit 64 KiB LDS (FA-COVER-2) |
+| KV cell (`gfx906_fa_packed`) | **alias** (alias is forced when >= 50 % of layers slide over <= 2048 tokens) | every scan is window-bounded, so the packed/Q8 read path cannot amortise |
+| KV read path (`gfx906_fa_legacy`) | **inline-quant fp16** for the same window-dominated models | Q8 side-view read costs 30 % of short-context decode / 9 % at 2 k |
+| compilation mode | `DYNAMO_TRACE_ONCE` for a *multimodal* gemma-4 | the `VLLM_COMPILE` boot is intermittently unstable (#74); text-only keeps the default |
 
 Measured on the 26B-A4B MoE (one MI50, util 0.90, maxlen 8192, bt4096, graphs,
 multimodal enabled, client-side timing):
 
 | arm | prefill 3.8 k | decode ~40 tok | decode ~2 k |
 |---|---|---|---|
-| `TRITON_ATTN` everywhere (default) | 865–870 tok/s | **94.8 t/s** | 67.4–67.5 t/s |
-| mixed + **alias** KV | **1082–1083** | 85.3 | **67.5–67.6** |
-| mixed + packed KV (`auto`) | 1072–1075 | 65.9 | — |
+| all-`TRITON_ATTN` (upstream behaviour) | 865–870 tok/s | **94.8 t/s** | 67.4–67.5 t/s |
+| **fork default** (CUSTOM sliding + Triton full, alias cell, inline-quant read) | **1076–1082** | 85.0 | 67.0–67.1 |
+| mixed backends with the packed cell + Q8 read | 1072–1075 | 65.9 | 59.7 |
 
-Notes: with the knob on, a *multimodal* gemma-4 is served with
-`DYNAMO_TRACE_ONCE` automatically (the `VLLM_COMPILE` boot is intermittently
-unstable, issue #74); text-only deployments keep the default compile mode. Image
-prompts work in every arm above (answers text-identical to the Triton baseline).
+So the default is a **+24 % prefill win at 2 k-context decode parity**, and costs
+~10 % at very short contexts (<= 512 tokens); image prompts answer
+text-identically in every arm. Escape hatches, in precedence order:
+`GFX906_FA_PACKED=1` / `--gfx906-fa-packed on` (force the packed cell),
+`GFX906_FA_LEGACY=1` / `--gfx906-fa-legacy on` (force the Q8 read path),
+`VLLM_GFX906_GEMMA4_MIXED_ATTN=0` (back to all-`TRITON_ATTN`).
 
 ### Warm-up: it is a diagnostic, and it did NOT fix serving prefill
 

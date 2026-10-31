@@ -1430,6 +1430,9 @@ class EngineArgs:
             "--gfx906-fa-packed", **cache_kwargs["gfx906_fa_packed"]
         )
         cache_group.add_argument(
+            "--gfx906-fa-legacy", **cache_kwargs["gfx906_fa_legacy"]
+        )
+        cache_group.add_argument(
             "--kv-sharing-fast-prefill", **cache_kwargs["kv_sharing_fast_prefill"]
         )
         cache_group.add_argument(

@@ -295,6 +295,9 @@ class Gemma4Config(VerifyAndUpdateConfig):
                     "per-layer attention backend selection left enabled.",
                     head_dims,
                 )
+                # KV layout for these layers is decided in
+                # RocmPlatform._gfx906_publish_packed_mode (window-dominated
+                # models prefer the alias layout, KVLAYOUT-2 / #75).
                 # Multimodal-PrefixLM batches make the compiled backbone
                 # intermittently fail its cold trace (issue #74: dynamo
                 # call_size on a None during the profiling run). A single dynamo
