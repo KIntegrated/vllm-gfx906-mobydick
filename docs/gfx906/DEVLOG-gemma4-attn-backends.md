@@ -177,3 +177,42 @@ Narrowed, not yet fixed:
   CUSTOM + mm + `--enforce-eager` 1/1 OK (vision gate passed). Tracked as
   issue **#74** with the next diagnostic steps (dynamo trace logging to name the
   offending `.size(i)`).
+
+## 2026-10-31 (final) — knob default-on: measured A/B, and #74 closed by mitigation
+
+**VERDICT:** `SHIPPED` (per-layer backends for gemma-4, opt-out env knob; the
+compiled-boot crash is mitigated, root cause still unexplained — issue #74)
+
+**GATE:** serving, TP=1, util 0.90, maxlen 8192, bt4096, max-num-seqs 4, graphs
+`[1,2,4]`, **multimodal enabled** (image prompts), templated chat, client-side
+timing only.
+
+Packaged A/B (same checkpoint, same prompts; Triton arm = today's default):
+
+| arm | prefill 3.8 k | decode ~40 tok | decode ~2 k | vision gate |
+|---|---|---|---|---|
+| `TRITON_ATTN` everywhere | 865–870 tok/s | **94.8 t/s** | 67.4–67.5 t/s | pass |
+| mixed 25 CUSTOM + 5 Triton, packed KV | 1072–1075* | 65.9 | — | pass |
+| mixed 25 CUSTOM + 5 Triton, **alias KV** (`GFX906_FA_LEGACY=1`) | **1082–1083** | 85.3 | **67.5–67.6** | pass |
+
+\* packed-arm prefill was measured on the text-only recon arm; the mm-enabled
+packed arm only contributed the decode number.
+
+Reading: the custom FA is a **+25 % prefill win at decode parity at 2 k** with the
+alias KV layout, and a 10 % loss at 40-token context. With the packed KV layout
+(the `auto` default) it loses 30 % of short-context decode — the sliding-window
+structure (25/30 layers window 1024) gives the Q8/packed read path nothing to
+amortise. Recommendation recorded: decode-heavy gemma-4 serving on gfx906 should
+run `GFX906_FA_LEGACY=1` to keep the alias layout.
+
+**Boot reliability (issue #74)**: with `VLLM_COMPILE` the multimodal + mixed-backend
+boot crashed in the profiling run in 3 of 5 attempts (`dynamo call_size` on
+`None`), and the offending `.size(i)` could not be named — dynamo logging and a
+no-op `call_size` instrumentation both perturbed it away, `TORCHDYNAMO_SUPPRESS_ERRORS`
+did not rescue it, and the persistent-span-buffer fix did not help. **Mitigation
+shipped**: when the mixed-backend path is active for a *multimodal* gemma-4
+(`is_mm_prefix_lm`), `Gemma4Config.verify_and_update_config` raises the
+compilation mode from the default `VLLM_COMPILE` to `DYNAMO_TRACE_ONCE`
+(single dynamo trace, no guard re-evaluation). Text-only deployments keep the
+default. Observed since: **5/5 boots OK** (5 sequential mode-2 boots, each passing
+the vision gate in graph mode).

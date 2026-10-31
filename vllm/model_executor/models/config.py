@@ -295,6 +295,35 @@ class Gemma4Config(VerifyAndUpdateConfig):
                     "per-layer attention backend selection left enabled.",
                     head_dims,
                 )
+                # Multimodal-PrefixLM batches make the compiled backbone
+                # intermittently fail its cold trace (issue #74: dynamo
+                # call_size on a None during the profiling run). A single dynamo
+                # trace sidesteps the guard re-evaluation; text-only deployments
+                # keep the default mode.
+                from vllm.config.compilation import CompilationMode
+
+                compilation = vllm_config.compilation_config
+                # is_mm_prefix_lm is False when the deployment is text-only, so
+                # this fires exactly for the multimodal case that hits #74.
+                mm_enabled = bool(
+                    getattr(model_config, "is_mm_prefix_lm", False)
+                )
+                mode_now = compilation.mode
+                if mm_enabled and mode_now in (None, CompilationMode.VLLM_COMPILE):
+                    compilation.mode = CompilationMode.DYNAMO_TRACE_ONCE
+                    logger.info(
+                        "gfx906: multimodal Gemma4 with per-layer attention "
+                        "backends; using DYNAMO_TRACE_ONCE (was %s) to keep the "
+                        "boot deterministic (issue #74).",
+                        mode_now,
+                    )
+                else:
+                    logger.info(
+                        "gfx906: mm_prefix mode check: is_mm_prefix_lm=%s "
+                        "compilation_mode=%s; leaving the compilation mode alone.",
+                        mm_enabled,
+                        mode_now,
+                    )
                 return
             vllm_config.attention_config.backend = AttentionBackendEnum.TRITON_ATTN
             logger.info(
