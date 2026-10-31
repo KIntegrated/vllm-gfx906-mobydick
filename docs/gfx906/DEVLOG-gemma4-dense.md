@@ -164,8 +164,10 @@ Notes:
   size), the same documented fallback as the MoE.
 - The 7 k point shows the expected context slope (35.8 → 29.3 → 26.4 t/s); TP=2
   with the 106 k-token pool is what makes long context practical at all.
-- Vision on this checkpoint at TP=2 is **not** validated (this run was text-only;
-  `image/video/audio = 0`). The MoE VL path is validated at TP=1.
+- **Vision at TP=2 is validated** (second run, maxlen 16384, `image: 2`, KV pool
+  59,473 tokens): the test image answers `Triangle, circle, rectangle; 42.` and
+  the shapes-free control `No shapes or numbers are present.` — i.e. the image
+  path is correct at TP=2 on the same per-layer attention + alias KV defaults.
 
 **VERDICT: SHIPPED** — `gemma-4-31B-it-AWQ` at TP=2: 2.2x prefill, +52 % decode
 at 2 k, and a 106 k-token pool at 32 k max length, on the fork's default
