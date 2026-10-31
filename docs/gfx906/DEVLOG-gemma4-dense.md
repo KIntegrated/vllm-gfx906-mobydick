@@ -234,3 +234,41 @@ them and is out of scope for a serving bring-up.
 Incidental, recorded per protocol: the first reference run died with
 `hipErrorLaunchFailure` during load (2026-10-31 19:20 UTC), the known
 load-lottery wedge class — logged in `degradation.md`; the retry was clean.
+
+## 2026-10-31 — TP=2 serving breadth: 231k-token pool, but prefill and B=4 do not scale
+
+**VERDICT:** `OPEN` — capacity is solved, throughput at length/concurrency is not
+
+**GATE:** `vllm serve`, TP=2, util 0.90, **maxlen 131072**, bt4096,
+`max-num-seqs 4`, capture `[1,2,4]`, text-only; client-side timing only, long
+prompts built with a unique nonce prefix (no prefix-cache hits), rates computed
+from the ACTUAL `prompt_tokens`.
+
+| metric | measurement |
+|---|---|
+| KV pool | **231,521 tokens** at maxlen 131072 (1.77x a 131k request; 15.05 GiB/card available) |
+| TTFT 15.5k tokens | 78.3 / 77.5 s -> **198-201 tok/s** prefill |
+| TTFT 31.0k tokens | 217.9 / 217.9 s -> **142 tok/s** |
+| TTFT 62.0k tokens | 684.3 s -> **91 tok/s** |
+| decode B=1 @2k | **27.7 t/s** (ITL 36.4 ms) |
+| decode B=4 @2k, aggregate | **20.6 t/s** (per-req 5.8 / 8.1 / 14.0 / 14.0, ITL 72-174 ms) |
+
+Two clear negatives:
+
+1. **Prefill degrades steeply with context** — 383 tok/s at 3.8k (measured
+   earlier) -> 200 @16k -> 142 @31k -> **91 @62k**. The dense 31B has no custom
+   FA (its 10 hd-512 full-attention layers are LDS-infeasible and the model is
+   forced to `TRITON_ATTN`), so this is the Triton unified-attention cost profile
+   at long sequence — exactly what upstream **#60317** targets. Until that lands,
+   long-prompt workloads on this model want TP=2 *and* patience.
+2. **B=4 does not scale**: 20.6 t/s aggregate is *below* the 27.7 t/s single
+   request, with a 2.4x spread across the four requests. Capacity is not the
+   limit (8k of a 231k-token pool); the candidates are the batched-token paths
+   this model has never been tuned for — Triton attention at B=4, Exllama W4A16
+   at M=4, LLMM1 fp16 at M=4 for the shared experts/lm_head. Needs a per-kernel
+   attribution at B=4 before any fix (the fork's skinny-M kernels gave the 35B
+   +14.5 % at N=8, so the same class of work is the likely answer).
+
+Measurement note: a first B=1/B=4 attempt was invalid because a killed 62k-token
+request was still in flight on the engine, inflating every ITL; the numbers above
+are from a freshly booted, idle engine.
