@@ -393,3 +393,51 @@ per-process spread here is ~0.3 %, not +-10 %. That also retires the earlier
 "mixed backends cost 10 % at short context" claim: the fork default is at
 **parity with all-`TRITON_ATTN` (94.4 vs 94.8)** at short context and at 2 k
 (67.0 vs 67.4), with the +24 % prefill win intact.
+
+### 2026-10-31 — v2 M=1 tile: K-wave generalization landed; K=704 is a measured loss, the >2048 cap lift is a capability win
+
+**VERDICT:** step 1 `DEAD-END` (correct but 2.6 % slower), step 2 `SHIPPED`
+(no gemma-4 shape benefits — recorded for the models that do)
+
+**GATE:** 3 interleaved serving boots per arm (legacy `MOE_M1=0` vs the auto
+selection), 256-token decode at ~40-token context, client-side ITL; plus
+kernel-vs-reference numerics at the exact gemma-4 shapes.
+
+What was implemented (`csrc/rocm/moe_q_gemm_gfx906.cu`):
+
+- `SLICE` is now the LDS row **capacity** (384) and the wave count is chosen from
+  the shape: wave w starts at `offset_k = w*size_k/NWAVES`, and the k-loop
+  refreshes scale/zeros only when it lands exactly on a group boundary
+  (`k == nextgroup`, `k += 32`), so the per-wave slice must be a multiple of 32.
+  The old gate `size_k % 256 == 0 && size_k <= 2048` was just "8 waves of 256";
+  it is replaced by `slice_ok(waves)` (slice multiple of 32 and <= 384).
+- The kernel's LDS fill loop bound became runtime (`(slice_k+63)/64`).
+- `VLLM_GFX906_MOE_M1_WAVES` / `VLLM_GFX906_MOE_M1_NPT` are the sweep knobs; auto
+  selection keeps **8 waves only** (see below).
+
+Measured (gemma-4-26B-A4B, decode 256 tok @ ~40 ctx, 3 interleaved boots each):
+
+| arm | rep1 | rep2 | rep3 | mean |
+|---|---|---|---|---|
+| legacy `<1,4>` (`MOE_M1=0`) | 94.5 | 94.5 | 94.7 | **94.57 t/s** |
+| v2, 2 waves (K=704 qualifies) | 91.8 | 92.7 | 91.8 | 92.10 t/s |
+
+**Step 1 (K=704 by way of 2 waves) is a 2.6 % loss** — 2 waves x 11 column blocks
+leaves most of the 60 CUs idle, and the call is latency-bound. It stays behind
+the env knob and the auto path keeps the 8-wave tile, so gemma-4 is unchanged
+(verified: 94.5 t/s and identical text after the change).
+
+Numerics verified at the model's shapes (kernel vs dequantized reference,
+gs=32): K=704 (2 waves) 1.84e-2, K=512 (8 waves) 1.91e-2, K=1024 1.70e-2 —
+all at the legacy tile's own 1.7-2.0e-2 level.
+
+**Step 2 (cap lift) numerics**: gemm2 shapes above the old cap now take v2
+correctly — K=2304 (slice 288) 1.82e-2, K=2560 (320) 1.82e-2, K=2816 (352)
+1.99e-2 — while K=2688 (slice 336, not a multiple of 32) still falls back
+(1.72e-2). Gemma-4 has no such shape (its gemm1 K=2816 is `output_topk == 0`,
+which the v2 tile does not serve by design), so step 2 is a capability grant for
+models with `moe_intermediate` in {2304, 2560, 2816}.
+
+Tests: two new cases in `tests/kernels/moe/test_gfx906_moe_gemm.py`
+(`..._v2_gemma_shapes`, `..._v2_k_above_2048`) pin both the numerics and the
+path selection; suite: **124 passed, 9 skipped**.

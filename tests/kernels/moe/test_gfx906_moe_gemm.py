@@ -704,3 +704,160 @@ def test_gfx906_moe_gemm_m1_shape_gate(layout):
 
 if __name__ == "__main__":
     print("run via pytest")
+
+
+@pytest.mark.parametrize("layout", ["awq_kfirst", "awq_kfirst_sym"])
+def test_gfx906_moe_gemm_m1_v2_gemma_shapes(layout):
+    """The v2 M=1 gemm2 tile at gemma-4's real shapes (E=128, topk=8, gs=32).
+
+    The tile splits K across NWAVES waves, and wave w starts at
+    ``offset_k = w*size_k/NWAVES``; the k-loop refreshes scale/zeros only when
+    it lands exactly on a group boundary, so the per-wave slice must be a
+    multiple of 32. gemma-4's gemm2 is K=704 = 2 waves x 352 (8 waves would be
+    88), which is why the selector picks the 2-wave instantiation — and why
+    forcing 8 waves must fall back to the legacy tile instead of mis-computing.
+    """
+    import os
+
+    from vllm import _custom_ops as ops
+
+    # gemma-4-26B-A4B MoE: hidden 2816, moe_intermediate 704, 128 experts,
+    # topk 8, group size 32.
+    global E, TOPK, GS
+    E_old, TOPK_old, GS_old = E, TOPK, GS
+    E, TOPK, GS = 128, 8, 32
+    try:
+        N13, K13, N2, K2 = 2 * 704, 2816, 2816, 704
+        w13, s13, z13, _, _ = _make_layer(N13, K13, layout, gs=GS)
+        w2, s2, z2, q2, zz2 = _make_layer(N2, K2, layout, gs=GS)
+        wq13, sc13, zp13 = _repack_w4a16_gfx906_expert(w13, s13, z13)
+        wq2, sc2, zp2 = _repack_w4a16_gfx906_expert(w2, s2, z2)
+
+        dev = "cuda"
+        torch.manual_seed(0)
+        x = (torch.randn(1, K13, dtype=torch.float16) * 0.5).to(dev)
+        # distinct experts: the reference below sums per slot
+        topk_ids = torch.arange(TOPK, dtype=torch.int32, device=dev).view(1, TOPK)
+        topk_w = torch.rand(1, TOPK, dtype=torch.float16).to(dev)
+        sorted_ids, expert_ids, ntp = moe_align_block_size(topk_ids, 1, E)
+        empty_tw = torch.empty(0, dtype=torch.float32, device=dev)
+
+        c1 = torch.zeros(TOPK, N13, device=dev, dtype=torch.float16)
+        ops.moe_gptq_gemm_gfx906(
+            x, c1, wq13, sc13, zp13, empty_tw, sorted_ids, expert_ids, ntp,
+            TOPK, 1, False, 0, 0,
+        )
+        inter = (
+            torch.nn.functional.silu(c1[:, : N13 // 2].float())
+            * c1[:, N13 // 2 :].float()
+        ).half().contiguous()
+
+        def gemm2():
+            out = torch.zeros(1, N2, device=dev, dtype=torch.float16)
+            ops.moe_gptq_gemm_gfx906(
+                inter, out, wq2, sc2, zp2, topk_w.view(-1).float(), sorted_ids,
+                expert_ids, ntp, 1, 1, True, TOPK, 0,
+            )
+            return out
+
+        # Default: K=704 needs 2 waves, which measured 2.6 % slower end-to-end
+        # on gemma-4-26B, so auto selection keeps only the 8-wave tile and this
+        # shape falls back to the legacy kernel.
+        for k in ("VLLM_GFX906_MOE_M1", "VLLM_GFX906_MOE_M1_WAVES"):
+            os.environ.pop(k, None)
+        out_default = gemm2()
+        assert _take_path() == 2, (
+            "gemma-shaped gemm2 (K=704) must fall back to the legacy tile by "
+            "default (the 2-wave v2 tile is measurably slower)"
+        )
+
+        # The 2-wave variant is still correct behind the knob (< 1e-1 rel).
+        os.environ["VLLM_GFX906_MOE_M1_WAVES"] = "2"
+        try:
+            out_w2 = gemm2()
+            assert _take_path() == 1, (
+                "VLLM_GFX906_MOE_M1_WAVES=2 did not select the 2-wave v2 tile"
+            )
+        finally:
+            os.environ.pop("VLLM_GFX906_MOE_M1_WAVES")
+
+        # 8 waves cannot serve K=704 without a mis-computed group refresh.
+        os.environ["VLLM_GFX906_MOE_M1_WAVES"] = "8"
+        try:
+            out_w8 = gemm2()
+            assert _take_path() == 2, (
+                "forcing 8 waves on K=704 must fall back to the legacy tile"
+            )
+        finally:
+            os.environ.pop("VLLM_GFX906_MOE_M1_WAVES")
+
+        os.environ["VLLM_GFX906_MOE_M1"] = "0"
+        try:
+            out_off = gemm2()
+            assert _take_path() == 2
+        finally:
+            os.environ.pop("VLLM_GFX906_MOE_M1")
+
+        wdeq2 = _dequant_ref(w2, s2, zz2, q2, gs=GS)
+        ref_out = torch.zeros(1, N2, device=dev, dtype=torch.float32)
+        for i in range(TOPK):
+            e = int(topk_ids[0, i])
+            ref_out[0] += (inter[i].float() @ wdeq2[e].t()) * topk_w[0, i].float()
+        scale = ref_out.abs().max().item()
+        for name, out in (("default (legacy)", out_default), ("v2 (2 waves)", out_w2),
+                          ("8-wave fallback", out_w8), ("opt-out", out_off)):
+            rel = ((out.float() - ref_out).abs().max() / scale).item()
+            assert rel < 1e-1, f"gemma-shape gemm2 ({name}) maxrel={rel:.2e}"
+    finally:
+        E, TOPK, GS = E_old, TOPK_old, GS_old
+
+
+@pytest.mark.parametrize("K2", [2304, 2560, 2816, 2688])
+def test_gfx906_moe_gemm_m1_v2_k_above_2048(K2):
+    """The v2 M=1 gemm2 tile is no longer capped at K <= 2048.
+
+    The old gate was `size_k % 256 == 0 && size_k <= 2048` ("8 waves of 256").
+    SLICE is now the LDS row capacity (384), so any 8-wave slice up to 384 —
+    i.e. K up to 3072 in 256 steps — qualifies; K values whose slice is not a
+    multiple of 32 (e.g. 2688 -> 336) still fall back to the legacy tile
+    instead of mis-computing the group refresh.
+    """
+    import os
+
+    from vllm import _custom_ops as ops
+
+    for k in ("VLLM_GFX906_MOE_M1", "VLLM_GFX906_MOE_M1_WAVES"):
+        os.environ.pop(k, None)
+    E_, TOPK_, GS_ = 16, 4, 32
+    global E, TOPK, GS
+    E_old, TOPK_old, GS_old = E, TOPK, GS
+    E, TOPK, GS = E_, TOPK_, GS_
+    try:
+        N2 = 2048
+        w2, s2, z2, q2, zz2 = _make_layer(N2, K2, "awq_kfirst", gs=GS)
+        wq2, sc2, zp2 = _repack_w4a16_gfx906_expert(w2, s2, z2)
+        dev = "cuda"
+        torch.manual_seed(0)
+        inter = (torch.randn(TOPK, K2, dtype=torch.float16) * 0.5).to(dev)
+        topk_ids = torch.arange(TOPK, dtype=torch.int32, device=dev).view(1, TOPK)
+        topk_w = torch.rand(1, TOPK, dtype=torch.float16).to(dev)
+        sorted_ids, expert_ids, ntp = moe_align_block_size(topk_ids, 1, E)
+        out = torch.zeros(1, N2, device=dev, dtype=torch.float16)
+        ops.moe_gptq_gemm_gfx906(
+            inter, out, wq2, sc2, zp2, topk_w.view(-1).float(), sorted_ids,
+            expert_ids, ntp, 1, 1, True, TOPK, 0,
+        )
+        path = _take_path()
+        wdeq = _dequant_ref(w2, s2, zz2, q2, gs=GS)
+        ref = torch.zeros(1, N2, device=dev, dtype=torch.float32)
+        for i in range(TOPK):
+            e = int(topk_ids[0, i])
+            ref[0] += (inter[i].float() @ wdeq[e].t()) * topk_w[0, i].float()
+        rel = ((out.float() - ref).abs().max() / ref.abs().max()).item()
+        expect_v2 = (K2 // 8) % 32 == 0 and K2 // 8 <= 384
+        assert path == (1 if expect_v2 else 2), (
+            f"K={K2}: expected path {1 if expect_v2 else 2}, got {path}"
+        )
+        assert rel < 1e-1, f"K={K2} gemm2 maxrel={rel:.2e}"
+    finally:
+        E, TOPK, GS = E_old, TOPK_old, GS_old

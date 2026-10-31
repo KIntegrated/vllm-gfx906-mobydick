@@ -446,9 +446,12 @@ __global__ void __launch_bounds__(THREADS)
 
   int32_t token_id = sorted_token_ids[token_block];
   int token_row = token_id / top_k;
-  // 64 lanes fill the full slice_k-wide LDS row for this wave (strided)
-  #pragma unroll
-  for (int i = 0; i < SLICE / 64; ++i) {
+  // 64 lanes fill the slice_k-wide LDS row for this wave (strided). The bound
+  // is runtime: SLICE is the LDS row CAPACITY (sized for the largest
+  // size_k/NWAVES this instantiation serves), while slice_k follows the
+  // declared shape — that is what lets one instantiation cover K values that
+  // are not a multiple of NWAVES*SLICE.
+  for (int i = 0; i < (slice_k + 63) / 64; ++i) {
     int pos = tl + i * 64;
     if (offset_k + pos < end_k) {
       half av = (token_row < size_m)
@@ -677,9 +680,38 @@ void dispatch_moe_gemm_q4(
   // (Qwen3.5-35B-A3B, pp2048/tg256, graph): +2.72 % vs off; see
   // docs/gfx906/DEVLOG-moe-c2v.md "C2 combined TP=2 M=1 A/B".
   if (block_size_m == 1 && output_topk > 0 && size_m == output_topk) {
+    // The v2 tile splits K across NWAVES = THREADS/64 waves; wave w starts at
+    // offset_k = w * (size_k/NWAVES), and the loop refreshes scale/zeros when
+    // it reaches a group boundary exactly (`k == nextgroup`, k += 32), so the
+    // slice must be a multiple of 32. That is the real constraint — the old
+    // `size_k % 256 == 0 && size_k <= 2048` pair was just "8 waves of 256".
+    // Selecting the wave count from the divisibility (with SLICE as LDS
+    // capacity) opens K=704 (2 waves x 352) and K=2816 (8 waves x 352).
+    const int groupsize_v2 = groups > 0 ? size_k / groups : 0;
+    // Env overrides exist for the sweep only; unset = the automatic choice.
+    const char* waves_env = getenv("VLLM_GFX906_MOE_M1_WAVES");
+    const int waves_forced = waves_env ? atoi(waves_env) : 0;
+    const char* m1npt_env = getenv("VLLM_GFX906_MOE_M1_NPT");
+    const int npt_v2 = (m1npt_env && m1npt_env[0] == '2') ? 2 : 4;
+    auto slice_ok = [&](int waves) {
+      if (waves <= 0 || size_k % waves != 0) return false;
+      const int slice = size_k / waves;
+      return slice % 32 == 0 && slice <= 384 && size_k % (waves * 32) == 0;
+    };
+    // Auto keeps the 8-wave tile (the configuration the C2 A/B promoted): the
+    // 2-wave variant that K=704 needs was measured **2.6 % slower** end-to-end
+    // on gemma-4-26B (94.57 -> 92.1 t/s, 3 interleaved boots) because 2 waves x
+    // 11 column blocks leaves most CUs idle. Smaller wave counts stay behind
+    // VLLM_GFX906_MOE_M1_WAVES for models where the trade may differ.
+    int v2_waves = 0;
+    if (waves_forced) {
+      if (slice_ok(waves_forced)) v2_waves = waves_forced;
+    } else if (slice_ok(8)) {
+      v2_waves = 8;
+    }
     const bool v2_shape_ok =
-        size_n % 256 == 0 && size_k % 256 == 0 && size_k <= 2048 &&
-        groups > 0 && (size_k / groups) % 32 == 0;
+        size_n % (64 * npt_v2) == 0 && v2_waves > 0 && groups > 0 &&
+        groupsize_v2 % 32 == 0;
     // Read per call (80x/step) so the flag can be flipped at runtime in
     // tests. Note: the flag only affects launches dispatched after the
     // flip — it has no effect on an already-captured CUDA graph (the
@@ -697,15 +729,63 @@ void dispatch_moe_gemm_q4(
       TORCH_CHECK(
           !force_v2 || v2_shape_ok,
           "VLLM_GFX906_MOE_M1=1 forces the v2 M=1 tile but the gemm2 shape "
-          "does not qualify (requires size_n%256==0, size_k%256==0, "
-          "size_k<=2048, groupsize%32==0); unset the flag to fall back");
+          "does not qualify (requires size_n % (64*NPT) == 0, a wave count "
+          "whose slice size_k/waves is a multiple of 32 and <= 384, and "
+          "groupsize % 32 == 0); unset the flag to fall back");
       moe_m1_dispatch_path.store(1);            // path 1: v2 gemm2
-      launch_moe_gemm_q4_v2<512, 4, 256>(
-          a, c, b_q_weight, b_scales, b_qzeros, topk_weights,
-          sorted_token_ids, expert_ids, num_tokens_post_padded,
-          num_token_blocks, size_m, size_n, size_k, groups, top_k,
-          expert_weight_stride, expert_scales_stride, expert_zeros_stride,
-          mul_topk_weight, output_topk, zero_offset, stream);
+      if (v2_waves == 8) {
+        if (npt_v2 == 2)
+          launch_moe_gemm_q4_v2<512, 2, 384>(a, c, b_q_weight, b_scales,
+              b_qzeros, topk_weights, sorted_token_ids, expert_ids,
+              num_tokens_post_padded, num_token_blocks, size_m, size_n, size_k,
+              groups, top_k, expert_weight_stride, expert_scales_stride,
+              expert_zeros_stride, mul_topk_weight, output_topk, zero_offset,
+              stream);
+        else
+          launch_moe_gemm_q4_v2<512, 4, 384>(a, c, b_q_weight, b_scales,
+              b_qzeros, topk_weights, sorted_token_ids, expert_ids,
+              num_tokens_post_padded, num_token_blocks, size_m, size_n, size_k,
+              groups, top_k, expert_weight_stride, expert_scales_stride,
+              expert_zeros_stride, mul_topk_weight, output_topk, zero_offset,
+              stream);
+      } else if (v2_waves == 4) {
+        if (npt_v2 == 2)
+          launch_moe_gemm_q4_v2<256, 2, 384>(a, c, b_q_weight, b_scales,
+              b_qzeros, topk_weights, sorted_token_ids, expert_ids,
+              num_tokens_post_padded, num_token_blocks, size_m, size_n, size_k,
+              groups, top_k, expert_weight_stride, expert_scales_stride,
+              expert_zeros_stride, mul_topk_weight, output_topk, zero_offset,
+              stream);
+        else
+          launch_moe_gemm_q4_v2<256, 4, 384>(a, c, b_q_weight, b_scales,
+              b_qzeros, topk_weights, sorted_token_ids, expert_ids,
+              num_tokens_post_padded, num_token_blocks, size_m, size_n, size_k,
+              groups, top_k, expert_weight_stride, expert_scales_stride,
+              expert_zeros_stride, mul_topk_weight, output_topk, zero_offset,
+              stream);
+      } else if (v2_waves == 2) {
+        if (npt_v2 == 2)
+          launch_moe_gemm_q4_v2<128, 2, 384>(a, c, b_q_weight, b_scales,
+              b_qzeros, topk_weights, sorted_token_ids, expert_ids,
+              num_tokens_post_padded, num_token_blocks, size_m, size_n, size_k,
+              groups, top_k, expert_weight_stride, expert_scales_stride,
+              expert_zeros_stride, mul_topk_weight, output_topk, zero_offset,
+              stream);
+        else
+          launch_moe_gemm_q4_v2<128, 4, 384>(a, c, b_q_weight, b_scales,
+              b_qzeros, topk_weights, sorted_token_ids, expert_ids,
+              num_tokens_post_padded, num_token_blocks, size_m, size_n, size_k,
+              groups, top_k, expert_weight_stride, expert_scales_stride,
+              expert_zeros_stride, mul_topk_weight, output_topk, zero_offset,
+              stream);
+      } else {
+        launch_moe_gemm_q4_v2<64, 4, 768>(a, c, b_q_weight, b_scales,
+            b_qzeros, topk_weights, sorted_token_ids, expert_ids,
+            num_tokens_post_padded, num_token_blocks, size_m, size_n, size_k,
+            groups, top_k, expert_weight_stride, expert_scales_stride,
+            expert_zeros_stride, mul_topk_weight, output_topk, zero_offset,
+            stream);
+      }
       return;
     }
   }
