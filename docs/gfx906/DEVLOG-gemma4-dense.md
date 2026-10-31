@@ -135,3 +135,38 @@ time (which family grows: `triton_unified_attention` vs `q_gemm`/Exllama), and
 only then consider a q_len>1 dense GEMM path. Until then the dense 31B is a
 greedy-decode model on gfx906, and the MTP premise (dense decode is where spec
 decode pays) does not hold *at TP=1 with the Triton attention path*.
+
+## 2026-10-31 (final) — TP=2: the dense 31B becomes servable
+
+**VERDICT:** `SHIPPED` (TP=2 is the serving configuration for this model)
+
+**GATE:** serving, `--tensor-parallel-size 2` (both MI50s), util 0.90/card,
+maxlen **32768**, bt4096, `max-num-seqs 4`, trimmed capture `[1,2,4]`,
+text-only, client-side timing, fork defaults (per-layer attention, alias cell +
+inline-quant read path from #75 — the model is 50/60 sliding-window layers, and
+the rule fires on it exactly as for the MoE).
+
+| metric | TP=1 (plain AWQ, today) | **TP=2** | delta |
+|---|---|---|---|
+| weights / card | 19.8 GiB | ~9.9 GiB | — |
+| KV pool (maxlen) | 6,274 tok (2,560) | **106,083 tok (32,768)** | 17x tokens, 3.24x concurrency at 32 k |
+| prefill 3.8 k | 177 tok/s | **383 tok/s** | **2.2x** |
+| decode ~40 tok | 26.6 t/s | **35.8 t/s** | +35 % |
+| decode ~2 k | 19.3 t/s | **29.3 t/s** | **+52 %** |
+| decode ~7 k | — | 26.4 t/s (ITL 37.8 ms) | — |
+| quality | `Paris`, Rayleigh text | **identical text** | — |
+
+Notes:
+
+- TP=2 needs the official amdgpu DKMS driver (present) and SIGTERM+wait teardown;
+  the trimmed capture list keeps the capture phase at seconds.
+- The `hd 512` full-attention layers stay on `TRITON_ATTN` (5 of 60 → 10 at this
+  size), the same documented fallback as the MoE.
+- The 7 k point shows the expected context slope (35.8 → 29.3 → 26.4 t/s); TP=2
+  with the 106 k-token pool is what makes long context practical at all.
+- Vision on this checkpoint at TP=2 is **not** validated (this run was text-only;
+  `image/video/audio = 0`). The MoE VL path is validated at TP=1.
+
+**VERDICT: SHIPPED** — `gemma-4-31B-it-AWQ` at TP=2: 2.2x prefill, +52 % decode
+at 2 k, and a 106 k-token pool at 32 k max length, on the fork's default
+per-layer attention + window-aware KV policy.
