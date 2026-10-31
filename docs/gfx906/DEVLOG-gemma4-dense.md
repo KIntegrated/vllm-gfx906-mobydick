@@ -172,3 +172,40 @@ Notes:
 **VERDICT: SHIPPED** — `gemma-4-31B-it-AWQ` at TP=2: 2.2x prefill, +52 % decode
 at 2 k, and a 106 k-token pool at 32 k max length, on the fork's default
 per-layer attention + window-aware KV policy.
+
+## 2026-10-31 (U30-3 closed) — the asymmetric int8-zp dense checkpoint must stay on Exllama
+
+**VERDICT:** `DEAD-END` for the upstream #54965 rail on this stack (the fork's
+symmetric no-zp question is non-applicable, and forcing the Triton WNA16 arm is
+9x slower)
+
+**GATE:** serving, TP=1, util 0.90, maxlen 3072, text-only, client-side ITL;
+`cyankiwi/gemma-4-31B-it-AWQ-4bit` (compressed-tensors W4A16, **group 32,
+symmetric false, zp_dtype torch.int8** -> stored zero points, unlike the MoE
+checkpoint), 20 GB.
+
+| arm (kernel selection from the log) | decode ~40 tok | decode ~2 k |
+|---|---|---|
+| `ExllamaLinearKernel` (default for CT WNA16) | **25.7 t/s** (ITL 38.9 ms) | **19.0 t/s** (52.5 ms) |
+| `TritonW4A16LinearKernel` (`VLLM_DISABLED_KERNELS=ExllamaLinearKernel`) | **2.8 t/s** (ITL 355 ms) | not reached |
+
+So the Triton WNA16 rail — the one where upstream **#54965** ("keep skinny GEMM
+zero-points packed 4-bit", merged in-tree `dc2e8f1157`) is supposed to pay — is
+**9.2x slower** on this checkpoint, exactly the shape of the Ornith-asym-ZP
+finding for the MoE (267 ms/token). The upstream optimization cannot help a
+kernel that is not the bottleneck in the first place.
+
+Answers for issue #14 (U30-3):
+
+1. **Layouts confirmed**: MoE 26B checkpoint = symmetric, **no** zero points
+   (#54965 inert, our no-zp expert kernel serves it); dense 31B AWQ + QAT = one
+   asymmetric-with-int8-zp (cyankiwi) and one symmetric-no-zp (QAT-CT).
+2. **Dense asymmetric rail**: Exllama (which transforms zp at load) is the only
+   usable path — 25.7 / 19.0 t/s, versus 2.8 t/s forced onto Triton.
+3. Therefore the upstream #54965 evaluation is **closed as non-applicable**
+   rather than "to be measured": there is no configuration on this stack where
+   the Triton WNA16 dense arm wins.
+
+Also recorded for the record: the asymmetric checkpoint reads 25.7/19.0 t/s
+against the QAT symmetric one's 26.0/19.0 at the same settings, i.e. the
+zero-point layout costs nothing on the Exllama rail.
