@@ -8,6 +8,44 @@ the date an investigation began. Since 2026-09-27 open work is tracked as
 GitHub issues on `KIntegrated/vllm-gfx906-mobydick`; `ROADMAP.md` is the ordered
 index, and closing an item means recording it here and deleting its roadmap line.
 
+## 2026-10-31 (Gemma-4: mm-prefix in the custom FA, per-layer attention by default, TP=2 dense serving, dense MTP measured as a loss)
+
+- **Multimodal-prefix (PrefixLM) spans implemented in the custom FA** (`#73`,
+  `5d6e74c9f3` + `86910e1a61`): `supports_mm_prefix()` is True, both live kernels
+  apply `(causal AND window) OR in-span` with gemma-4's window clamp, and the
+  metadata comes from `compute_mm_prefix_range_tensor` through a persistent
+  `[max_num_seqs, 8, 2]` buffer. Gate: kernel-vs-torch 2.4e-3 rel err (causal /
+  span / span+clamp), span-vs-causal output delta 26.5 %, and the gemma-4-26B VL
+  image prompt is text-identical to `TRITON_ATTN` with CUSTOM on all 25 hd-256
+  layers.
+- **Per-layer attention is the gemma-4 default** (`VLLM_GFX906_GEMMA4_MIXED_ATTN`
+  defaults on): CUSTOM on the 25 sliding hd-256 layers, `TRITON_ATTN` on the 5
+  hd-512 ones. Measured 26B-A4B (one MI50, util 0.90, maxlen 8192, multimodal,
+  client-side): Triton 865-870 tok/s prefill / 94.8 short / 67.4 @2k decode ->
+  **1076-1082 / 85.0 / 67.0-67.1**. Vision gate passes in every arm.
+- **KVLAYOUT-2 (`#75`)**: the packed-cell auto gate was capacity-only. Add
+  `CacheConfig.gfx906_fa_legacy` / `--gfx906-fa-legacy` and a window-share rule —
+  when >= 50 % of layers slide over <= 2048 tokens, auto picks the **alias cell +
+  inline-quant fp16 read**, worth 30 % of short-context decode on gemma-4 (packed
+  + Q8 side view: 65.9 / 59.7 t/s vs 85.0 / 67.0). The read path is resolved
+  lazily because the worker publishes it after model construction. Packed x
+  inline-quant is illegal, so "on" implies the alias cell.
+- **`:gemma-4-31B dense` TP=2** (`DEVLOG-gemma4-dense.md`): TP=1 is capacity-dead
+  (862 KB/token -> 6,274-token pool); TP=2 gives **106,083 tokens** at maxlen
+  32768, **383 tok/s** prefill (2.2x), **35.8 / 29.3 / 26.4 t/s** decode at
+  40 tok / 2 k / 7 k (vs 26.6 / 19.3 at TP=1), text-identical answers.
+- **Dense MTP is a measured loss** (`#76`): acceptance 2.35 at k=2 is fine, but a
+  k+1-row verify step costs ~3.7x a greedy step, so MTP runs at 0.46-0.54x greedy
+  (best arm: 10.4 t/s with the per-layer backends). Needs a rocprofv3 attribution
+  before any q_len>1 work.
+- **Gemma-4 vision validated** (`DEVLOG-gemma4-vision.md`): image prompts answer
+  correctly (288 prompt tokens, control image negative); the unquantized vision
+  tower stays bf16 and runs on upcast emulation.
+- Boot reliability (`#74`): multimodal gemma-4 under `VLLM_COMPILE` crashed in
+  the profiling run 3 of 5 boots (`dynamo call_size` on None, not reproducible
+  under logging); mitigated by serving multimodal gemma-4 with
+  `DYNAMO_TRACE_ONCE` (5/5 boots since). Text-only keeps the default mode.
+
 ## 2026-10-30 (Qwen3.8-27B VL 256k serving recipe validated; DFlash2 measured slower than MTP k=3)
 
 - **New validated configuration** (`docs/gfx906/_serve_qwen38_vl_gfx906.sh`, README
