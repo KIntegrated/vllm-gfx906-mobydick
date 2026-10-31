@@ -89,3 +89,49 @@ rail we already accelerate, the MTP arm can be measured on TP=1.
 ## VERDICT: `OPEN` — the plain-AWQ 31B loads on the accelerated rail and serves
 correctly on one MI50, at 26.6 t/s short-context / 19.3 t/s @2 k with a 6.5 k-token
 KV pool; TP=2 is required for real contexts, and the QAT arm is still unmeasured.
+
+## 2026-10-31 (later) — MTP spec decode on the dense 31B: a measured LOSS
+
+**VERDICT:** `DEAD-END` (for this stack/model/context — the mechanism is
+identified well enough to stop)
+
+**GATE:** serving, TP=1, util 0.90, maxlen 2560, bt2048, `max-num-seqs 4`,
+graph mode, text-only (`image/video/audio = 0`), identical prompt across arms
+(`prompt_sha1 5c925fdef4ed`, ~2.2 k tokens), 2 reps, client-side ITL only.
+Assistant: `google/gemma-4-31B-it-assistant` (0.93 GiB, KV-shared with the
+target; `method: mtp`, capture ladder `k+1` multiples).
+
+| arm | decode | ITL | mean acceptance length | per-rep |
+|---|---|---|---|---|
+| greedy | **19.4 t/s** | 51.5 ms | — | 19.4 / 19.4 |
+| MTP k=1 | 9.3 | 108 ms | 1.76 | 9.2 / 9.3 |
+| MTP k=2 | 8.9 | 113 ms | **2.35** (per-position 0.80) | 8.8 / 8.9 |
+| MTP k=2 + `VLLM_GFX906_GEMMA4_MIXED_ATTN=1` + alias KV | 10.4 | 96 ms | — | 10.4 / 10.4 |
+
+Acceptance is *good* (2.35 of 3 at k=2 — the drafter works); the step costs are
+the problem: greedy = 51.5 ms/step, k=2 = 113 ms × 2.35 ≈ 266 ms/step, i.e. a
+**k+1-row verify step costs ~3.7× a 1-row decode step**. MTP therefore loses
+~2× even though it produces more than two tokens per step.
+
+Candidates for the per-step blow-up (not yet separated):
+
+1. The hd-512 full-attention layers run on `TRITON_ATTN` (D=512 cannot be
+   custom-FA'd, FA-COVER-2) and q_len 2-3 is a different tile/path there than
+   q_len 1; 10 of 60 layers scan the full context at hd 512 × 4 global KV heads.
+2. The dense W4A16 GEMM is optimised for **M=1** (`q_gemm` max-ilp split TU);
+   an M=3 verify takes the unflagged path, so a 3-row step is not ~1-row cheap.
+   This is the same rail on which the Qwen3.5-27B dense MTP *won* 1.41×, so it is
+   probably not sufficient on its own — that model's layers are hd 128, not
+   mixed 256/512.
+3. Both arms capture FULL and PIECEWISE graphs (10 FULL / 12 PIECEWISE lines
+   each), so "spec forces piecewise" is **not** the explanation.
+
+The per-layer-backend arm (mixed CUSTOM sliding + Triton full, alias KV) is the
+best MTP configuration measured (10.4 t/s, and TTFT 11.1 s vs 12.9 s = +14 %
+prefill), but still 0.54× greedy.
+
+Next if this is ever revisited: attribute a spec step with rocprofv3 per-kernel
+time (which family grows: `triton_unified_attention` vs `q_gemm`/Exllama), and
+only then consider a q_len>1 dense GEMM path. Until then the dense 31B is a
+greedy-decode model on gfx906, and the MTP premise (dense decode is where spec
+decode pays) does not hold *at TP=1 with the Triton attention path*.
