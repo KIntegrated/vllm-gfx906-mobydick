@@ -861,3 +861,63 @@ def test_gfx906_moe_gemm_m1_v2_k_above_2048(K2):
         assert rel < 1e-1, f"K={K2} gemm2 maxrel={rel:.2e}"
     finally:
         E, TOPK, GS = E_old, TOPK_old, GS_old
+
+
+@pytest.mark.parametrize("N13,K13", [(1408, 2816), (2048, 2048)])
+def test_gfx906_moe_gemm_m1_v2_gemm1_optin(N13, K13):
+    """`VLLM_GFX906_MOE_M1_GEMM1=1` routes the M=1 **gemm1** (w13 scatter) call
+    to the v2 tile's direct-store epilogue (`output_topk == 0`), which existed
+    all along — only the gemm2-only dispatch gate kept it off.
+
+    Default stays the `<1,2>` tile (marker 3): the live A/B on gemma-4-26B
+    measured a wash (94.80 vs 94.70 t/s, 3 interleaved boots), because N=1408
+    forces NPT=2 and 8 waves x 11 column blocks idles most CUs.
+    """
+    import os
+
+    from vllm import _custom_ops as ops
+
+    global E, TOPK, GS
+    E_old, TOPK_old, GS_old = E, TOPK, GS
+    E, TOPK, GS = 128, 8, 32
+    try:
+        w, s, z, q, zz = _make_layer(N13, K13, "awq_kfirst", gs=GS)
+        wq, sc, zp = _repack_w4a16_gfx906_expert(w, s, z)
+        dev = "cuda"
+        torch.manual_seed(0)
+        x = (torch.randn(1, K13, dtype=torch.float16) * 0.5).to(dev)
+        topk_ids = torch.arange(TOPK, dtype=torch.int32, device=dev).view(1, TOPK)
+        sorted_ids, expert_ids, ntp = moe_align_block_size(topk_ids, 1, E)
+        empty = torch.empty(0, dtype=torch.float32, device=dev)
+
+        def gemm1():
+            c = torch.zeros(TOPK, N13, device=dev, dtype=torch.float16)
+            ops.moe_gptq_gemm_gfx906(
+                x, c, wq, sc, zp, empty, sorted_ids, expert_ids, ntp, TOPK, 1,
+                False, 0, 0,
+            )
+            return c
+
+        os.environ.pop("VLLM_GFX906_MOE_M1_GEMM1", None)
+        out_default = gemm1()
+        assert _take_path() == 3, "gemm1 default must stay on the <1,2> tile"
+
+        os.environ["VLLM_GFX906_MOE_M1_GEMM1"] = "1"
+        try:
+            out_v2 = gemm1()
+            assert _take_path() == 4, (
+                "VLLM_GFX906_MOE_M1_GEMM1=1 did not select the v2 gemm1 tile"
+            )
+        finally:
+            os.environ.pop("VLLM_GFX906_MOE_M1_GEMM1")
+
+        wdeq = _dequant_ref(w, s, zz, q, gs=GS)
+        ref = torch.zeros(TOPK, N13, device=dev, dtype=torch.float32)
+        for i in range(TOPK):
+            e = int(topk_ids[0, i])
+            ref[i] = x[0].float() @ wdeq[e].t()
+        for name, out in (("default", out_default), ("v2 gemm1", out_v2)):
+            rel = ((out.float() - ref).abs().max() / ref.abs().max()).item()
+            assert rel < 1e-1, f"gemm1 {name} maxrel={rel:.2e}"
+    finally:
+        E, TOPK, GS = E_old, TOPK_old, GS_old

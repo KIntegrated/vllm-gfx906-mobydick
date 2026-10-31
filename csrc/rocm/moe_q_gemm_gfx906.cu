@@ -649,6 +649,47 @@ int64_t take_moe_m1_dispatch_path_impl() {
   return moe_m1_dispatch_path.exchange(0);
 }
 
+// Wave/NPT ladder for the v2 M=1 tile, shared by the gemm2 path (default-on
+// since C2) and the opt-in gemm1 path (VLLM_GFX906_MOE_M1_GEMM1). Kept in one
+// place so the two call sites can never drift.
+static void launch_moe_gemm_q4_v2_by_waves(
+    int v2_waves, int npt_v2, const half* a, half* c,
+    const uint32_t* b_q_weight, const half* b_scales, const uint32_t* b_qzeros,
+    const float* topk_weights, const int32_t* sorted_token_ids,
+    const int32_t* expert_ids, const int32_t* num_tokens_post_padded,
+    int num_token_blocks, int size_m, int size_n, int size_k, int groups,
+    int top_k, int expert_weight_stride, int expert_scales_stride,
+    int expert_zeros_stride, bool mul_topk_weight, int output_topk,
+    int zero_offset, cudaStream_t stream) {
+#define V2_ARGS                                                              \
+  a, c, b_q_weight, b_scales, b_qzeros, topk_weights, sorted_token_ids,      \
+      expert_ids, num_tokens_post_padded, num_token_blocks, size_m, size_n,  \
+      size_k, groups, top_k, expert_weight_stride, expert_scales_stride,     \
+      expert_zeros_stride, mul_topk_weight, output_topk, zero_offset, stream
+  if (v2_waves == 8) {
+    if (npt_v2 == 2) {
+      launch_moe_gemm_q4_v2<512, 2, 384>(V2_ARGS);
+    } else {
+      launch_moe_gemm_q4_v2<512, 4, 384>(V2_ARGS);
+    }
+  } else if (v2_waves == 4) {
+    if (npt_v2 == 2) {
+      launch_moe_gemm_q4_v2<256, 2, 384>(V2_ARGS);
+    } else {
+      launch_moe_gemm_q4_v2<256, 4, 384>(V2_ARGS);
+    }
+  } else if (v2_waves == 2) {
+    if (npt_v2 == 2) {
+      launch_moe_gemm_q4_v2<128, 2, 384>(V2_ARGS);
+    } else {
+      launch_moe_gemm_q4_v2<128, 4, 384>(V2_ARGS);
+    }
+  } else {
+    launch_moe_gemm_q4_v2<64, 4, 768>(V2_ARGS);
+  }
+#undef V2_ARGS
+}
+
 void dispatch_moe_gemm_q4(
     const half* a, half* c, const uint32_t* b_q_weight, const half* b_scales,
     const uint32_t* b_qzeros, const float* topk_weights,
@@ -733,59 +774,12 @@ void dispatch_moe_gemm_q4(
           "whose slice size_k/waves is a multiple of 32 and <= 384, and "
           "groupsize % 32 == 0); unset the flag to fall back");
       moe_m1_dispatch_path.store(1);            // path 1: v2 gemm2
-      if (v2_waves == 8) {
-        if (npt_v2 == 2)
-          launch_moe_gemm_q4_v2<512, 2, 384>(a, c, b_q_weight, b_scales,
-              b_qzeros, topk_weights, sorted_token_ids, expert_ids,
-              num_tokens_post_padded, num_token_blocks, size_m, size_n, size_k,
-              groups, top_k, expert_weight_stride, expert_scales_stride,
-              expert_zeros_stride, mul_topk_weight, output_topk, zero_offset,
-              stream);
-        else
-          launch_moe_gemm_q4_v2<512, 4, 384>(a, c, b_q_weight, b_scales,
-              b_qzeros, topk_weights, sorted_token_ids, expert_ids,
-              num_tokens_post_padded, num_token_blocks, size_m, size_n, size_k,
-              groups, top_k, expert_weight_stride, expert_scales_stride,
-              expert_zeros_stride, mul_topk_weight, output_topk, zero_offset,
-              stream);
-      } else if (v2_waves == 4) {
-        if (npt_v2 == 2)
-          launch_moe_gemm_q4_v2<256, 2, 384>(a, c, b_q_weight, b_scales,
-              b_qzeros, topk_weights, sorted_token_ids, expert_ids,
-              num_tokens_post_padded, num_token_blocks, size_m, size_n, size_k,
-              groups, top_k, expert_weight_stride, expert_scales_stride,
-              expert_zeros_stride, mul_topk_weight, output_topk, zero_offset,
-              stream);
-        else
-          launch_moe_gemm_q4_v2<256, 4, 384>(a, c, b_q_weight, b_scales,
-              b_qzeros, topk_weights, sorted_token_ids, expert_ids,
-              num_tokens_post_padded, num_token_blocks, size_m, size_n, size_k,
-              groups, top_k, expert_weight_stride, expert_scales_stride,
-              expert_zeros_stride, mul_topk_weight, output_topk, zero_offset,
-              stream);
-      } else if (v2_waves == 2) {
-        if (npt_v2 == 2)
-          launch_moe_gemm_q4_v2<128, 2, 384>(a, c, b_q_weight, b_scales,
-              b_qzeros, topk_weights, sorted_token_ids, expert_ids,
-              num_tokens_post_padded, num_token_blocks, size_m, size_n, size_k,
-              groups, top_k, expert_weight_stride, expert_scales_stride,
-              expert_zeros_stride, mul_topk_weight, output_topk, zero_offset,
-              stream);
-        else
-          launch_moe_gemm_q4_v2<128, 4, 384>(a, c, b_q_weight, b_scales,
-              b_qzeros, topk_weights, sorted_token_ids, expert_ids,
-              num_tokens_post_padded, num_token_blocks, size_m, size_n, size_k,
-              groups, top_k, expert_weight_stride, expert_scales_stride,
-              expert_zeros_stride, mul_topk_weight, output_topk, zero_offset,
-              stream);
-      } else {
-        launch_moe_gemm_q4_v2<64, 4, 768>(a, c, b_q_weight, b_scales,
-            b_qzeros, topk_weights, sorted_token_ids, expert_ids,
-            num_tokens_post_padded, num_token_blocks, size_m, size_n, size_k,
-            groups, top_k, expert_weight_stride, expert_scales_stride,
-            expert_zeros_stride, mul_topk_weight, output_topk, zero_offset,
-            stream);
-      }
+      launch_moe_gemm_q4_v2_by_waves(
+          v2_waves, npt_v2, a, c, b_q_weight, b_scales, b_qzeros, topk_weights,
+          sorted_token_ids, expert_ids, num_tokens_post_padded,
+          num_token_blocks, size_m, size_n, size_k, groups, top_k,
+          expert_weight_stride, expert_scales_stride, expert_zeros_stride,
+          mul_topk_weight, output_topk, zero_offset, stream);
       return;
     }
   }
@@ -802,6 +796,41 @@ void dispatch_moe_gemm_q4(
   // tuning is unaffected — see select_n_per_thread). Read per call like
   // MOE_M1 (80x/step, negligible next to the launch) so tests can flip it
   // at runtime; captured graphs replay the kernel chosen at capture.
+  // gemm1 M=1 opt-in (VLLM_GFX906_MOE_M1_GEMM1=1, issue #77 lever 1): the v2
+  // tile's direct-store epilogue (`output_topk == 0`) has existed all along --
+  // only the gemm2-only dispatch gate kept gemm1 off it. Default OFF until an
+  // A/B says otherwise; gemma-4's gemm1 (N=1408, K=2816) now qualifies through
+  // the same wave selection (8 waves x 352).
+  if (block_size_m == 1 && output_topk == 0 && size_m == 1) {
+    const char* g1_env = getenv("VLLM_GFX906_MOE_M1_GEMM1");
+    const char* waves_g1 = getenv("VLLM_GFX906_MOE_M1_GEMM1_WAVES");
+    // gemma-4's gemm1 has N = 2*moe_inter = 1408 = 11 x 128, i.e. not a
+    // multiple of the NPT=4 column block (256), so pick NPT by divisibility.
+    const int npt_g1 = (size_n % 256 == 0) ? 4 : 2;
+    auto slice_ok_g1 = [&](int waves) {
+      if (waves <= 0 || size_k % waves != 0) return false;
+      const int slice = size_k / waves;
+      return slice % 32 == 0 && slice <= 384 && size_k % (waves * 32) == 0;
+    };
+    int waves_sel = 0;
+    if (waves_g1) {
+      if (slice_ok_g1(atoi(waves_g1))) waves_sel = atoi(waves_g1);
+    } else if (slice_ok_g1(8)) {
+      waves_sel = 8;
+    }
+    if (g1_env != nullptr && g1_env[0] == '1' && waves_sel > 0 &&
+        groups > 0 && (size_k / groups) % 32 == 0 &&
+        size_n % (64 * npt_g1) == 0) {
+      moe_m1_dispatch_path.store(4);          // path 4: v2 gemm1 (opt-in)
+      launch_moe_gemm_q4_v2_by_waves(
+          waves_sel, npt_g1, a, c, b_q_weight, b_scales, b_qzeros, topk_weights,
+          sorted_token_ids, expert_ids, num_tokens_post_padded,
+          num_token_blocks, size_m, size_n, size_k, groups, top_k,
+          expert_weight_stride, expert_scales_stride, expert_zeros_stride,
+          mul_topk_weight, output_topk, zero_offset, stream);
+      return;
+    }
+  }
   const char* npt_env = getenv("VLLM_GFX906_MOE_NPT");
   const bool m1_npt4 = block_size_m == 1 && output_topk == 0 &&
       npt_env != nullptr && npt_env[0] == '4';

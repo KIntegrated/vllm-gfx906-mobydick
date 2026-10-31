@@ -441,3 +441,32 @@ models with `moe_intermediate` in {2304, 2560, 2816}.
 Tests: two new cases in `tests/kernels/moe/test_gfx906_moe_gemm.py`
 (`..._v2_gemma_shapes`, `..._v2_k_above_2048`) pin both the numerics and the
 path selection; suite: **124 passed, 9 skipped**.
+
+### 2026-10-31 — #77 lever 1 (v2 M=1 tile for gemm1): implemented, measured **neutral**
+
+**VERDICT:** `NEUTRAL` — the kernel work is done and tested, the default stays off
+
+**GATE:** 3 interleaved serving boots per arm (default vs
+`VLLM_GFX906_MOE_M1_GEMM1=1`), 256-token decode at ~40-token context,
+client-side ITL.
+
+The v2 tile's direct-store epilogue (`output_topk == 0`) already existed; only
+the gemm2-only dispatch gate kept gemm1 off it. gemm1 now has an opt-in route
+through the same wave-selection helper (`launch_moe_gemm_q4_v2_by_waves`,
+factored so the gemm2 and gemm1 sites cannot drift). gemma-4's gemm1 is
+N=1408 = 11 x 128, so it needs NPT=2 (the NPT=4 column block is 256); that is
+now chosen by divisibility.
+
+| arm | rep1 | rep2 | rep3 | mean |
+|---|---|---|---|---|
+| default (`<1,2>` gemm1, marker 3) | 95.0 | 94.8 | 94.6 | **94.80 t/s** |
+| v2 gemm1 (`MOE_M1_GEMM1=1`, marker 4) | 94.9 | 94.3 | 94.9 | 94.70 t/s |
+
+A wash (-0.1 %, inside the 0.3 % arm spread): with NPT=2 the grid is 11 column
+blocks, so 8 waves x 512 threads still leave most of the 60 CUs idle — the same
+mechanism that made the 2-wave gemm2 variant lose. Numerics are identical to the
+default tile (1.75e-2 vs reference for both at N=1408/K=2816).
+
+Kept as opt-in (`VLLM_GFX906_MOE_M1_GEMM1`, plus `..._GEMM1_WAVES`), tests in
+`test_gfx906_moe_gemm_m1_v2_gemm1_optin` cover both paths and the markers
+(75 passed).
