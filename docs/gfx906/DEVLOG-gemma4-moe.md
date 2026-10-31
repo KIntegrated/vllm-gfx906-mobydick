@@ -294,3 +294,60 @@ auto arm: 68.245 / 68.239 / 68.240 / 68.221 → **68.24 t/s mean**
 (graph mode, util 0.95, pp 2048 / tg 256, max-seqs 32, 4 samples) vs
 the original 67.79 band — holds, with the ~16 MiB/layer zp stream
 gone. Triton arm unchanged by MED-1 (37.81 from the original A/B).
+
+## 2026-10-31 — decode-step budget: the remaining block is the MoE (non-FA candidates measured, one refuted)
+
+**VERDICT:** `NEUTRAL` for the lm_head / shared-expert workstream (no win available),
+`OPEN` for the MoE (the only large block left)
+
+**GATE:** graph-captured single-family microbenches at the model's exact shapes
+(mclk 350 MHz in *both* standalone and serving, so DVFS is not a confounder),
+plus the live-stack `--moe-backend triton` A/B. Logs `/local/tmp/bench_*`.
+
+Per-family, M=1 (the decode shape), 100 graph replays each:
+
+| family | ATen `F.linear` | **LLMM1 rpb4** (what the model runs) | tuned `dense_gemv_gfx906` (K padded 2816->3072) | W8A16 `dense_gemv_i8_gfx906` |
+|---|---|---|---|---|
+| lm_head (N=262144, K=2816) | 7.7 ms (192 GB/s) | **1.80 ms (818 GB/s)** | 1.89 ms (852 GB/s) -> 0.96x | 1.39 ms (533 GB/s) -> 1.30x |
+| shared gate_up (N=4224, K=2816) | 549 us (43 GB/s) | **34.1 us (698 GB/s)** | 42.6 us -> 0.80x | 31.0 us (383 GB/s) -> 1.10x |
+| q_proj (N=4096, K=2816) | 546 us (42 GB/s) | **33.0 us (699 GB/s)** | 39.3 us -> 0.86x | 31.5 us -> 1.05x |
+
+Findings:
+
+1. **The K-divisibility gap is real but harmless.** `dense_gemv_gfx906` needs
+   `kchunk in {512,1024,2048,4096}` dividing K, and K=2816 = 11x256 divides none
+   of them, so the tuned GEMV cannot be selected for this model — but the
+   dispatcher already falls back to **LLMM1 rpb4**, which runs at 700-820 GB/s
+   (80-85 % of the MI50 ceiling). The obvious "wire the tuned GEMV in" fix is a
+   measured **loss** (0.80-0.96x), even before paying the K-padded weight copy.
+2. **ATen's M=1 half GEMV (192 GB/s) is never used here** — it is what made the
+   first pass look like a 4-13x opportunity. Do not benchmark this model's
+   linears with `F.linear`.
+3. **W8A16 is the only traffic-reducing option, and it is small**: half the bytes
+   but only 383-533 GB/s of kernel efficiency, so net 1.05-1.30x: lm_head
+   1.80 -> 1.39 ms and the 30 shared experts ~1.5 -> ~1.4 ms, i.e. **~0.5 ms/step
+   (~4 %)** for an offline quantisation plus a quality gate. Not worth it alone.
+4. **Softcap and the sampler are already noise**: tanh over 262144 = 11 us,
+   greedy argmax = 21 us (0.3 % of a step). The monotone-softcap skip for greedy
+   is still a correct micro-cleanup, not a perf item.
+
+**Reconstructed budget for an 11.8-12 ms decode step** (measured pieces):
+
+| block | ms/step | how |
+|---|---|---|
+| MoE (routed experts + routing + gather/scatter) | **~6 (50 %)** | step minus the measured rest; `--moe-backend triton` costs +14.6 ms/step |
+| lm_head (fp16, LLMM1) | 1.8 | microbench |
+| 30 shared experts (fp16, LLMM1) | ~1.5 | microbench x30 |
+| attention linears (W4A16) | ~0.9 | 0.48 GB at ~q_gemm bandwidth |
+| attention kernels (25 CUSTOM + 5 Triton) | ~1.5 | FA-vs-Triton A/B |
+| softcap + sampler | 0.03 | microbench |
+
+So the non-FA conclusion: **everything except the MoE is already within ~20 % of
+a bandwidth-bound floor**, and the actionable list is MoE-side —
+`VLLM_GFX906_MOE_BM/MOE_NPT/MOE_M1` sweep for (E=128, N=704, K=2816, top-8),
+`C5` shared-expert chain fusion (150-250 us), `C7` persistent/cooperative MoE
+block, and the Triton routing kernel.
+
+Caveat recorded with the numbers: short-context decode varies **+-10 % per
+process** on this box (the same default arm measured 85.0 and 94.4 t/s in two
+boots), so anything below ~10 % needs interleaved, repeated boots to be believed.
