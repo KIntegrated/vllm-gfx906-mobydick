@@ -282,10 +282,22 @@ Ref: `DEVLOG-nemotron-h.md`.
 In-repo recipes are done; the remaining edit is the protected file plus the
 session `canary.sh` line.
 
-### GEMMA4-1f — templated reference gate for Gemma-4 / Muse-Glimmer · [#24](../../issues/24)
+### ~~GEMMA4-1f — templated reference gate for Gemma-4 / Muse-Glimmer~~ · [#24](../../issues/24) · CLOSED 2026-10-26
 
-Record a templated reference (or decide `ift_chat_gate.py` is the gate and drop
-the PPL form). Ref: `benchmarks/kernels/gfx906/ift_chat_gate.py`.
+`ift_chat_gate.py` is the gate (`a349f0cdda`): `BENCH_SAVE_REF`/`BENCH_REF`,
+top-1 exact + <= 0.5 nats, verified in both directions.
+
+### ~~GEMMA4-TP2 — dense 31B at TP=2~~ · done 2026-10-31
+
+TP=1 was capacity-dead (6,274-token pool); TP=2 gives 106,083 tokens at maxlen
+32768, 383 tok/s prefill (2.2x) and +52 % decode at 2 k. Ref:
+`DEVLOG-gemma4-dense.md`.
+
+### GEMMA4-3 — dense MTP is a measured 2x loss · [#76](../../issues/76)
+
+Acceptance is fine (2.35 at k=2) but a k+1-row verify step costs ~3.7x a greedy
+step, so MTP runs at 0.46-0.54x. Needs a per-kernel attribution (rocprofv3)
+before any q_len>1 work is worth doing. Ref: `DEVLOG-gemma4-dense.md`.
 
 ### UPR-1 — upstream queue (vLLM): U1–U5 · [#32](../../issues/32)
 
