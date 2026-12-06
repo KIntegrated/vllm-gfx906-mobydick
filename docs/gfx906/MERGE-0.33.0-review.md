@@ -176,4 +176,14 @@ environmental, **none merge-induced**:
 circular import (fork `qwen4_exp.family` import deferred into the using methods)
 and the `test_ple_mmap_shards` guard.
 
-**Still to do:** TP=2 serving smoke.
+**TP=2 serving smoke** (`QuantTrio/Qwen3.5-35B-A3B-AWQ`, fork V1 recipe,
+max-len 8192, MoE/EP): boot `rc=0` (`/health` 200 after ~845 s cold / ~435 s warm),
+chat request returned `"Paris"` (`finish=stop`, 153 completion tokens),
+SIGTERM teardown clean, VRAM back to baseline. Caveat hit on the first attempt:
+the leftover `syv9_phase_plugin` (site-packages entry point) installs a forward
+hook calling `open()` inside the traced graph → AOT `Failed to trace builtin
+operator open`; `VLLM_PLUGINS=gfx906_fa` fixes it (already in the root AGENTS).
+
+**Verdict:** build, op schemas, PPL, and TP=2 serving are all green; the unit
+suites are green except pre-existing/environmental failures. **No merge-induced
+regression found.**

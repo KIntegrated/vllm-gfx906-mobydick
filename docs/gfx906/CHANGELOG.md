@@ -8,6 +8,31 @@ the date an investigation began. Since 2026-09-27 open work is tracked as
 GitHub issues on `KIntegrated/vllm-gfx906-mobydick`; `ROADMAP.md` is the ordered
 index, and closing an item means recording it here and deleting its roadmap line.
 
+## 2026-12-06 (0.33.0 merge landed — 37 conflicts, built, PPL + TP=2 serving green)
+
+- **Branch `gfx906/v0.33.0`**, cut from `main` (`40502a1d24`) and merged with
+  upstream **`v0.33.0`** (`4ba787ec99`) as merge commit **`bc72c461e4`** — 940 fork
+  / 943 upstream commits, **37 conflicted files**. Per-file record:
+  `MERGE-0.33.0-review.md`.
+- Took upstream's `kv_cache_utils.py` → `kv_cache_planning.py` split, the PLE
+  embedding-method refactor (`ple_layer.py`, **option A** — the fork's bespoke
+  `MmapShardedNGramEmbedding` stays on `main` / PR #53, revisit after testing),
+  the ROCm `attention_dispatch.cu` split, the `humming.py` workaround removal,
+  and the `triton_unified_attention` `use_3d` condition.
+- Kept the fork's gfx906 paths (custom FA, packed KV, skinny8/GEMV dispatch,
+  max-ilp scheduler, unconditional `moe_wna16.cu` on ROCm) and ported the
+  U6/BOLT-2 dflash context-KV row-0 fix into upstream's `_prepare_graph_replay`.
+- Built gfx906-only with `MAX_JOBS=2`; op schemas match the merged Python.
+  PPL: dense `Qwen3.8-27B-AWQ-INT4` **10.5472** (exact baseline), MoE
+  `Qwen3.5-35B-A3B-AWQ` **15.9752** (band 15.94-16.02) — 0 top-20 misses each.
+  TP=2 serving smoke returned `"Paris"` and tore down clean.
+- **Post-merge fixes** (`2865373d97`): circular import from the fork's
+  `vllm.models.qwen4_exp.family` top-level imports in
+  `config/{vllm,speculative}.py` (deferred into the using methods); the
+  `test_ple_mmap_shards` skip guard.
+- torch stays **2.13.0+gfx906** (upstream 0.33 pins 2.14.0); `orjson>=3.11.6`
+  installed (declared dep, missing from the venv).
+
 ## 2026-12-06 (pre-0.33 housekeeping — VLLM_GFX906_ALIGN_M1's compile-hash default)
 
 - **`VLLM_GFX906_ALIGN_M1`'s `envs.py` registration still defaulted to `"1"`**
