@@ -8,6 +8,17 @@ the date an investigation began. Since 2026-09-27 open work is tracked as
 GitHub issues on `KIntegrated/vllm-gfx906-mobydick`; `ROADMAP.md` is the ordered
 index, and closing an item means recording it here and deleting its roadmap line.
 
+## 2026-12-06 (pre-0.33 housekeeping — VLLM_GFX906_ALIGN_M1's compile-hash default)
+
+- **`VLLM_GFX906_ALIGN_M1`'s `envs.py` registration still defaulted to `"1"`**
+  after `427c445723` (REL30-1) flipped the read site to `"0"`; `a12f960a6d` had
+  registered it default-on before that flip. Registration only feeds
+  `compile_factors()`, so the unset/OFF default hashed as ON and
+  `VLLM_GFX906_ALIGN_M1=1` produced the *same* hash — a graph compiled with the
+  fused align disabled could be replayed with it enabled. The default is now
+  `"0"`; effective behaviour is unchanged (the read site was already OFF) and
+  the compile cache is invalidated once.
+
 ## 2026-10-31 (Gemma-4: mm-prefix in the custom FA, per-layer attention by default, TP=2 dense serving, dense MTP measured as a loss)
 
 - **Multimodal-prefix (PrefixLM) spans implemented in the custom FA** (`#73`,

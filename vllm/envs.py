@@ -1532,7 +1532,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # otherwise replay a graph compiled under the other setting. Registering a
     # var only adds it to the hash -- the read site keeps its own default.
     # MoE align-M1 tile
-    "VLLM_GFX906_ALIGN_M1": lambda: os.environ.get("VLLM_GFX906_ALIGN_M1", "1") == "1",
+    "VLLM_GFX906_ALIGN_M1": lambda: os.environ.get("VLLM_GFX906_ALIGN_M1", "0") == "1",
     # dense GEMV kernels
     "VLLM_GFX906_DENSE_GEMV": lambda: os.environ.get("VLLM_GFX906_DENSE_GEMV", "1") != "0",
     # down-projection GEMV
