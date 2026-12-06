@@ -26,6 +26,36 @@ by reading conflict markers.
 Do **not** use it for feature work on top of a merged base — that has its own
 dev-log conventions (`docs/gfx906/AGENTS.md`).
 
+## Pre-merge housekeeping (on `main`, before the branch exists)
+
+Run these before cutting `gfx906/vX.Y.Z`; each has bitten a past train.
+
+1. **Promote the current line to `main`.** `main` must be a strict ancestor of
+   the line you are leaving, and you promote the **branch tip**, not the release
+   tag (post-release fixes keep landing on the branch). Past promotions were
+   fast-forwards, recorded in `CHANGELOG.md` with the hash:
+
+   ```bash
+   git fetch origin
+   git rev-list --count gfx906/vOLD..main        # must be 0, or reconcile first
+   git checkout main && git merge --ff-only gfx906/vOLD
+   git push origin main
+   ```
+   An "orphan" commit on an older `gfx906/vX.Y.Z` branch is usually a re-authored
+   duplicate already on `main` — `git log --grep <subject>` will find its twin.
+2. **Working tree clean.** `git status --porcelain` empty; commit or remove
+   stray untracked files so they do not ride along through the merge.
+3. **Stale-verdict sweep** — `docs/gfx906/AGENTS.md` merge-train rule 6. Not
+   optional; three times a stale comment has sent a session the wrong way.
+4. **Decide the build stack.** Upstream usually moves torch / triton /
+   transformers with the release. Keep the working gfx906 torch build, **record
+   the gap** (which upstream optimizations it puts out of reach), and do not
+   silently swap the toolchain.
+5. **Cut the branch from the promoted `main`:**
+   `git checkout -b gfx906/vX.Y.Z main`.
+6. **Prune stale branches** (e.g. a lingering `gfx906/main`) so the topology
+   stays obvious.
+
 ## Approach
 
 ### 0. Scope first (before touching the tree)
@@ -199,6 +229,22 @@ Then verify the schemas actually changed:
     removed killed the fork's `#47042` guard (fixed 2026-09-26); the
     `VLLM_PREFIX_CACHE_RETENTION_INTERVAL` env removal crashed `arg_utils.py`'s
     deprecated-env read. Both were in the notes under "Breaking Changes".
+
+## Release, promotion & the next train
+
+- **One `RELEASE-X.Y.Z.md` snapshot** per release: what it is (base, merge
+  commit, conflict count), a gates table, and an explicit *not-validated* list.
+- **One `MERGE-X.Y.Z-review.md`** per-file resolution sheet: structural changes,
+  conflicts resolved (file / class L-G-C-D / resolution), remaining conflicts,
+  porting opportunities, breaking changes that bite the fork, what is not
+  testable on this box, the validation log, and next steps.
+- **Promotion** advances `main` to the release-branch tip (fast-forward) and is
+  recorded in `CHANGELOG.md`; fork releases are tagged `gfx906/vX.Y.Z-final`
+  (see `git tag -l 'gfx906/*'`).
+- **Choose the next base from a released tag, never an rc**, and prefer the
+  newest release rather than merging several in sequence. `gh release list`
+  plus `--json body` reads the notes; release notes omit or mislabel bugfixes,
+  so re-check the ones you care about against the fetched tag's source.
 
 ## Repo hazards that bite during a merge session
 
