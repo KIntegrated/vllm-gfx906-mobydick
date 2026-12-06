@@ -138,11 +138,42 @@ QSA / Qwen3.8-Flash-Next serving (checkpoint still downloading), DeepSeek-V4/V4.
 and Kimi-K3 AMD paths, AITER MegaMoE, RDNA items, PP/PCP/DCP and KV-connector
 changes, SM90/SM100-only kernels, XPU/CPU backends, the Rust frontend.
 
-## 5. Next steps
+## 5. Build & validation log (2026-12-06)
 
-1. Resolve conflicts file-by-file (suggested order: small/glue first, then the
-   heavy hand-merges `qwen4_exp/amd/ple_layer.py`, `platforms/rocm.py`,
-   `model_executor/layers/utils.py`, `model_runner.py`, `kv_cache_utils.py`).
-2. `post-merge-sweep.sh`.
-3. Rebuild extensions with `MAX_JOBS` capped for 16 GB RAM (not the skill's 10).
-4. Validation ladder (fork unit suites -> dense+MoE PPL -> TP=2 serving smoke).
+Built with `MAX_JOBS=2` (16 GB RAM), gfx906 only: `_C`, `_C_stable_libtorch`,
+`cumem_allocator`, `fs_io_C`, `_gfx906_fa_C`, `_moe_C_stable_libtorch`,
+`_rocm_C`, `_rocm_C_skinny`, `spinloop` — `rc=0`, no errors, RAM stayed >=8 GiB
+free. Op schemas match the merged Python: `_C::gptq_gemm(a, b_q_weight,
+b_gptq_qzeros, b_gptq_scales, bool, bool, int)` (7 args, matches
+`auto_awq.py:955` / `exllama.py`).
+
+**PPL probe** (in-process, eager, util 0.95, fp16, 12 prompts / 359 tokens):
+
+| model | PPL | band | verdict |
+|---|---|---|---|
+| dense `cyankiwi/Qwen3.8-27B-AWQ-INT4` | **10.5472** | 10.5472 (exact baseline) | pass, 0 top-20 misses |
+| MoE `QuantTrio/Qwen3.5-35B-A3B-AWQ` | **15.9752** | 15.94-16.02 | pass, 0 misses |
+
+The first MoE attempt died in weight load with `hipErrorLaunchFailure` (the
+known load-lottery wedge, AGENTS); the retry was clean — not merge-induced.
+
+**Unit suites** (787 passed, 89 skipped, 19 failed) — all 19 pre-existing or
+environmental, **none merge-induced**:
+
+- 12 in `tests/models/qwen4_exp/test_config.py`: `config.qsa_block_topk` is a
+  property of the fork's `vllm/models/qwen4_exp/config.py`, deleted by upstream
+  #57387 (transformers now supplies the config); absent on `main` too.
+- 4 `test_rocm_mm_prefix_lm_disables_chunked_mm_input`: pass a `SimpleNamespace`
+  without `cache_config` to `RocmPlatform.check_and_update_config`; identical on
+  `main`.
+- 1 `test_resolve_cudagraph_mode_gfx906_spec_cg_small_restores_sizes`: passes
+  `tensor_parallel_size=` which the signature dropped in the 0.32 merge;
+  identical on `main`.
+- 2 `test_rope_customization` / `test_eagle_draft_model_config`: HF 403 on a
+  gated model, network/auth.
+
+**Post-merge fixes** (commit `2865373d97`): the `config/{vllm,speculative}.py`
+circular import (fork `qwen4_exp.family` import deferred into the using methods)
+and the `test_ple_mmap_shards` guard.
+
+**Still to do:** TP=2 serving smoke.
