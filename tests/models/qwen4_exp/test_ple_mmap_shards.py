@@ -46,6 +46,13 @@ ple = pytest.importorskip(
     "vllm.models.qwen4_exp.amd.ple_layer",
     reason="qwen4_exp AMD model code is not importable in this build",
 )
+if not hasattr(ple, "MmapShardedNGramEmbedding"):
+    pytest.skip(
+        "MmapShardedNGramEmbedding is a fork-only path; on the v0.33 line the "
+        "PLE table uses upstream's embedding-method implementation "
+        "(MERGE-0.33.0-review.md, ple_layer.py option A).",
+        allow_module_level=True,
+    )
 
 NUM_SHARDS = 3
 CAPACITY = 8  # rows per shard

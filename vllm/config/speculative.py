@@ -15,7 +15,6 @@ from vllm.config.model import HfOverrides, ModelConfig
 from vllm.config.parallel import ParallelConfig
 from vllm.config.utils import config, replace
 from vllm.logger import init_logger
-from vllm.models.qwen4_exp.family import is_qwen4_exp_model_type
 from vllm.transformers_utils.config import get_hf_text_config, iter_rope_parameters
 from vllm.utils.hashing import safe_hash
 from vllm.utils.import_utils import LazyLoader, has_arctic_inference
@@ -913,6 +912,11 @@ class SpeculativeConfig:
             hf_config.update(
                 {"n_predict": n_predict, "architectures": ["Qwen3NextMTP"]}
             )
+        # Imported here, not at module scope: vllm.models.qwen4_exp.__init__ pulls
+        # in hyperconnection, which imports vllm.config -- a cycle that fires while
+        # vllm.config is still initializing (speculative is imported from it).
+        from vllm.models.qwen4_exp.family import is_qwen4_exp_model_type
+
         if is_qwen4_exp_model_type(hf_config.model_type):
             hf_config.model_type = "qwen4_exp_mtp"
         if hf_config.model_type == "qwen4_exp_mtp":

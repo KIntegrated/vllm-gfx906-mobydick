@@ -22,7 +22,6 @@ from pydantic import ConfigDict, Field, model_validator
 
 import vllm.envs as envs
 from vllm.logger import enable_trace_function_call, init_logger
-from vllm.models.qwen4_exp.family import needs_ple_ngram_split
 from vllm.platforms import current_platform
 from vllm.transformers_utils.runai_utils import is_runai_obj_uri
 from vllm.triton_utils import HAS_TRITON
@@ -2190,6 +2189,10 @@ class VllmConfig:
             # is a stream prefetch over a device-side table, with no such op
             # registered) keeps full-graph capture too.
             from vllm.platforms import current_platform
+
+            # Imported locally: vllm.models.qwen4_exp.__init__ -> hyperconnection
+            # -> vllm.config, which is still initializing at module scope.
+            from vllm.models.qwen4_exp.family import needs_ple_ngram_split
 
             is_rocm = current_platform.is_rocm()
             _qwen4_exp_ple_model = any(
