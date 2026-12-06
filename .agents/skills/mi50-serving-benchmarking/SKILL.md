@@ -1,0 +1,134 @@
+---
+name: mi50-serving-benchmarking
+description: Measure vLLM serving (TTFT and decode rate) on this box's 2x MI50 stack so the number is real. Use when asked for t/s, ITL, TTFT or a serving A/B on a vLLM server or on the in-process LLM class — and whenever a "slow" or "fast" result conflicts with a recorded band, or an engine log line is about to be quoted as a throughput figure.
+---
+
+# Serving benchmarks that survive review (2x MI50, gfx906)
+
+The number that counts is **client-side**: TTFT (request send → first streamed
+token) and **ITL / decode rate** (first token → last token). Everything the
+engine prints about throughput is per-step work with inter-step gaps excluded;
+it can be wrong by multiples and is not self-consistent (top-level `AGENTS.md`,
+`DEVLOG-kv-formats.md`). Bench the metric, not the proxy.
+
+## 1. The measurement that is wrong five different ways
+
+```python
+# WRONG — five defects, all seen in one session (2026-10-30)
+t0 = time.perf_counter()
+r = client.chat.completions.create(...)          # (1) prefill inside the window
+dt = time.perf_counter() - t0
+tps = r.usage.completion_tokens / dt             # hmm
+```
+
+1. **Prefill contamination.** `tokens/wall` over a whole request includes the
+   prompt. At 8k prompt vs 1k prompt that alone moves the "decode" rate by 3-4x.
+   Split at the first streamed token; report TTFT separately.
+2. **Counting chunks, not tokens.** With `--reasoning-parser qwen3` the delta
+   field is `delta.reasoning` and it **coalesces several tokens into one
+   chunk**. Counting deltas undercounted tokens ~3x and produced a uniform
+   "this build is 3x slow" that survived four server reboots and a canary run.
+   Take the token count from `usage.completion_tokens`
+   (`stream_options={"include_usage": True}`); use the chunk arrival time only
+   for the clock.
+3. **Reasoning vs content.** A thinking model streams `reasoning` first; a
+   counter that only looks at `delta.content` sees zero tokens and silently
+   reports the *whole* wall time as "decode".
+4. **Engine-log throughput.** Never. See §5.
+5. **Prefix-cache hits billed as prefill.** A repeat of the same prompt is a KV
+   cache hit (39.9 s once, then 4.35 s) — not a first-call cost. Use distinct
+   prompts, or set `--no-enable-prefix-caching` for the arm.
+
+## 2. The harness
+
+```python
+def run(text, max_tokens):
+    t0, first, n = time.perf_counter(), None, 0
+    for ch in client.chat.completions.create(
+        model=M, messages=[{"role": "user", "content": text}],
+        max_tokens=max_tokens, temperature=0, stream=True,
+        stream_options={"include_usage": True},
+    ):
+        if ch.choices:
+            d = ch.choices[0].delta
+            if d.content or getattr(d, "reasoning", None) or d.tool_calls:
+                first = first or time.perf_counter()
+        elif getattr(ch, "usage", None) is not None:
+            n = ch.usage.completion_tokens
+    end = time.perf_counter()
+    return dict(ttft=first - t0,
+                tps=(n - 1) / (end - first),          # decode only
+                itl_ms=1000 * (end - first) / (n - 1))
+```
+
+Rules that make the sample comparable:
+
+- **Warm up** with a full-length decode first: spec-decode Triton kernels
+  (`_rejection_kernel`, `_prepare_dflash_inputs_kernel`, …) JIT on first use, and
+  the first long prefill is slow for reasons unrelated to steady state.
+- **`max_tokens` must actually apply.** `extra_body={"ignore_eos": True}` on
+  `/v1/chat/completions` is dropped by this build — requests stop at EOS, so
+  ask for enough tokens and check `usage.completion_tokens` grew.
+- **Distinct prompts per sample** (rotate content, not a label: an arm label
+  inside a tokenized prompt shifts the window — see `AGENTS.md` 2026-09-14).
+- **≥3 reps per (arm, length)**, and report the spread; on this stack
+  acceptance/t/s moves several percent between identical reps.
+- **Interleave arms** (A,B,B,A) or repeat the first arm last. Sequential arms
+  confound order with the variable; a same-boot re-run of one build gave
+  −0.37 accept (~10 %) as a pure order/elapsed effect.
+- **Sample mclk** during the window (`rocm-smi --showclocks`). Idle is 350 MHz,
+  burst 800, sustained 1000 — a 60 s decode ramps, a 5 s one may not. There is
+  no passwordless `sudo` here, so `docs/gfx906/gfx906_perf.sh on` is not
+  available to an agent: ramp with sustained load and state the clock.
+- **State the context length and max-model-len.** Decode at 1k/8k/32k differs
+  (ITL 20 → 26 ms measured on the same arm).
+
+## 3. Sanity gates before you believe a slow result
+
+1. **Host canary** (≈60 s, TP=1, GPU0, `docs/gfx906/degradation_details.md`):
+   healthy ≈40-47 t/s, degraded <25 → reboot, do not record spec numbers.
+   A host in the degraded state runs *plain* decode normally and collapses
+   sync-cadence-heavy spec decode — exactly the shape of a "regression".
+2. **Like-for-like control.** Before blaming a flag, boot the *recorded* config
+   (its maxlen, its vision setting, its ladder) and measure with the same
+   harness. Four configs were compared this way before the bug turned out to be
+   in the harness, not the builds.
+3. **Acceptance vs step cost.** For spec decode, `t/s = tok/step ÷ ms/step`;
+   a slow arm is either low acceptance (draft quality/list) or a slow step
+   (kernel/backend). Do not reason about the mix from `t/s` alone.
+4. **Drafter backend.** Grep the boot log for
+   `Found incompatible backend(s) … Overriding with` — a drafter that fell back
+   to `ROCM_ATTN`/Triton drafts nothing and is slow.
+5. **Headroom advisory.** Our FA backend prints
+   `GFX906_FA: long-context activation demand X GiB exceeds free device memory Y GiB`.
+   If it fired, the arm is OOM-adjacent and its numbers (and its crashes) are
+   about memory, not speed.
+
+## 4. Memory-shaped results
+
+An engine that boots is not an engine that serves. For vision and 256k
+configs, test **one image request, one long text prefill, and B=max_num_seqs**
+before recording numbers — that trio is what fails first, and a pass at
+util 0.92 with a 1k text prompt means nothing
+(`README.md` "Validated configuration", 2026-10-30: 0.92 dies on the first
+image, 0.87 on an 8k prefill, 0.82 clean).
+
+## 5. Never quote these as throughput
+
+- `Avg prompt throughput` / `Avg generation throughput` engine lines and any
+  metric derived from them (measured 1121 tok/s while the client saw 39.2 s).
+- `vllm:spec_decode_num_*` — fine for *ratios* (acceptance per position), not
+  for timing.
+- tokens ÷ *configured* prompt length: harnesses must report `pp_actual`.
+- Browser/profiler traces for wall-time verdicts on this torch build (no
+  kineto GPU domain; see `ttft-prefill-stall.md` §13.1).
+
+## 6. Reporting template
+
+```
+arm <name> (<full flag diff>), boot <time>, mclk <median> MHz
+  @1k : TTFT 2.89 s, decode 46.0/47.8/49.3 t/s (ITL 20.3-21.7 ms), KV pool N tok
+  @8k : TTFT 20.0 s, decode 42.9 t/s (23.3 ms)
+  @32k: TTFT 92.3 s, decode 38.0 t/s (26.3 ms)
+  B=4 : 18.4 t/s/req, 73.4 aggregate
+```
