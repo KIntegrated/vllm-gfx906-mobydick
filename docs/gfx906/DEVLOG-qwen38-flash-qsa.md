@@ -6,6 +6,47 @@
 > bf16-only site inventory, the ISA facts and the kernel timings live there; not
 > restated per entry). Newest entry first.
 
+## 2026-12-06 — Flash-Next on `main`: loads + serves at TP=4, but disk-bound and incoherent
+
+**VERDICT:** `SERVES-BUT-BROKEN`. After three amd-path fixes the real checkpoint loads
+at TP=4 and answers `/health`, but the decode rate is **~3.5 t/s** (disk-bound by the
+95.37 GiB PLE table on this 16 GiB-RAM box) and the output is **incoherent** — raw
+`/v1/completions` too, so it is not a chat-template or parser artefact. TP=4 transport is
+sound: a 4-GPU NCCL `all_reduce` passes in both a small and a 1024×64 shape, so the
+corruption is in the model path, not the collectives.
+
+**GATE:** `cyankiwi/Qwen3.8-Flash-Next-AWQ-INT4` (`Qwen4ExpForConditionalGeneration`,
+AWQ-INT4/group-32, 176 GiB, 38 shards) at TP=4 + EP, fp16, V2 runner, util 0.91,
+`--max-model-len 147456`, MTP k=3, block 64 — the serve script's tester config, on
+`main` + the fixes below. Client-side (`/local/tmp/qsa_report.py`,
+`/local/tmp/diskcheck.py`): TTFT 3.8–28.7 s, decode **3.3–4.6 t/s** (ITL ~220–300 ms),
+KV pool **340,112 tokens**; 96 decoded tokens cost **1.45 GB of `sdb` reads** (56 MB/s,
+io-busy 4711 %) — the 95.37 GiB table cannot be cached in 16 GiB RAM, so every step
+re-reads it from the SATA SSD. Engine acceptance 1.00 (MTP drafts never accepted).
+4× MI50 sat at 29.7/32 GiB, and the 4-way cold `torch.compile` OOM-killed a worker
+(global OOM, 16 GiB + 4 GiB swap) — a 16 GiB `/biglocal/swapfile` was added to boot.
+
+**Three amd-path fixes were needed just to load it** (`gfx906/flash-next-serve` off
+`main` `40502a1d24`): (1) `amd/ple_layer.py:24` imported
+`vllm.transformers_utils.configs.qwen4_exp`, deleted on main by `e3cae8d2ac` — the
+config now comes from `transformers`, as `family.py` already documents; (2)
+`amd/model.py` carried NVIDIA's merged-`kv_proj` `WeightsMapper` /
+`packed_modules_mapping` entries while amd's own PLE layer and the checkpoint are split
+`key_proj`/`value_proj` (the upstream sync copied them across); (3)
+`build_ple_shard_layout`'s #40 guard required the shard rows to *equal* the id space,
+but this checkpoint pads each of the 128 shards to the runtime stride (2,500,012 →
+320,001,536 rows vs a 320,001,446 id space; the trailing 90 rows are never addressed).
+Relaxed to refuse only a shortfall (`total < vocab_size`), padding bounded to one row
+per shard.
+
+**Limits / open:** quality was never gated by the tester (the handover says so), so the
+garbage may be a further amd-path bug, a bad bf16→fp16 cast, or a conversion problem —
+not distinguished here. `qsa-fn` (the tester's branch) cannot run on this box either:
+its PLE is device-resident (95.37 GiB / 4 = 23.8 GiB/rank + 21.8 GiB weights > 32 GiB)
+and `--cpu-offload-gb` would need ~60 GiB of host RAM. **Residue:** the three fixes are
+unvalidated beyond "it loads"; the padding relaxation is a judgement call on #40's
+fail-closed guard.
+
 ## 2026-10-05 — QSA-FN-12 (cudagraph mode) and QSA-FN-15 arm A (PLE offload), decided on a real checkpoint
 
 **VERDICT:** `DEAD-END` for full-graph capture of the Qwen4Exp path on this HIP ·

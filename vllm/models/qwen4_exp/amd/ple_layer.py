@@ -21,9 +21,7 @@ from vllm.model_executor.layers.mamba.mamba_utils import (
     is_conv_state_dim_first,
 )
 from vllm.model_executor.models.utils import AutoWeightsLoader
-from vllm.transformers_utils.configs.qwen4_exp import (
-    Qwen4ExpTextConfig,
-)
+from transformers import Qwen4ExpTextConfig
 from vllm.utils.torch_utils import direct_register_custom_op
 from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
 from vllm.v1.attention.backends.short_conv_attn import (
@@ -126,12 +124,26 @@ def build_ple_shard_layout(
 
     total = sum(rows)
     if vocab_size:
-        if total != vocab_size:
+        # A checkpoint may pad every shard up to the uniform stride the runtime sizes
+        # it with (the id space rounded up to a whole number of rows per shard), so
+        # the rows can exceed the id space by up to one per shard. Those rows sit
+        # past the highest id and are never addressed. A *shortfall* is the
+        # dangerous case (#40): ids would index off the end of the last shard.
+        if total < vocab_size or total - vocab_size >= num_shards:
             raise ValueError(
                 f"PLE ngram shards hold {total} rows but the model's ngram id space "
                 f"is {vocab_size} (shards: {list(rows)}). The checkpoint's split and "
                 "its vocab layout disagree, so a lookup could not be mapped to a row "
                 "that the checkpoint meant to store there; refusing to serve."
+            )
+        if total > vocab_size:
+            logger.info(
+                "PLE ngram shards hold %d rows for an id space of %d; the trailing %d "
+                "rows are the checkpoint's padding to the runtime's uniform shard "
+                "stride and are never addressed.",
+                total,
+                vocab_size,
+                total - vocab_size,
             )
         canonical = canonical_ple_shard_rows(num_shards, shard_row_capacity, vocab_size)
         if list(rows) != canonical:
