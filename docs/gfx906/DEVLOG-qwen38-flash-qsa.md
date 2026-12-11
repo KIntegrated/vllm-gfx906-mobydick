@@ -6,6 +6,36 @@
 > bf16-only site inventory, the ISA facts and the kernel timings live there; not
 > restated per entry). Newest entry first.
 
+## 2026-12-11 (c) — QSA fusions and the tokenizer are exonerated; the artifact is the open axis
+
+**VERDICT:** `RULED OUT` for both the fused QSA prepare and the fused pre-indexer, and for the
+tokenizer. Upstream's ROCm fusions — `#59732` (QSA prepare carrying the main QK-norm/RoPE/gate
+and KV write) and `#57947` (pre-indexer) — are **live on gfx906**, because unlike the
+CUDA-gated `use_fused_qk_norm_rope_gate` neither carries a platform check (`attn_output_gate`
+is true and `head_dim=256` is a power of two, so `use_fused_qsa_prepare` resolves true).
+Switching both off changes nothing: the output is byte-identical (`，\n\n98What`), and
+`2 + 2 =` still does not prefer `4`. The tokenizer round-trips (`Qwen3_5Tokenizer`, 248077 vs
+the config's 248320, which is padding), so the prompts the model sees are correct.
+
+**Escape hatches added and kept:** `VLLM_GFX906_QSA_FUSED_PREPARE=0`,
+`VLLM_GFX906_QSA_FUSED_INDEXER=0`, plus a one-shot constructor log
+(`QSA fusions: prepare=... (attn_output_gate=... head_dim=... fused_pre_indexer=...)`) —
+without it, "off" and "was never on" are indistinguishable in a boot log.
+
+**REFRAIMING, and it matters more than the next probe.** The serve recipe and the tester's
+46.8 t/s run are for the **bf16** checkpoint — the recipe says so explicitly, and the fp16
+instruction exists because the bf16 arm dies in `rocm_unquantized_gemm_impl`. We have been
+debugging a **third-party AWQ-INT4 conversion** (`cyankiwi/Qwen3.8-Flash-Next-AWQ-INT4`) that
+neither the recipe nor the tester ever gated for quality. Ruled out so far on it: the PLE row
+mapping, both QSA fusions, the tokenizer. Still not separated: (a) the fork's amd/C++ drift
+since the last coherent QSA state (`gfx906/wht1-qsa-topk`), versus (b) the conversion itself.
+
+**Cheapest discriminator:** an external reference on the same model. The Strata session serves
+a coherent `Qwen3.8-Flash-Next` GGUF on this box, so one prompt through it decides "the fork is
+broken" from "the artifact is broken" without another vLLM boot. Failing that, the
+`wht1-qsa-topk` boot — note that checkout is a **259-file C++ rebuild in both directions**,
+which is why it was not the first move.
+
 ## 2026-12-11 (b) — PLE-stub A/B: the PLE is not the (sole) corruption
 
 **VERDICT:** `RULED OUT` as the single cause, and the cause is now *bounded*. Stubbing the
