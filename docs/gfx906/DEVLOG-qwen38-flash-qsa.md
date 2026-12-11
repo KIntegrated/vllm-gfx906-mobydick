@@ -6,6 +6,44 @@
 > bf16-only site inventory, the ISA facts and the kernel timings live there; not
 > restated per entry). Newest entry first.
 
+## 2026-12-11 — PLE shard mmap advice: 3.2x decode, 59x less disk (measured)
+
+**VERDICT:** `SHIPPED`. The mmap PLE path never told the kernel how the table is
+accessed, so every 320-byte row lookup paid the default mmap fault-around — measured
+**239x read amplification** (488 MB read for 2.05 MB of rows). `madvise(MADV_RANDOM)`
+on each shard drops it to the **13x** page-granularity floor, and on the real checkpoint
+that turns a disk-bound decode into one 3.2x faster.
+
+**GATE:** `cyankiwi/Qwen3.8-Flash-Next-AWQ-INT4`, TP=4 + EP, fp16, V2 runner, util 0.91,
+maxlen 147456, MTP k=3, 4x MI50 / 15 GiB RAM (`_serve_qsa_flash_gfx906.sh`), caches
+dropped before the boot. Same harness, warmup + 4 reps of 128 tokens
+(`/local/tmp/bench_after.py`):
+
+| | before | after |
+|---|---|---|
+| decode | 3.49 t/s | **11.07 t/s** (10.36–11.66) |
+| ITL | ~287 ms | **~90 ms** |
+| disk / token | 15.10 MB | **0.255 MB** |
+
+Isolated on one real shard (`/local/tmp/amp4.py`, 16 scattered 320 B rows per batch,
+caches dropped) with the shipped helper: 239x (488.5 MB for 2.05 MB) -> 13x (26.6 MB).
+Two cheaper-looking alternatives: `read_ahead_kb=0` on `sdb` gives the same 13x but is
+device-wide (it also kills readahead for the 176 GB sequential load);
+`vm.fault_around_bytes` does not exist on this kernel (6.8.12-acso).
+
+**Implementation:** `_advise_random()` in `amd/ple_layer.py`, called from
+`MmapShardedNGramEmbedding.set_shard`, advising the tensor's own page-aligned interior so
+it can never spill onto a neighbouring mapping; `VLLM_GFX906_PLE_MADV=off` disables it.
+Upstream's Engram PLE already advises its mapping
+(`vllm/models/deepseek_v41/common/engram.py:911`, `MADV_HUGEPAGE`); this path had none.
+
+**Limits / what is next:** decode is still ~4x off the RAM-resident band (46.8 t/s), but
+the disk is no longer the wall — 0.255 MB/token is ~5 ms/token at the measured 56 MB/s,
+while the residual ~90 ms ITL is host-side (blocking id D2H copy, the 128-shard mask
+loop, CPU `index_select`). So **RAM is not the next lever for this box; host-side PLE work
+is** — the served band should be attackable before buying 128 GB. Output is still
+incoherent, unchanged by this (separate bug).
+
 ## 2026-12-06 — Flash-Next on `main`: loads + serves at TP=4, but disk-bound and incoherent
 
 **VERDICT:** `SERVES-BUT-BROKEN`. After three amd-path fixes the real checkpoint loads
