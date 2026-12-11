@@ -218,6 +218,26 @@ def _advise_random(tensor: torch.Tensor) -> None:
         logger.debug("PLE shard madvise(MADV_RANDOM) skipped", exc_info=True)
 
 
+def _ple_debug_mode() -> str:
+    """Diagnostic stub selector for the PLE lookup.
+
+    ``VLLM_GFX906_PLE_DEBUG`` names a file whose first word selects the mode:
+    ``zeros`` drops the PLE contribution, ``row0`` keeps the lookup but sends
+    every id to row 0, anything else (or a missing file, or no env var) is
+    normal operation. Read per call so a served engine can be flipped between
+    requests instead of needing a reboot per arm.
+    """
+    path = os.environ.get("VLLM_GFX906_PLE_DEBUG")
+    if not path:
+        return "normal"
+    try:
+        with open(path) as handle:
+            words = handle.read(64).strip().split()
+    except OSError:
+        return "normal"
+    return words[0].lower() if words else "normal"
+
+
 class MmapShardedNGramEmbedding(nn.Module):
     """CPU-resident PLE ngram embedding backed directly by mmap'd safetensors
     shard tensors, with no TP sharding and no copying. Every rank maps the
@@ -331,7 +351,14 @@ class MmapShardedNGramEmbedding(nn.Module):
         if ids.device.type != "cpu":
             raise ValueError("MmapShardedNGramEmbedding requires CPU ids")
         original_shape = ids.shape
+        if _ple_debug_mode() == "zeros":
+            return torch.zeros(
+                (*original_shape, self.embedding_dim),
+                dtype=self.params_dtype or torch.get_default_dtype(),
+            )
         flat_ids = ids.reshape(-1).long()
+        if _ple_debug_mode() == "row0":
+            flat_ids = torch.zeros_like(flat_ids)
         table_rows = self.table_rows
         if flat_ids.numel() > 0:
             # One range test over the whole tensor, host-side (ids are CPU by

@@ -6,6 +6,51 @@
 > bf16-only site inventory, the ISA facts and the kernel timings live there; not
 > restated per entry). Newest entry first.
 
+## 2026-12-11 (b) — PLE-stub A/B: the PLE is not the (sole) corruption
+
+**VERDICT:** `RULED OUT` as the single cause, and the cause is now *bounded*. Stubbing the
+PLE lookup changes the output (the path is live and prompt-conditioned) but never restores
+coherence — the model degenerates instead. The corruption is in the shared forward.
+
+**GATE:** same serve/config as the entry below. A file-gated diagnostic was added to
+`MmapShardedNGramEmbedding.forward` — `VLLM_GFX906_PLE_DEBUG=<path>` names a file whose
+first word selects `zeros` (drop the PLE contribution) or `row0` (send every id to row 0);
+it is read per call, so one boot covers every arm.
+
+| arm | `The capital of France is` | `Water boils at a temperature of` |
+|---|---|---|
+| normal | `，\n\n98What` | `8;,y6igngingghtilignackingbanriprip` |
+| zeros | `!!!!!!!!!!!!!!!!` | `!!!!!!!!!!!!!!!!` |
+| row0 | `1enneen1111111111111` | `en111111111111111` |
+
+Next-token distribution, normal arm (`echo` + `logprobs`):
+
+| prompt | top-5 (logprob) |
+|---|---|
+| `The capital of France is` | `，` -1.30, `3` -1.71, `4` -2.52, `\|` -2.68, `\n\n` -2.97 — **no ` Paris`** |
+| `… the capital of Germany is` | `2` -2.80, `4` -2.98, `5` -3.80 |
+| `2 + 2 =` | `  ` -0.92, `<\|endoftext\|>` -1.01, `<\|im_end\|>` -1.88 — **` 4` not in the top 5** |
+
+So the hidden states carry prompt-dependent signal — the distribution is not degenerate —
+but the map from them to logits is semantically wrong. That rules out "the PLE row mapping
+is off by N": a working forward with a bad PLE table would still answer `2 + 2 =` with `4`.
+
+**Why the cause is bounded to a commit range.** `gfx906/qsa-fn` and `gfx906/wht1-qsa-topk`
+are the last QSA states that served a Qwen3.8-family QSA model coherently on this box (the
+latter is the Whittle arm, which has the mmap path, the config file and the PLE remap).
+Since then main has taken ~15 commits touching the amd path, mostly upstream's ROCm QSA/PLE
+refactors landing on top of the fork's mmap PLE: `#60021` (fused PLE Triton kernels on the
+AMD backend), `#59732` (fused QSA prepare), `#57947` (fused pre-indexer), `#56322`
+(sequence parallelism for Qwen3.8-Flash-Next), `#59945` (QSA head_dim), `#59528` (QSA ring),
+plus the v0.31.0 and v0.32.0 merges. Separately, amd/model.py's `_EXTRA_WEIGHTS_MAPPER` and
+`packed_modules_mapping` are **byte-identical to nvidia's** — the same copy that produced
+the `ple.kv_proj` load failure, so other nvidia assumptions may have leaked in silently.
+
+**Next:** bisect by construction, not by probing — boot `gfx906/wht1-qsa-topk` and serve the
+same checkpoint. Coherent there ⇒ main regressed over those ~15 commits and the bisect is
+the work; garbage there too ⇒ the checkpoint/conversion is the problem. Do that before any
+more black-box work on main.
+
 ## 2026-12-11 — PLE shard mmap advice: 3.2x decode, 59x less disk (measured)
 
 **VERDICT:** `SHIPPED`. The mmap PLE path never told the kernel how the table is
