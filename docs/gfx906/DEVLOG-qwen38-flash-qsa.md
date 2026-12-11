@@ -6,6 +6,35 @@
 > bf16-only site inventory, the ISA facts and the kernel timings live there; not
 > restated per entry). Newest entry first.
 
+## 2026-12-11 (e) — eager, graph-free, no-spec: still garbage (the compile path is out)
+
+**VERDICT:** `RULED OUT` — this fork's compile/graph machinery is not the cause. With
+`--enforce-eager`, `SPEC=''` (no MTP drafter), no cudagraphs and no inductor — the engine
+config reads `speculative_config=None`, `'enforce_eager': True` — the output is still
+semantically meaningless:
+
+| prompt | top-5 (logprob) |
+|---|---|
+| `The capital of France is` | `，` -2.27, `c` -2.50, `-code` -2.54, `cl` -2.68, `3` -3.03 |
+| `2 + 2 =` | `\n` **-0.05**, `\\n` -3.21, `\n\n` -5.82 — 95 % confident in a newline, still no `4` |
+| raw `The capital of France is` | `c\n\n\n` |
+| chat (one word) | empty |
+
+Note the failure got *more* confident, not less — a wrong computation faithfully executed.
+KV pool 535,415 tokens (no drafter or graph buffers).
+
+**Ruled out cumulatively:** the PLE row mapping, both QSA fusions, the tokenizer, the MoE
+zero-point layout, and now the compile/graph/cudagraph/spec-decode path. What is left is the
+eager forward itself or the weight dequantisation: the fork's amd/C++ drift since the last
+coherent QSA state, or the AWQ artifact.
+
+**Cheapest remaining discriminator, no rebuild:** serve an *already-validated* Qwen3.8 QSA
+checkpoint on **main** — `logic65/Whittle-Qwen-3.8-35B-A3B`, which `gfx906/wht1-qsa-topk`
+served coherently on this box at TP=2, and whose width clamp and PLE table remap are already
+ancestors of main. Coherent there ⇒ main's Qwen4Exp path is fine and the
+`cyankiwi/...-AWQ-INT4` artifact is the problem; garbage there ⇒ main regressed over the ~15
+commits since wht1. 67 GB, and `/local` has 86 GiB free.
+
 ## 2026-12-11 (d) — cross-check vs the GGUF: the model is fine, this fork is broken
 
 **VERDICT:** `EXTERNAL REFERENCE`. Strata (llama.cpp GGUF, `UD-Q4_K_XL`) on this box answers
