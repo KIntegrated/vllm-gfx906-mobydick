@@ -144,8 +144,27 @@ def _maybe_promote_torch_symbols_for_rocm():
         return
 
 
+def _maybe_disable_gpu_pin_in_place():
+    """Keep pageable H2D copies on ROCclr's staging path on ROCm.
+
+    Pin-in-place registers the source pages of every pageable copy larger than
+    ``GPU_PINNED_MIN_XFER_SIZE`` as a GPU userptr and keeps them locked, and a
+    weight-load storm of those registrations makes KFD suspend our queues until
+    the GPU wedges (``qcm fence wait loop timeout`` -> ``Failed to evict process
+    queues`` -> reset). The knob is in MiB, so a value no real copy reaches
+    disables pin-in-place entirely.
+
+    Must run before the first HIP call: the runtime reads the setting once,
+    when it creates its device settings.
+    """
+    if _get_torch_version_attr("hip") is None:
+        return
+    os.environ.setdefault("GPU_PINNED_MIN_XFER_SIZE", str(4 * 1024 * 1024))
+
+
 _maybe_set_cuda_compatibility_path()
 _maybe_promote_torch_symbols_for_rocm()
+_maybe_disable_gpu_pin_in_place()
 
 import torch
 

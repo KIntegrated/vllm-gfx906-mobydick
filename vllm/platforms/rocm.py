@@ -1269,10 +1269,14 @@ class RocmPlatform(Platform):
     def pre_register_and_update(
         cls, parser: "FlexibleArgumentParser | None" = None
     ) -> None:
-        # Keep mmap'd weight pages on the HIP staging path: above this
-        # threshold the runtime registers the pageable source instead, and each
-        # registration's MMU notifier makes KFD suspend our queues. In KB, so
-        # 4 GiB.
+        # Keep mmap'd weight pages on the HIP staging path: pin-in-place
+        # registers the source of every pageable copy larger than this
+        # threshold and keeps it locked, and a storm of those registrations
+        # makes KFD suspend our queues (qcm fence timeout -> GPU reset). The
+        # value is in MiB, so 4 TiB is above any real copy and disables
+        # pin-in-place. env_override sets the same default before torch -- and
+        # so before the runtime reads it -- for processes that never build an
+        # engine config.
         os.environ.setdefault("GPU_PINNED_MIN_XFER_SIZE", str(4 * 1024 * 1024))
 
     @classmethod
@@ -1432,9 +1436,7 @@ class RocmPlatform(Platform):
                     and model_config.is_hybrid
                 ):
                     try:
-                        off_geom = cls._gfx906_packed_auto_geometry(
-                            vllm_config, "off"
-                        )
+                        off_geom = cls._gfx906_packed_auto_geometry(vllm_config, "off")
                         on_geom = cls._gfx906_packed_auto_geometry(vllm_config, "on")
                     except Exception as exc:  # noqa: BLE001 - never break a boot
                         logger.warning_once(

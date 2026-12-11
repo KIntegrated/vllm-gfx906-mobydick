@@ -3559,3 +3559,67 @@ After the fix, on the same boot: **`CANARY: 256 tok / 6.6s = 38.7 t/s` rc=0**.
 is an environment property, not a degradation marker. No host reboot was
 actually required; the parked suites/canary/TP=2 gate were run on the fresh
 boot and the MTP path needed the code fix, not a reboot.
+
+## 2026-12-11 — the wedge mechanism: ROCclr pin-in-place (GPU_PINNED_MIN_XFER_SIZE)
+
+Root-caused by the Strata session on this box (handover `/tmp/gfx906-wedge.md`, Strata
+PR Niko1221/Strata#9341): **pin-in-place**. `rocblit.cpp`'s `DmaBlitManager::getBuffer` pins
+a pageable copy's *source* in place when `size > pinnedMinXferSize_` — registering it as a
+GPU userptr and keeping it locked — and only stages through its own pinned buffer below that.
+A load storm of such registrations (Strata's expert-cache fill; vLLM's safetensors load)
+under RAM pressure kills the queue:
+
+```
+amdgpu 0000:0c:00.0: qcm fence wait loop timeout expired
+amdgpu 0000:0c:00.0: The cp might be in an unrecoverable state due to an unsuccessful queues preemption
+amdgpu 0000:0c:00.0: Failed to evict process queues
+amdgpu 0000:0c:00.0: GPU reset begin!. Source:  4      (-> BACO)
+```
+
+which is exactly the signature recorded against the 2026-12-06 Strata entry.
+
+**Units and semantics** (ROCm/clr @ develop, `rocclr/device/rocm/rocsettings.cpp:45-47`):
+
+```cpp
+pinnedXferSize_ = GPU_PINNED_XFER_SIZE * Mi;
+pinnedMinXferSize_ =
+    flagIsDefault(GPU_PINNED_MIN_XFER_SIZE) ? 1 * Mi : GPU_PINNED_MIN_XFER_SIZE * Mi;
+```
+
+— the knob is in **MiB**, not bytes or KB (vLLM's #56343 comment "In KB, so 4 GiB" is wrong;
+`4 * 1024 * 1024` is 4 TiB). `rocblit.cpp:990`:
+
+```cpp
+enablePin && (size > MinSizeForPinnedXfer) && !dev().info().hostUnifiedMemory_;
+```
+
+so a threshold above any real copy disables pinning entirely. `pinnedXferSize_` is inflated to
+the same 4 TiB by `Settings::create`, but since `doHostPinning` is false it is never used to
+allocate — no side effect.
+
+**Measured on this box** (direct `hipMemcpy` of a pageable 64 MiB heap buffer to device,
+`AMD_LOG_LEVEL=5`, `/local/tmp/pinpoint.py`):
+
+| knob set | ROCclr log |
+|---|---|
+| unset (default 1 MiB) | `HSA Copy Using Pinned resource size 33554432` |
+| `=1` (MiB) | `HSA Copy Using Pinned resource size 33554432` |
+| `=4194304` (4 TiB) | `HSA Copy Using Staging resource size 1048576` (×64) |
+
+**Where it must be set.** ROCclr reads the setting once, when the device settings are created,
+and importing vLLM is itself enough to initialise ROCclr. Bracket (vLLM before this change):
+
+| knob set at | result |
+|---|---|
+| after `import torch` | Staging (works) |
+| after `from vllm.platforms import current_platform` | Pinned (too late) |
+| after `import vllm` | Pinned (too late) |
+
+So upstream's placement — `RocmPlatform.pre_register_and_update()`, which can only run after
+`current_platform` is resolved — sets the env var after the runtime has already cached the
+default. The fork now sets it in `vllm/env_override.py`, which runs before `import torch`
+(verified: `import vllm` ⇒ `env='4194304'` and every copy staged).
+
+Not a card fault and not the load lottery: what the retries were working around was a
+fixable copy path. The remaining load-lottery entries above are separate (amdsmi pre-symptom,
+`hipErrorLaunchFailure` at worker init) and still need retries.
