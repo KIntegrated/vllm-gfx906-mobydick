@@ -6,6 +6,41 @@
 > bf16-only site inventory, the ISA facts and the kernel timings live there; not
 > restated per entry). Newest entry first.
 
+## 2026-12-11 (d) — cross-check vs the GGUF: the model is fine, this fork is broken
+
+**VERDICT:** `EXTERNAL REFERENCE`. Strata (llama.cpp GGUF, `UD-Q4_K_XL`) on this box answers
+the same prompts **correctly** — `Paris` and `4` — where this fork answers `，\n\n98What` and
+`<|endoftext|>`. The model is servable here; the fault is on the vLLM side. The GGUF's own
+metadata matches our `config.json` exactly (architecture `qwen4exp`, 48 layers, 512 experts,
+topk 10, 24/2 heads, 262144 ctx, `embedding_length_per_layer_input: 160`), so it is not a
+revision mismatch.
+
+**Ruled out so far on the vLLM side:** the PLE row mapping (stub A/B), both QSA fusions (knobs,
+byte-identical output), the tokenizer (round-trips; 248077 vs the config's 248320 is padding),
+and the MoE zero-point layout — the checkpoint stores `weight_zero_point` as **int32-packed
+`[80, 80]`** (`[E, G, N/8]`), exactly the AWQ qwords layout `_gfx906_asym_ct_reason`
+documents, so `zp_dtype: torch.int8` in the quant config is only compressed-tensors metadata.
+The gfx906 shape gate also passes: `intermediate_size/TP = 160`, `160 % 8 = 0`, `2560 % 32 = 0`,
+and group size 32 is in the accepted set.
+
+**Still open — the remaining axis is artifact vs fork-path.** The cross-check used a *different
+conversion* (unsloth GGUF) from the one under test (`cyankiwi/...-AWQ-INT4`), so on its own it
+does not clear the AWQ artifact. Separators, cheapest first:
+  1. `--enforce-eager` / `--compilation-config '{"mode":0}'` — one boot; tests the compile /
+     graph-partition / splitting-op path, which is this fork's own gfx906 machinery (the PLE op
+     is a splitting op that runs eagerly with a blocking D2H). The serve script warns
+     `enforce_eager` is a no-op inside `--speculative-config` on this build — drop `SPEC`.
+  2. The `wht1-qsa-topk` boot (a 259-file C++ rebuild in both directions) — the last coherent
+     QSA state.
+  3. A TP=4 sharding check on the amd QSA/attention path (a wrong shard gives exactly this).
+
+**Tried and abandoned:** `--moe-backend triton` is accepted (`TritonWNA16Experts` is selected),
+but its JIT warmup (72 compile keys x 512 experts) does not finish inside the engine's
+shm-broadcast timeout on this box, and the attempt drove the host into a **global OOM that killed
+`hermes` (pid 2454)** and left four `VLLM::Worker_TP` processes holding 30 GiB/card until they
+were killed by PID — their process name is not `python`, so a name-based kill misses them. No GPU
+wedge and no reset; VRAM returned to baseline.
+
 ## 2026-12-11 (c) — QSA fusions and the tokenizer are exonerated; the artifact is the open axis
 
 **VERDICT:** `RULED OUT` for both the fused QSA prepare and the fused pre-indexer, and for the
