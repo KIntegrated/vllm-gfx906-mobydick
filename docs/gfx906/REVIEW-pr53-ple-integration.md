@@ -92,6 +92,7 @@ take it only if H2 lands.
 | kernel-switch logging (`9a26ab35dc`) | `c98b8c1dfa` | `/local/tmp/probe_gfx906_kernel_log.py` — 3/3 (once per process; `<unset>` printed explicitly; hit log once per kernel name) |
 | QSA reference top-k route (`c4128f8605`) | `8f57b85668` | `/local/tmp/probe_qsa_topk_route.py` — 10/10 (auto vs torch backend, non-CUDA, the capability-12.0 exclusion, stride%4, and the reference row cap) |
 | MoE exact int32 accumulation (`5838822d98`) | `649a4b2c73` | `tests/kernels/moe/test_gfx906_moe_gemm.py` in both arms (the flag is read once per process): flag **OFF** 77 passed / 5 skipped; flag **ON** 69 passed / 6 skipped / 7 failed (below). The feature's own cases pass in the flag-ON arm: `deterministic_repeat[1-1,4-1,8-4,64-16]` (`torch.equal`, not `allclose`) and `deterministic_skips_v2_tile`. |
+| GEMV split-K fold (`968b9ba6a9`) | `d62211ca17` | `tests/model_executor/layers/test_rocm_unquantized_gemm.py` in both arms: flag **OFF** 35 passed / 4 skipped, flag **ON** 36 passed / 3 skipped. RED CONTROL: M=2 K=2048 kc512 gives 8 distinct results in 8 repeats without the flag, bit-identical with it. |
 
 Ports rather than cherry-picks: the files have drifted (main's `qsa.py`
 is 5 lines ahead of that commit's parent, but `dense_gemv_gfx906.cu` and
@@ -113,16 +114,21 @@ and K2 // 8 <= 384` is true for 2304 and false for 2688, which is exactly why
 same guard would make the file green in both arms, and is left out deliberately:
 silencing them changes what the flag-ON arm asserts.
 
-**Remaining: `968b9ba6a9` (GEMV split-K fold) with its hipify fixup `83f9a83d15`,
-which belongs in that commit rather than on its own.** `git apply -3` lands it with
-**8 conflicts** (~272 lines): seven are formatting drift (main reformatted
-`dense_gemv_m_kernel`'s signature while the commit adds `shards_per_block`) and one
-is a **120-line conflict in the host-side launcher**. It ships **no test** — the
-`.cu` is the only artifact — so validating it means a bespoke determinism probe on
-top of `bench_dense_gemv_gfx906.py`. Backed out rather than resolved at the tail of
-a session: a wrong resolution in a hand-tuned GEMM kernel produces exactly the
-silent numeric error this feature exists to remove. The MoE half of
-`VLLM_GFX906_DETERMINISTIC` is complete and validated; the GEMV half is not.
+`83f9a83d15` turned out to be **already present on main** in equivalent form, so it
+is a no-op. `git apply -3` for the split-K commit gave **8 conflicts, all of them
+formatting-only on main's side** (main carries the same code reindented and
+reflowed), so every region resolves to the commit's block; re-indenting the macro
+block to main's 2-space style with the restored backslash column halved the
+cosmetic diff (195/130 → 145/80). The commit shipped **no test** — the `.cu` was
+its only artifact — so one was added in the house two-arm shape, with a RED CONTROL
+that fails if the jitter ever stops being visible. That closes H1:
+`VLLM_GFX906_DETERMINISTIC` is complete on both halves.
+
+**Recorded for the next change to this file:** `csrc/rocm/dense_gemv_gfx906.cu` is
+**not clang-format-clean** under the version `.pre-commit-config.yaml` pins
+(v21.1.2, verified with that exact binary from PyPI) — formatting it adds **329
+lines** of unrelated churn. Formatting the file is therefore the wrong default here;
+match the surrounding style by hand.
 
 *Dropped from H1 by the guiding principle:* the amdsmi asic-info ABI overflow shim
 (`amdsmi_abi.py` 237 lines, plus a 248-line test, a 213-line probe and a wrapper on
@@ -169,5 +175,6 @@ the architecture it rewrites to has never been validated on Flash-Next. The
 consolidation target stays what QSA-FN-11/15 already say: **upstream's post-#60021
 amd PLE, with the streaming behind its `supports_prefetch` seam.**
 
-VERDICT: OPEN — harvest H1/H2/H3, evaluate H4, drop the amdsmi shim and the PLE
-rewrite, then close PR #53 as superseded.
+VERDICT: OPEN — H1 fully harvested (H1a/H1b/H1c/H1d landed and validated); H2
+(`ple_hostids` + `ple_prefetch`) and H3/H4 remain, and PR #53 should be closed once
+they are decided. The amdsmi shim and the PLE rewrite are dropped.
