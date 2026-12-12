@@ -91,21 +91,38 @@ take it only if H2 lands.
 |---|---|---|
 | kernel-switch logging (`9a26ab35dc`) | `c98b8c1dfa` | `/local/tmp/probe_gfx906_kernel_log.py` — 3/3 (once per process; `<unset>` printed explicitly; hit log once per kernel name) |
 | QSA reference top-k route (`c4128f8605`) | `8f57b85668` | `/local/tmp/probe_qsa_topk_route.py` — 10/10 (auto vs torch backend, non-CUDA, the capability-12.0 exclusion, stride%4, and the reference row cap) |
+| MoE exact int32 accumulation (`5838822d98`) | `649a4b2c73` | `tests/kernels/moe/test_gfx906_moe_gemm.py` in both arms (the flag is read once per process): flag **OFF** 77 passed / 5 skipped; flag **ON** 69 passed / 6 skipped / 7 failed (below). The feature's own cases pass in the flag-ON arm: `deterministic_repeat[1-1,4-1,8-4,64-16]` (`torch.equal`, not `allclose`) and `deterministic_skips_v2_tile`. |
 
-Both are ports rather than cherry-picks: the files have drifted (main's `qsa.py`
+Ports rather than cherry-picks: the files have drifted (main's `qsa.py`
 is 5 lines ahead of that commit's parent, but `dense_gemv_gfx906.cu` and
 `moe_q_gemm_gfx906.cu` are further), and `git cherry-pick` cannot be used —
 `c4128f8605^` is `968b9ba6a9`, so a 3-way pick tries to replay the split-K kernel
 commit first.
 
-**Remaining, and it needs a build:** `5838822d98` (MoE exact int32 accumulation:
-+301 kernel, +18 wrapper, +142 test — additive and env-gated, carrying a guard that
-refuses to combine it with expert-parallel masking), `968b9ba6a9` (GEMV split-K
-fold, 16 hunks) and `83f9a83d15` — the last is a hipify fixup *of* the split-K
-commit and belongs in that commit, not on its own. `VLLM_GFX906_DETERMINISTIC`
-defaults OFF, so none of this is on a production path; validating it means a
-rebuild (`MAX_JOBS=2` on a 16 GB host) plus a run-twice bit-comparison, because the
-point of the feature is reproducibility rather than speed.
+Landing the MoE item needed a scoped rebuild, and the scope matters on a 16 GB
+host: `ninja _rocm_C.abi3.so -j2` is **8 steps / 54 s** (ccache absorbs the
+unchanged objects; the full pending set was 42 objects and is not needed), then the
+`.so` is copied into the source tree. Peak RAM stayed at ~10 GiB available at `-j2`.
+
+**The 7 flag-ON failures are inherent to the commit, not the port** — verified
+absent from both PR #53's and `main`'s copy of the file. `m1_shape_gate`,
+`m1_v2_gemma_shapes` and `m1_v2_k_above_2048[2304/2560/2816]` assert the v2 M=1 tile
+is *selected*, which the flag bypasses by design; `expect_v2 = (K2 // 8) % 32 == 0
+and K2 // 8 <= 384` is true for 2304 and false for 2688, which is exactly why
+`[2688]` still passes. Two sibling v2 tests *are* guarded with `skipif(_DET)`. The
+same guard would make the file green in both arms, and is left out deliberately:
+silencing them changes what the flag-ON arm asserts.
+
+**Remaining: `968b9ba6a9` (GEMV split-K fold) with its hipify fixup `83f9a83d15`,
+which belongs in that commit rather than on its own.** `git apply -3` lands it with
+**8 conflicts** (~272 lines): seven are formatting drift (main reformatted
+`dense_gemv_m_kernel`'s signature while the commit adds `shards_per_block`) and one
+is a **120-line conflict in the host-side launcher**. It ships **no test** — the
+`.cu` is the only artifact — so validating it means a bespoke determinism probe on
+top of `bench_dense_gemv_gfx906.py`. Backed out rather than resolved at the tail of
+a session: a wrong resolution in a hand-tuned GEMM kernel produces exactly the
+silent numeric error this feature exists to remove. The MoE half of
+`VLLM_GFX906_DETERMINISTIC` is complete and validated; the GEMV half is not.
 
 *Dropped from H1 by the guiding principle:* the amdsmi asic-info ABI overflow shim
 (`amdsmi_abi.py` 237 lines, plus a 248-line test, a 213-line probe and a wrapper on
