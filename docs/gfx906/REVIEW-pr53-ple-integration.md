@@ -4,7 +4,13 @@
 > `gfx906/v0.30.0-ple-integration`, base `gfx906/v0.30.0`; 19 commits, 64 files,
 > last touched 2026-10-18). Reviewer: this session, 2026-12-12.
 > **Verdict: do not merge as-is — it is a second, competing PLE architecture on a
-> two-release-old base. Harvest four groups into `main`, then close it.**
+> two-release-old base. Harvest three groups into `main`, then close it.**
+>
+> **Guiding principle** (maintainer, 2026-12-12): the primary target is **official
+> ROCm for gfx906**. Do not carry fixes whose purpose is to work around a broken
+> local environment — a shim is acceptable only if it is provably passive *and*
+> costs no version-specific maintenance. That removed the amdsmi shim from the
+> harvest (H1); its premise measured false on the current stack.
 
 ## Headline
 
@@ -20,9 +26,10 @@ that stands. PR #53 is nonetheless not empty — it holds four things:
    that `main`'s architecture documents in its own source as unavoidable (§below).
 2. **`ple_prefetch.py` (+463) — PLE read-ahead.** Untouched ground on `main`, and
    the obvious lever for a disk-streamed table.
-3. **An orthogonal set** that `main` never received: the amdsmi asic-info ABI
-   overflow shim, `VLLM_GFX906_DETERMINISTIC` (three kernel changes) and a
-   diagnostic logging commit.
+3. **An orthogonal set** that `main` never received: `VLLM_GFX906_DETERMINISTIC`
+   (three gfx906 kernel changes) and a diagnostic logging commit. *(A fourth
+   candidate here, the amdsmi asic-info ABI overflow shim, was dropped — its
+   premise is stale on the current official stack; see H1.)*
 4. **~5000 lines of PLE tests** (12 files) that `main` lacks entirely.
 
 ## The finding that matters: `main` pays a forced sync per PLE call
@@ -59,7 +66,7 @@ per-step, per-PLE-layer host round-trip.
 | `9c50ae0abf` | config guards + runner wiring + rocm platform (+308) | **HARVEST** the guard + tests (H1) |
 | `491ecb5051` | fork tools + devlog (+2920 ROADMAP) | **DROP** — v0.30-era snapshot |
 | `3a2415c20f` | `draft_tokens_handler` guard | **SUPERSEDED** — main creates it in `__init__` (`model_runner.py:452`, def at 336) |
-| `db46347126` | amdsmi asic-info overflow shim (+3 files) | **HARVEST** (H1) |
+| `db46347126` | amdsmi asic-info overflow shim (+3 files) | **DROP** — premise measured stale (H1) |
 | `83f9a83d15` | GEMV reduce launch on one line for hipify | **HARVEST** (H1, trivial) |
 | `680e265b4f` | PLE shard split refuses only a shortfall | **ALREADY ON MAIN** (in `dba2e7df55`) |
 | `cd46ded708` | PLE shard-count wording | skip (trivial) |
@@ -72,13 +79,32 @@ per-step, per-PLE-layer host round-trip.
 
 ## Harvest plan
 
-**H1 — orthogonal, low risk.** `amdsmi_abi.py` + `tests/platforms/test_amdsmi_abi_pad.py`
-+ `tools/gfx906/probe-amdsmi-overflow.py`; `VLLM_GFX906_DETERMINISTIC` (3 kernel
-commits); the kernel-switch logging; the hipify one-liner; the config guard and
-its tests. None of these touch the PLE conflict. The amdsmi shim is the cheapest
-real win — this box is a broken-amdsmi environment and `main` imports amdsmi
-directly with no ABI shim (the `with_amdsmi_context` fix on `main` addresses a
-different symptom, the `shut_down` status, not a struct overflow).
+**H1 — orthogonal, low risk.** `VLLM_GFX906_DETERMINISTIC` (3 kernel commits); the
+kernel-switch logging; the hipify one-liner. All are edits to the fork's *own*
+gfx906 code rather than to a third-party binding, and none touch the PLE
+conflict. `46bb2a36a3`'s config guard is tied to the `ple_hostids` architecture —
+take it only if H2 lands.
+
+*Dropped from H1 by the guiding principle:* the amdsmi asic-info ABI overflow shim
+(`amdsmi_abi.py` 237 lines, plus a 248-line test, a 213-line probe and a wrapper on
+the call path). It contained a **real** defect — on 2026-10-02 the amdsmi binding
+allocated 456 B while `libamd_smi.so.26.2.1` wrote 812 B, overrunning an adjacent
+pymalloc cell (the source of ~2-in-11 MTP + CUDA-graph boot failures) — but on the
+current official stack the premise is **stale**:
+
+| measured 2026-12-12 | value |
+|---|---|
+| amdsmi python pkg | 26.4.0+cf23b640bc |
+| native library | `/opt/rocm/core-10.1/lib/libamd_smi.so.27.1.0` |
+| binding `amdsmi_asic_info_t` | 896 B |
+| **native write extent** | **896 B — 0 B past the struct** |
+| decoded fields | `device_id='0x66a0'`, `num_compute_units=60`, `target_graphics_version='gfx906'` (were `'N/A'`, `0`, `'gfx0'`) |
+| `PYTHONMALLOC=debug` | silent (was `bad trailing pad byte`) |
+
+Both sides grew and now agree (allocation 456→896 B, write 812→896 B). Porting it
+would pad a correct struct, wrap the call for a watchdog that can no longer fire,
+and carry a version-pinned `MEASURED_NATIVE_WRITE` indefinitely. The measurement
+above is the record; the shim is not carried.
 
 **H2 — PLE performance.** `ple_hostids.py` + `ple_prefetch.py` onto `main`'s mmap
 path, including `03c547c86e`'s out-of-vocab accounting. Hypothesis: the forced D2H
@@ -104,4 +130,5 @@ the architecture it rewrites to has never been validated on Flash-Next. The
 consolidation target stays what QSA-FN-11/15 already say: **upstream's post-#60021
 amd PLE, with the streaming behind its `supports_prefetch` seam.**
 
-VERDICT: OPEN — harvest H1/H2/H3, evaluate H4, then close PR #53 as superseded.
+VERDICT: OPEN — harvest H1/H2/H3, evaluate H4, drop the amdsmi shim and the PLE
+rewrite, then close PR #53 as superseded.
