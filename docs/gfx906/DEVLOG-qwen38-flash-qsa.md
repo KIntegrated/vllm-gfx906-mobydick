@@ -6,6 +6,39 @@
 > bf16-only site inventory, the ISA facts and the kernel timings live there; not
 > restated per entry). Newest entry first.
 
+## 2026-12-12 — Whittle on main is garbage too: this is a main regression, not the AWQ artifact
+
+**VERDICT:** `BISECTED`. `whittleOrg/Whittle-Qwen-3.8-35B-A3B` (`bf16-agentfix2`, bf16,
+`Qwen4ExpForCausalLM`, 40 layers, hidden 2048, 180 experts, `split_ngram_parts 5`) — a
+checkpoint `gfx906/wht1-qsa-topk` served coherently on this box — is **garbage on main + the
+loading fixes**:
+
+| prompt | wht1 (documented) | main (now) |
+|---|---|---|
+| `2+2=` | `4, 2+2+2=6, 2+2+2+2=8. So 4.` | `} }} },/ /..]>>]></></>> </>11>>/>>)>>...` |
+| one sentence about the sea | a sensible sentence | `./ </}</'</.</..//.` |
+
+The boot matched the documented run (KV 116,654 vs 117,964; TP=2 + EP=2, fp16, util 0.85,
+maxlen 16384, seqs 2, MBT 512, `--enforce-eager`, no spec), so the launch config is not the
+variable. **Two checkpoints of the same architecture that share nothing else — bf16 vs
+AWQ-INT4, 40L/2048/180E vs 48L/2560/512E, `split_ngram_parts` 5 vs 128, `ForCausalLM` vs
+`ForConditionalGeneration` — fail identically on main and work on their own validated
+lines.** The AWQ artifact is exonerated; main's Qwen4Exp path regressed.
+
+**Prime suspect, and it is specific:** `e2414ec1db [ROCm][Qwen4Exp] Use fused PLE Triton
+kernels on the AMD backend (#60021)` rewrote `amd/ple_layer.py` — **784 lines changed, 592
+deletions** — plus `amd/model.py` and `amd/mtp.py`, and moved `nvidia/ops/ple.py` to
+`common/ops/ple.py`. It is the largest post-wht1 change to exactly the file the fork's
+`MmapShardedNGramEmbedding` is grafted onto, and it is ROCm-tagged but was validated on
+MI300-class parts. The PLE *embedding* stub ruled out only the row lookup; the rest of the
+layer — the key/value projections, gate, conv and short-conv that #60021 rewrote — was never
+stubbed.
+
+**Next, and it is cheap now:** Whittle is a **2-GPU, ~10-minute reproducer on main**, so the
+bisect no longer needs the 259-file wht1 rebuild. First step: stub
+`Qwen4ExpPLELayer.forward`'s whole output rather than just the embedding, and re-run;
+coherent ⇒ restore the wht1 PLE layer or gate the fused kernels off.
+
 ## 2026-12-11 (e) — eager, graph-free, no-spec: still garbage (the compile path is out)
 
 **VERDICT:** `RULED OUT` — this fork's compile/graph machinery is not the cause. With
