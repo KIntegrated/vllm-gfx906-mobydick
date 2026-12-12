@@ -6,7 +6,34 @@
 > bf16-only site inventory, the ISA facts and the kernel timings live there; not
 > restated per entry). Newest entry first.
 
-## 2026-12-12 — ROOT CAUSE: the PLE residual was dropped by a half-applied upstream refactor
+## 2026-12-12 (g) — the fix holds on Flash-Next (TP=4, MTP k=3, graphed): coherent, 21.9 t/s
+
+The same one-line fix, on the original target, in the production config (default `SPEC` =
+MTP k=3, cudagraphs, TP=4, util 0.91, ctx 147,456, seqs 3, MBT 4096; KV 337,148 tokens =
+2.29x; boot ~22 min). Coherent, with working reasoning:
+
+- `2+2=` -> `5` -> *"The user states \"2+2=5\". This is mathematically incorrect. 2+2=4, not
+  5. I should politely correct this misconception while being straightforward."* ->
+  `Actually, 2 + 2 = **4**, not 5.`
+- `The capital of France is` -> `Paris. The capital of Germany is Berlin. ...`
+- `Write one sentence about the sea.` -> a real reasoning trace and a real sentence.
+
+Throughput, client-side raw SSE with `usage.completion_tokens` (3 distinct generative
+prompts, 400 tokens each; the `openai` client's chunk parsing returns tuples against this
+server, so the bench reads the SSE stream directly):
+
+| rep | TTFT(s) | tokens | decode(s) | decode t/s | med ITL(ms) |
+|---|---|---|---|---|---|
+| 0 | 2.09 | 400 | 25.33 | 15.75 | 107.0 |
+| 1 | 0.60 | 400 | 13.95 | 28.60 | 99.1 |
+| 2 | 1.64 | 400 | 18.60 | 21.45 | 97.9 |
+
+mean decode **21.94 t/s**, ITL ~98-107 ms. The 15.8-28.6 spread is the usual per-rep /
+per-process chaos on this box, so n=3 is a headline, not a resolution. The tester's 46.8 t/s
+reference is a RAM-resident bf16 box; the remaining gap is the disk-streamed PLE on a 16 GB
+host.
+
+## 2026-12-12 (f) — ROOT CAUSE: the PLE residual was dropped by a half-applied upstream refactor
 
 **VERDICT:** `FIXED` (one line). `vllm/models/qwen4_exp/amd/model.py:305` called
 `hidden_states = self.ple(...)` while the fork's amd PLE layer is the **pre-#60021**
