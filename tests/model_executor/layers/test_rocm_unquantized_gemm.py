@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 # SPDX-FileCopyrightText: Copyright Kevin Read <me@kevin-read.com>
 
+import os
 from unittest.mock import MagicMock
 
 import pytest
@@ -17,6 +18,13 @@ if current_platform.is_cuda():
 
 from vllm.model_executor.layers import utils
 from vllm.platforms.rocm import on_gfx906
+
+# VLLM_GFX906_DETERMINISTIC is read ONCE PER PROCESS by the dense-GEMV launcher,
+# so a pytest run is in one arm or the other and cannot flip mid-file: run the
+# file twice. The MoE equivalent does the same in
+# tests/kernels/moe/test_gfx906_moe_gemm.py. Declared at import so any test here
+# can skip on it.
+_DET = os.environ.get("VLLM_GFX906_DETERMINISTIC", "0") == "1"
 
 
 def test_rocm_unquantized_gemm_gfx1x_wvsplitk_path(monkeypatch):
@@ -352,6 +360,70 @@ def test_rocm_unquantized_gemm_spec_gemv_m4_real_kernel(monkeypatch, m):
 
     assert out.shape == (m, 1024)
     torch.testing.assert_close(out.float(), ref.float(), atol=0.3, rtol=2e-2)
+
+
+@pytest.mark.skipif(not current_platform.is_rocm(), reason="ROCm-only kernel test")
+@pytest.mark.skipif(
+    not _DET,
+    reason="needs VLLM_GFX906_DETERMINISTIC=1 in the environment (static per "
+    "process); run the file a second time with it set",
+)
+@pytest.mark.parametrize("m,n,k,kchunk", [(4, 2048, 5120, 1024), (2, 256, 2048, 512)])
+def test_rocm_unquantized_gemm_spec_gemv_m4_deterministic_repeat(
+    monkeypatch, m, n, k, kchunk
+):
+    """With the flag on, the same call repeated must be bit-identical.
+
+    Split-K folds every shard in fixed index order into one fp32 accumulator, so
+    the arrival order of the fp16 shard partials cannot move the result. Compared
+    with torch.equal, not assert_close: a tolerance would let the bug under test
+    through.
+    """
+    if not on_gfx906():
+        pytest.skip("dense_gemv_m4_gfx906 is measured only on gfx906")
+    monkeypatch.delenv("VLLM_GFX906_GEMVM_RPT", raising=False)
+    assert k // kchunk > 1, "split-K must engage or this asserts nothing"
+    torch.manual_seed(3)
+    x = torch.randn(m, k, device="cuda", dtype=torch.float16)
+    weight = torch.randn(n, k, device="cuda", dtype=torch.float16)
+
+    first = utils.ops.dense_gemv_m4_gfx906(weight, x, kchunk).clone()
+    for rep in range(7):
+        out = utils.ops.dense_gemv_m4_gfx906(weight, x, kchunk)
+        assert torch.equal(out, first), (
+            f"output differs on repeat {rep + 1} with "
+            f"VLLM_GFX906_DETERMINISTIC=1 (m={m}, n={n}, k={k}, kchunk={kchunk})"
+        )
+
+
+@pytest.mark.skipif(not current_platform.is_rocm(), reason="ROCm-only kernel test")
+@pytest.mark.skipif(
+    _DET,
+    reason="this is the flag-OFF control: it asserts the fp16 CAS jitter is "
+    "actually visible at this shape, so the bit-identity above means something",
+)
+def test_rocm_unquantized_gemm_spec_gemv_m4_cas_jitter_visible_without_flag(
+    monkeypatch,
+):
+    """RED CONTROL for the test above, at the shape measured to expose it.
+
+    M=2 K=2048 kchunk=512 (ksplit=4) gave 8 distinct results in 8 repeats on this
+    box without the flag. If this ever stops differing, the bit-identity assertion
+    under the flag is not evidence about this shape and this test says so loudly.
+    """
+    if not on_gfx906():
+        pytest.skip("dense_gemv_m4_gfx906 is measured only on gfx906")
+    monkeypatch.delenv("VLLM_GFX906_GEMVM_RPT", raising=False)
+    torch.manual_seed(4)
+    x = torch.randn(2, 2048, device="cuda", dtype=torch.float16)
+    weight = torch.randn(256, 2048, device="cuda", dtype=torch.float16)
+
+    outs = [utils.ops.dense_gemv_m4_gfx906(weight, x, 512) for _ in range(8)]
+    assert any(not torch.equal(o, outs[0]) for o in outs[1:]), (
+        "no run-to-run difference in 8 repeats with the flag OFF -- the fp16 CAS "
+        "path is not visibly nondeterministic at this shape, so bit-identity "
+        "under the flag is not evidence here"
+    )
 
 
 @pytest.mark.skipif(not current_platform.is_rocm(), reason="ROCm-only kernel test")
