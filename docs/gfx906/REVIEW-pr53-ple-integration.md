@@ -85,6 +85,28 @@ gfx906 code rather than to a third-party binding, and none touch the PLE
 conflict. `46bb2a36a3`'s config guard is tied to the `ple_hostids` architecture —
 take it only if H2 lands.
 
+**Landed 2026-12-12** (ports onto `main`, original author preserved):
+
+| item | landed as | verification |
+|---|---|---|
+| kernel-switch logging (`9a26ab35dc`) | `c98b8c1dfa` | `/local/tmp/probe_gfx906_kernel_log.py` — 3/3 (once per process; `<unset>` printed explicitly; hit log once per kernel name) |
+| QSA reference top-k route (`c4128f8605`) | `8f57b85668` | `/local/tmp/probe_qsa_topk_route.py` — 10/10 (auto vs torch backend, non-CUDA, the capability-12.0 exclusion, stride%4, and the reference row cap) |
+
+Both are ports rather than cherry-picks: the files have drifted (main's `qsa.py`
+is 5 lines ahead of that commit's parent, but `dense_gemv_gfx906.cu` and
+`moe_q_gemm_gfx906.cu` are further), and `git cherry-pick` cannot be used —
+`c4128f8605^` is `968b9ba6a9`, so a 3-way pick tries to replay the split-K kernel
+commit first.
+
+**Remaining, and it needs a build:** `5838822d98` (MoE exact int32 accumulation:
++301 kernel, +18 wrapper, +142 test — additive and env-gated, carrying a guard that
+refuses to combine it with expert-parallel masking), `968b9ba6a9` (GEMV split-K
+fold, 16 hunks) and `83f9a83d15` — the last is a hipify fixup *of* the split-K
+commit and belongs in that commit, not on its own. `VLLM_GFX906_DETERMINISTIC`
+defaults OFF, so none of this is on a production path; validating it means a
+rebuild (`MAX_JOBS=2` on a 16 GB host) plus a run-twice bit-comparison, because the
+point of the feature is reproducibility rather than speed.
+
 *Dropped from H1 by the guiding principle:* the amdsmi asic-info ABI overflow shim
 (`amdsmi_abi.py` 237 lines, plus a 248-line test, a 213-line probe and a wrapper on
 the call path). It contained a **real** defect — on 2026-10-02 the amdsmi binding
