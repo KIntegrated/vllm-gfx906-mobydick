@@ -6,7 +6,43 @@
 > bf16-only site inventory, the ISA facts and the kernel timings live there; not
 > restated per entry). Newest entry first.
 
-## 2026-12-12 — Whittle on main is garbage too: this is a main regression, not the AWQ artifact
+## 2026-12-12 — ROOT CAUSE: the PLE residual was dropped by a half-applied upstream refactor
+
+**VERDICT:** `FIXED` (one line). `vllm/models/qwen4_exp/amd/model.py:305` called
+`hidden_states = self.ple(...)` while the fork's amd PLE layer is the **pre-#60021**
+implementation whose `forward` returns only the PLE *contribution*
+(`gated_value.flatten(-2) + conv_output`). So at the PLE layer the residual stream was
+**replaced** by the PLE contribution alone, discarding the whole hidden state for every
+token. Upstream's `e2414ec1db (#60021)` changed caller and callee **together** — nvidia's
+new callee adds it itself (`gated_output.add_(hidden_states)`; `hidden_states` is passed as
+the short-conv residual) and the call site drops the `+`. The fork's merge took **only the
+caller**, because its heavily-modified `amd/ple_layer.py` was resolved to its own side. The
+`+` was present through `b09fd258f7` and disappeared with #60021.
+
+Fix: `hidden_states = hidden_states + self.ple(...)`.
+
+Evidence (Whittle, TP=2, `--enforce-eager`):
+
+| prompt | before | after |
+|---|---|---|
+| `2+2=` | `} }} },/ /..]>>]></></>>` | `4, 3+2=5, 4+2=6, 5+2=7, ...` |
+| `The capital of France is` | ` ``` </\n} ></>></` | `Paris.` |
+| one sentence about the sea | `./ </}</'</.</..//.` | "The sea is a vast, powerful body of water..." |
+
+This explains every earlier negative result. The damage lands at layer 2, upstream of
+everything downstream, which is why eager and compiled were identical, why disabling both
+QSA fusions was byte-identical, why the tokenizer, the MoE zero-point layout and the PLE
+row mapping were all irrelevant, why two utterly unlike checkpoints (bf16 Whittle, AWQ
+Flash-Next) failed the same way, and why stubbing the PLE embedding gave degenerate but
+*structured* output (`!!!!` for zeros, `1enneen1111` for row0) rather than coherence.
+
+**Lesson for the "fork PLE vs upstream" question.** The fork carries a *forked* pre-#60021
+PLE — its own base plus a ~376-line mmap graft (net +466/-118) — against a file upstream
+rewrote (#60021: +279/-592). A silent semantic drift of exactly this kind is the price; the
+`no module ... kv_proj` load error was the same class of bug and was caught only because it
+was loud.
+
+## 2026-12-12 (f) — Whittle on main is garbage too: this is a main regression, not the AWQ artifact
 
 **VERDICT:** `BISECTED`. `whittleOrg/Whittle-Qwen-3.8-35B-A3B` (`bf16-agentfix2`, bf16,
 `Qwen4ExpForCausalLM`, 40 layers, hidden 2048, 180 experts, `split_ngram_parts 5`) — a
