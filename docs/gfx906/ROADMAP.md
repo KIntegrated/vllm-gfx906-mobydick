@@ -80,6 +80,15 @@ and a 95 GiB table cannot be pinned here), so the answer is not "delete it" but
 (`supports_prefetch` / the pinned-UVA op) instead of forking the whole file.
 Decline → the next upstream PLE change re-opens this class of bug.
 
+**PR #53 is that same fork one release earlier**, and it is triaged in
+[`REVIEW-pr53-ple-integration.md`](REVIEW-pr53-ple-integration.md): a second,
+competing PLE architecture on a **v0.30** base that holds a host-side n-gram id
+mirror (`ple_hostids`, +935) and read-ahead (`ple_prefetch`, +463) which `main`
+lacks — while `main`'s own `ple_layer.py:1487` documents that it must pay a
+**synchronous D2H copy per PLE call** (`non_blocking=False`, or the host reads
+stale ids). That is the item's real prize. Harvest H1-H3, evaluate H4, and close
+the PR; do not merge the rewrite.
+
 ### UP-1 — upstream the mamba `align` seed fix (V2-MAMBA-1) · [#10](../../issues/10)
 
 One line (+assert) in `mamba_hybrid.py` `add_request`; the bug is live upstream
