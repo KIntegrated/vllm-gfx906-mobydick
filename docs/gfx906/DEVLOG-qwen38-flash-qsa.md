@@ -6,6 +6,36 @@
 > bf16-only site inventory, the ISA facts and the kernel timings live there; not
 > restated per entry). Newest entry first.
 
+## 2026-12-12 (h) — landed: the fix, its guard, and where the PLE consolidation stands
+
+Landed `0a27c06bef` (the residual fix) and `1beeaadc60` (the contract test), and
+restated the offload items in `ROADMAP.md` with this session's findings:
+
+- **QSA-FN-9**: Flash-Next is coherent on `main` at TP=4 + MTP k=3 + graphs;
+  client-side decode 15.8/28.6/21.5 t/s (mean 21.9), ITL 98-107 ms. The gap to
+  the tester's 46.8 t/s is the disk-streamed PLE on a 16 GB host, not the model.
+- **QSA-FN-11**: unblocked in shape but restated. #57497's AMD half is
+  `e2414ec1db` (#60021) and is in v0.33.0/v0.34.0/upstream alike; upstream's amd
+  PLE now has `cpu_offload`, pinned/UVA, `supports_prefetch`, SP, fp8 shards and
+  `qsa_indexer.py`, but **not** disk streaming (#59958 is nvidia-only and the
+  `common/` delta is only the `bind_file_shards` hook). Adopting it here means
+  porting the mmap onto that seam. Acceptance suite: the 24 amd cases in
+  upstream's `tests/models/qwen4_exp/test_ple.py`, currently failing.
+- **QSA-FN-15**: the fork's pre-#60021 base has now produced a real bug (this
+  one). The mmap remains the only implementation that fits a 16 GB host, so the
+  answer is re-base, not delete — but the cost of not re-basing is now
+  demonstrated rather than theoretical.
+
+**Known test-infra wart (pre-existing, not from this work).** `amd/ops/hc.py`
+and `nvidia/ops/hc.py` register the *same* custom-op names
+(`qwen4_exp_grouped_gemma_rmsnorm`, `qwen4_exp_hc_silu`, `qwen4_exp_hc_gate_mix`,
+`qwen4_exp_hc_combine`) unconditionally at import, so any pytest process that
+imports both backends dies at collection with a duplicate-registration
+`RuntimeError`. `pytest tests/models/qwen4_exp/` therefore cannot be collected as
+a directory; the files pass individually. Not import-mode dependent (`prepend`,
+`append` and `importlib` all fail) and not this box's stray plugins (reproduces
+with `VLLM_PLUGINS=''`).
+
 ## 2026-12-12 (g) — the fix holds on Flash-Next (TP=4, MTP k=3, graphed): coherent, 21.9 t/s
 
 The same one-line fix, on the original target, in the production config (default `SPEC` =

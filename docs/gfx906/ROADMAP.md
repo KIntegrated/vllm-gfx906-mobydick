@@ -32,6 +32,13 @@ land PR #2, and the PLE comparison (QSA-FN-15). **Gate:** PR #2 review discharge
 + QSA-FN-15; QSA-FN-7 non-regression stays green. Refs:
 `REVIEW-pr2-qsa-fn.md`, `DEVLOG-qwen38-flash-qsa.md`.
 
+**2026-12-12:** Flash-Next serves **coherently** on `main` at TP=4 + MTP k=3 +
+cudagraphs (KV 337,148 tokens) after the PLE-residual fix (`0a27c06bef`):
+`2+2=` corrects the false premise, `The capital of France is` -> `Paris`.
+Client-side decode 15.8 / 28.6 / 21.5 t/s (mean **21.9**), ITL 98-107 ms. The
+gap to the tester's 46.8 t/s is the disk-streamed PLE on a 16 GB host, i.e.
+QSA-FN-15/B, not the model path.
+
 ### QSA-FN-13 — report the pinned-id hazard upstream (#57497) · [#8](../../issues/8)
 
 Two PLE id-bug classes (stale/uninitialised pinned ids; the capture-time
@@ -56,6 +63,22 @@ parameters", so a per-parameter offloader has nothing to move. The mmap *is* the
 (26 GiB now) vs page cache, on the tester's 128 GB box. This host has 46 GB, so no honest
 eviction-pressure experiment exists here — the only local contribution is the served host-memory
 profile. Ref: `DEVLOG-qwen38-flash-qsa.md` (2026-10-05).
+
+**2026-12-12 — the fork's arm now carries a demonstrated cost.**
+`MmapShardedNGramEmbedding` sits on a **pre-#60021 base**: the fork's file is
++466/-118 against that base, of which ~376 lines are the mmap graft, while
+upstream rewrote the same file (`e2414ec1db` #60021: +279/-592). That
+divergence has produced a real bug: the #60021 merge took upstream's *caller*
+(which no longer adds the residual) while the fork resolved the *callee* to its
+own side (which does not add it either), so the residual stream was replaced by
+the PLE contribution at the PLE layer — confident garbage from **every**
+Qwen4Exp checkpoint, at every precision. Fixed in `0a27c06bef`, pinned by
+`tests/models/qwen4_exp/test_ple_residual_contract_amd.py`. The mmap is still the
+only implementation that fits a 16 GB host (upstream's amd path is pinned/UVA
+and a 95 GiB table cannot be pinned here), so the answer is not "delete it" but
+"re-base it": implement the streaming behind upstream's current amd PLE seam
+(`supports_prefetch` / the pinned-UVA op) instead of forking the whole file.
+Decline → the next upstream PLE change re-opens this class of bug.
 
 ### UP-1 — upstream the mamba `align` seed fix (V2-MAMBA-1) · [#10](../../issues/10)
 
@@ -100,6 +123,26 @@ prefix caching at 147k — one ~30 min session on the tester's box.
 Blocked on a 0.30.1-based line (`vllm-project/vllm#57497`). Verify
 `VLLM_PLE_CPU_OFFLOAD=1` engages with the tiny rig, port #57497's AMD half,
 validate on the real checkpoint, then delete the bespoke mmap path.
+
+**2026-12-12 — the upstream side has moved; restated.** #57497's AMD half landed
+as **`e2414ec1db` "Use fused PLE Triton kernels on the AMD backend" (#60021)**,
+which is in v0.33.0, v0.34.0 and upstream/main alike. Upstream's amd PLE now has
+`engram_config.cpu_offload`, `weight.is_pinned()`, `supports_prefetch` and a
+dedicated pinned-UVA op (`qwen4_exp_amd_ple_ngram_embedding_pinned`), plus
+sequence parallelism (`amd/ops/sequence_parallel.py`), fp8 shards and
+`qsa_indexer.py`. **What upstream still lacks on the amd path is disk
+streaming:** #59958's `disk_offload` is nvidia-only (`nvidia/ngram_embedding.py`,
++264) and the `common/` delta is only the `bind_file_shards` hook. So on this box
+"adopt upstream" means **porting the mmap onto that seam**, not deleting the
+fork's path — and doing so also inherits upstream's amd work the fork currently
+forgoes (SP, fp8, prefetch).
+
+**The acceptance suite already exists.** Upstream's
+`tests/models/qwen4_exp/test_ple.py` fails **24** cases against the fork's
+pre-#60021 amd PLE — `test_fused_conv_correctness[amd-fused-*]`, the fp8
+shard-load cases, the pinned-prefetch cases and the compile/cudagraph writeback
+cases. Those 24 are the definition of done for this item.
+**Gate:** 24 green on gfx906 + the PPL gate.
 
 ### U30-1 — Nemotron-H: separate/quantized MTP lm_head + latent-MoE TP>1 AR · [#12](../../issues/12)
 
