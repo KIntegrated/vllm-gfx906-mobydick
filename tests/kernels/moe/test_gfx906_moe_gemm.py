@@ -599,6 +599,12 @@ def test_gfx906_moe_gemm_m1_npt2_flag(layout):
 
 
 @pytest.mark.parametrize("layout", ["awq_kfirst", "awq_kfirst_sym"])
+@pytest.mark.skipif(
+    _NEEDS_CAS_ARM,
+    reason="asserts the v2 tile is selected for qualifying shapes, which "
+    "deterministic mode bypasses by design (dispatch path 2 is the legacy "
+    "<1,4> tile and has no deterministic epilogue)",
+)
 def test_gfx906_moe_gemm_m1_shape_gate(layout):
     """The default-on M=1 gemm2 V2 path is SHAPE-GATED: for a non-qualifying
     shape (Nemotron-3.5-Lightning decode, K2=1856 not a multiple of 256) the
@@ -849,6 +855,11 @@ if __name__ == "__main__":
 
 
 @pytest.mark.parametrize("layout", ["awq_kfirst", "awq_kfirst_sym"])
+@pytest.mark.skipif(
+    _NEEDS_CAS_ARM,
+    reason="asserts the v2 gemm2 marker on the gemma shapes, which "
+    "deterministic mode bypasses by design",
+)
 def test_gfx906_moe_gemm_m1_v2_gemma_shapes(layout):
     """The v2 M=1 gemm2 tile at gemma-4's real shapes (E=128, topk=8, gs=32).
 
@@ -955,6 +966,12 @@ def test_gfx906_moe_gemm_m1_v2_gemma_shapes(layout):
 
 
 @pytest.mark.parametrize("K2", [2304, 2560, 2816, 2688])
+@pytest.mark.skipif(
+    _NEEDS_CAS_ARM,
+    reason="asserts the v2 path for K that qualifies for it; deterministic mode "
+    "forces the legacy tile at every K, so the expected path is arm-dependent "
+    "(K2=2688 would still pass, the other three cannot)",
+)
 def test_gfx906_moe_gemm_m1_v2_k_above_2048(K2):
     """The v2 M=1 gemm2 tile is no longer capped at K <= 2048.
 
