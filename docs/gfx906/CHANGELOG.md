@@ -8,6 +8,67 @@ the date an investigation began. Since 2026-09-27 open work is tracked as
 GitHub issues on `KIntegrated/vllm-gfx906-mobydick`; `ROADMAP.md` is the ordered
 index, and closing an item means recording it here and deleting its roadmap line.
 
+## 2026-12-12 (PR #53 triaged and harvested; the amd PLE residual, the load-pin wedge, and the determinism flags)
+
+- **The amd PLE residual was dropped by a merge, and every Qwen4Exp checkpoint was
+  emitting garbage** (`0a27c06bef`, guard `1beeaadc60`). `e2414ec1db` (#60021)
+  changed the ROCm PLE layer and its call site *together*; this fork keeps the
+  pre-#60021 layer, so a merge that resolves the two files independently keeps a
+  caller that does not add the residual and a callee that does not fold it either —
+  the residual stream was replaced by the PLE contribution at the PLE layer,
+  discarding the hidden state for every token. Confirmed against Strata (llama.cpp
+  on the same GGUF answers `Paris` and `4` where the fork did not) and against a
+  second, unrelated checkpoint (Whittle) failing identically, so the models were
+  fine and the fork was broken. Gate: Flash-Next TP=4 at the production config is
+  coherent (`2+2=` corrects the false premise, `Paris`, a real reasoning trace) and
+  so is Whittle at TP=2; `tests/models/qwen4_exp/test_ple_residual_contract_amd.py`
+  asserts the invariant either way round and fails when the `+` is removed.
+- **`MADV_RANDOM` on the mmap'd PLE shards** (`eb01c5e48a`): read amplification
+  239× → 13×, decode 3.49 → 11.07 t/s (3.17×), disk 15.10 → 0.255 MB/token. A clean
+  A/B by construction — MADV changes only I/O behaviour, not which rows are read,
+  so both arms return identical tokens and acceptance cannot confound the rate.
+- **Flash-Next would not load on `main` at all** (`dba2e7df55`): the `transformers`
+  import in `amd/ple_layer.py`, NVIDIA's merged-`kv_proj` mapping removed from
+  `amd/model.py`, and `build_ple_shard_layout`'s guard relaxed to refuse only a
+  shortfall. Also the reason this branch had to land whole.
+- **The ROCclr pin-in-place wedge family is a pinning threshold, not a card fault**
+  (`bc2307660e`). The `qcm fence wait loop timeout` → `Failed to evict process
+  queues` → `GPU reset` signature that dogged weight loads is ROCclr registering
+  *pageable* sources larger than `GPU_PINNED_MIN_XFER_SIZE` as GPU userptrs; a load
+  storm of those under RAM pressure suspends the queues. The knob is in MiB and
+  pinning applies when `size > threshold`, so anything above a real copy disables
+  it; the fork sets it in `vllm/env_override.py` **before `import torch`**. Verified
+  by the `HSA Copy Using Pinned resource` vs `Staging resource` distinction under
+  `AMD_LOG_LEVEL=5`. This is also why upstream's `pre_register_and_update` hook is a
+  no-op here: importing vllm already initialises ROCclr and the value is read once.
+- **`VLLM_GFX906_DETERMINISTIC`** — the gfx906 MoE epilogue (`649a4b2c73`) and the
+  dense-GEMV split-K fold (`d62211ca17`) gain an exact-accumulation mode. The fp16
+  CAS/atomic epilogues sum in arrival order, which is why the same call could return
+  different bits run to run, and why prompt_logprobs stopped being reproducible at
+  context >= 2052. Both default OFF and both leave the flag-off path bit-identical.
+  Gate, both arms because the flag is read once per process: MoE 77 passed/5 skipped
+  (off) vs 69/6 (on); GEMV 35/4 vs 36/3, with a RED CONTROL that returns 8 distinct
+  results in 8 repeats at M=2 K=2048 kc512 without the flag and bit-identically with
+  it. The MoE flag-ON arm's v2-path tests now use the file's own `_NEEDS_CAS_ARM`
+  idiom, so the file is green in both arms. Note `83f9a83d15`'s hipify fixup was
+  needed only on the old base — it is already on `main` in equivalent form.
+- **Main cannot use full cudagraphs with a PLE model, and that is architectural**
+  (`vllm/config/vllm.py:2156`): the host-resident lookup does a blocking D2H
+  mid-graph, so a Qwen4Exp checkpoint with `ple_layer_ids` is downgraded to
+  PIECEWISE — the 21.9 t/s Flash-Next headline ran PIECEWISE. The
+  `VLLM_GFX906_QWEN4_EXP_ALLOW_FULL_CUDAGRAPH=1` escape hatch keeps FULL mode but is
+  expected to fail capture with `hipErrorStreamCaptureUnsupported`, so
+  full-vs-PIECEWISE is **not measurable on this stack** without PR #53's host-side id
+  mirror. Any H2 estimate that counts only the PLE's own I/O is therefore incomplete.
+- **PR #53 is a second PLE architecture, not a stale port**
+  (`REVIEW-pr53-ple-integration.md`): `main` and the PR each carry a
+  `test_ple_mmap_shards.py` and they have diverged, so there is no merge available,
+  only a rewrite — and the PR's never ran on Flash-Next. Harvested: kernel-switch
+  logging (`c98b8c1dfa`), the QSA reference top-k route (`8f57b85668`), and both
+  determinism flags. Dropped: the amdsmi asic-info ABI shim, whose premise measured
+  **stale** on the current official stack (896 B written into a 896 B struct, 0 B
+  past; `DEAD-ENDS.md`), and the PLE rewrite itself.
+
 ## 2026-12-06 (pre-0.33 housekeeping — VLLM_GFX906_ALIGN_M1's compile-hash default)
 
 - **`VLLM_GFX906_ALIGN_M1`'s `envs.py` registration still defaulted to `"1"`**
