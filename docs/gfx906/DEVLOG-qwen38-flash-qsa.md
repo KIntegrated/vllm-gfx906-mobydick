@@ -6,6 +6,57 @@
 > bf16-only site inventory, the ISA facts and the kernel timings live there; not
 > restated per entry). Newest entry first.
 
+## 2026-12-19 (i) — the PLE lookup is latency-bound on random 4 KiB reads: H2's lever is read-ahead
+
+**HYPOTHESIS.** In ms/step terms the PLE's disk lookup is either *bandwidth*-bound (read-ahead
+cannot help, and QSA-FN-15's mmap is near its floor) or *latency*-bound (in which case
+`ple_prefetch` — PR #53's other half — is the lever).
+
+**Why in-process rather than the serving arms.** The planned normal/row0/zeros
+decomposition needs a Qwen4Exp boot, and the only checkpoint on this box (Flash-Next) needs
+TP=4: four workers staging a 176 GB checkpoint over-commits 15.8 GiB of RAM and **hung the
+host** once (2026-12-19, `degradation.md`). The lookup is host-side over mmap'd safetensors,
+so it is measurable on its own — same shards, same disk, one process.
+
+**What the table is.** `ple_embedding.ngram_embedding.shard_N.weight`, 128 shards of
+[2500012, 160] bf16 — 0.75 GiB each, **95.4 GiB total**, and a row is only **320 B**.
+
+**Measurements** (real shards on /biglocal; `/local/tmp/probe_random4k.py`,
+`probe_ple_lookup.py`, `probe_ple_pieces.py`):
+
+| quantity | value |
+|---|---|
+| raw `index_select` on a mmap'd shard, 1000 rows | 0.08 ms (83 ns/row) |
+| 4 KiB random `pread` inside the PLE shards, cold | **median 0.31 ms** (p10 0.18, p90 0.48) — ~3300 random-4K IOPS |
+| the same, cache-warm | 0.49 ms — no better; a 95 GiB table does not stay in a 16 GB box's cache |
+| whole lookup, 1000 fresh random ids | 0.47 ms/row, and **row0 costs the same** |
+
+**Conclusions.** The reads are **latency-bound, one 4 KiB page per row** (a 320 B row costs
+a whole page — ~13x amplification, consistent with the earlier serving figure). The lookup
+machinery is free beside that (83 ns/row), and `row0` matching `random` proves nothing in
+the *code* path is the cost: it is the device's random-4K latency. Per token that is
+(lookups/token) x ~0.3 ms — **~3 ms/token at 10 lookups, ~20 ms/token at 64** — and the
+recorded serving traffic (0.255 MB/token) implies the upper half of that band. Against a
+~90 ms step this is a **first-order** cost, not the ~1% my earlier bandwidth-only estimate
+gave (it assumed ~850 MB/s sequential and ignored the page-per-row granularity).
+
+So QSA-FN-15's decision flips on this measurement: the mmap is **not** near its floor, and
+read-ahead is the lever — which is why `ple_hostids` and `ple_prefetch` are one system
+rather than two, since prefetching needs next step's ids and the host-side mirror is what
+makes them known early. The `ple_hostids` half also removes the forced synchronous D2H
+(`ple_layer.py:1487`), but that is a microsecond-scale term next to this.
+
+**Not measured, and not measurable here.** The cudagraph-mode half: a PLE model is
+downgraded to PIECEWISE (`vllm/config/vllm.py:2156`, blocking D2H mid-graph) and the
+escape hatch is *expected to fail capture* with `hipErrorStreamCaptureUnsupported`, so
+full-vs-PIECEWISE cannot be priced without the hostids port. Treat H2's value as >= the
+lookup term above.
+
+VERDICT: OPEN — the PLE lookup is latency-bound at ~0.3 ms per random-4K row; read-ahead
+(`ple_prefetch`, with `ple_hostids` as its enabler) is the justified next step.
+GATE: served ITL / ms/step, interleaved arms, identical prompts (`prompt_sha1` asserted),
+>=3 reps, on a host able to load a Qwen4Exp checkpoint at the TP the model needs.
+
 ## 2026-12-12 (h) — landed: the fix, its guard, and where the PLE consolidation stands
 
 Landed `0a27c06bef` (the residual fix) and `1beeaadc60` (the contract test), and
