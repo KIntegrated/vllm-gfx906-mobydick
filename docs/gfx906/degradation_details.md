@@ -3623,3 +3623,39 @@ default. The fork now sets it in `vllm/env_override.py`, which runs before `impo
 Not a card fault and not the load lottery: what the retries were working around was a
 fixable copy path. The remaining load-lottery entries above are separate (amdsmi pre-symptom,
 `hipErrorLaunchFailure` at worker init) and still need retries.
+
+## 2026-12-19 16:59–17:20 UTC — KFD userptr-restore wedge during a 4xTP Flash-Next load, with the pin fix active
+
+**Context.** Boot of 2026-12-19 15:21 UTC (uptime ~50 h), 4x MI50, 15.8 GiB system RAM, 8 GiB swap.
+Launched a Qwen3.8-Flash-Next TP=4 boot (production config, `SPEC=''`, `VLLM_GFX906_PLE_DEBUG`
+pointing at a mode file) at 16:58:58 UTC, for the H2 PLE gate. Before it, the resident
+`strata-hy4-rs2` engine (2 days up, 122.8 GB VRAM) was SIGTERM'd and released cleanly in 20 s.
+
+**Symptom.** 20 minutes after launch: `health` 000, VRAM flat at ~0.3 GiB per GPU, engine log
+frozen at `pynccl: vLLM is using nccl==2.30.4` (17:00:22), all four `VLLM::Worker` processes in
+state=R with ~245 k jiffies of CPU each (a retry loop, not a block), RAM available stable at
+~2840 MB and not diverging.
+
+**Kernel log** (uptime 181878 s ≈ 16:59 UTC, i.e. at the very start of the load):
+`amdgpu 0000:0c:00.0: Failed to allocate buffer on kernel queue` →
+`amdgpu 0000:0c:00.0: Failed to restore process queues` →
+`amdgpu_amdkfd_restore_userptr_worker: Failed to resume KFD`, repeating. 83 such lines this
+boot, in two clusters: uptime 176321 s (~15:26 UTC, during the Strata session) and 181878 s
+(this load).
+
+**Why this is not the #93–#113 pin-in-place mechanism.** `GPU_PINNED_MIN_XFER_SIZE` was present
+in the workers' environments (`/proc/1660844/environ`, `/proc/1660912/environ`), i.e. the
+`vllm/env_override.py` fix that makes ROCclr use a *staging* resource instead of registering
+pageable sources as userptrs was in effect. The failing allocation here is a **kernel queue**
+buffer inside amdkfd's userptr-restore worker, reached with only ~2840 MB of host RAM available
+while four workers staged a 176 GB checkpoint — host-RAM pressure, not copy pinning. Both reach
+the same worker, which is why the signature looks alike.
+
+**Recovery.** SIGTERM to the engine, then SIGKILL to the six pids: KFD process list empty, VRAM
+back to the 10.8 MB baseline on all four cards, RAM available back to 10214 MB. No reset, no
+reboot. Retry launched at 17:24:58 UTC after `sync; echo 3 > /proc/sys/vm/drop_caches`
+(10352 MB available at launch).
+
+**Actionable.** For this checkpoint on this box the load's host-RAM headroom is the controlling
+variable, not the pin knob: drop caches before a 4xTP Flash-Next boot, and treat a flat-VRAM
+stall with `restore_userptr_worker` in dmesg as a kill-and-retry (the GPU itself is clean).
