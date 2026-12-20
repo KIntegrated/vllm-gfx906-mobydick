@@ -131,8 +131,10 @@ See [`docs/gfx906/`](docs/gfx906/) for the full optimization record.
   `all_reduce()` discards its status) and returns zeros, which reads as a spectacular speedup.
   `VLLM_GFX906_CUSTOM_AR=1` selects the pull kernel (`2stage_pull_fused` by default, `1stage_pull`
   wins only below ~32 KiB) and clears the connectivity gates; with it unset every collective stays on
-  RCCL, exactly as before. Their 8×MI50 box measured **8.7× over RCCL** at the decode payload; our
-  2-card measurement is pending, which is why the default here is **OFF** rather than their ON.
+  RCCL, exactly as before. Their 8×MI50 box measured **8.7× over RCCL** at the decode payload; on this
+  2×MI50 box (TP=2, dense 27B AWQ) it engages, is **output-identical** to the RCCL arm (same
+  `out_sha1`, 3/3 reps, so no silent-zero path) and decodes **45.5 vs 40.75 t/s = 1.118×** — a modest
+  gain at two ranks, and the reason the default stays OFF until it is measured at more shapes.
   Recon: [`docs/gfx906/RECON-project-906.md`](docs/gfx906/RECON-project-906.md), issue #96.
 
 ## Custom FlashAttention backend (gfx906 FA, `CUSTOM`)
