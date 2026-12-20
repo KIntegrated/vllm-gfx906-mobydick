@@ -34,7 +34,7 @@
 #                         plumbing lives in v1/worker/gpu/model_states).
 #   PLUGINS=off           off => VLLM_PLUGINS="" (default). This venv has five
 #                         stale vLLM general-plugin profilers installed
-#                         (agdn/mtp1/pfk4/syv9/t1 phase, armed by files under
+#                         (agdn/mtp1/pfk4/t1 phase, armed by files under
 #                         /local/tmp/mtp1); vLLM loads every discovered plugin
 #                         when VLLM_PLUGINS is unset. on => upstream behaviour.
 #   EXTRA_ARGS=           appended verbatim
@@ -90,7 +90,7 @@ start)
   spec_args=(); [ -n "$SPEC" ] && spec_args=(--speculative-config "$SPEC")
   runner_env=()
   case "$RUNNER" in
-    v1) runner_env=(VLLM_USE_V2_MODEL_RUNNER=0) ;;
+    v1) echo "RUNNER=v1 is no longer available: Model Runner V1 was removed upstream in 0.35.0" >&2; exit 2 ;;
     v2) runner_env=(VLLM_USE_V2_MODEL_RUNNER=1) ;;
     default) runner_env=() ;;
   esac

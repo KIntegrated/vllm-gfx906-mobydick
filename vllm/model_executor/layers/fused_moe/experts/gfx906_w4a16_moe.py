@@ -20,7 +20,6 @@ import torch
 
 import vllm.model_executor.layers.fused_moe.modular_kernel as mk
 from vllm import _custom_ops as ops
-from vllm import envs
 from vllm.model_executor.layers.fused_moe import (
     FusedMoEActivationFormat,
     FusedMoEExpertsModular,
@@ -91,8 +90,10 @@ def _use_fused_align_m1(
         # V1 is clean, so only `=1` re-enables it for A/B. The 0.31 base is
         # faster without it anyway (house bench 61.44 t/s vs the 0.30 record
         # 60.42 with it on). See docs/gfx906/degradation.md #REL30-1.
+        # v0.35.0: Model Runner V1 was removed upstream, so the old
+        # "V1-only" condition is gone with it - what remains is the explicit
+        # opt-in plus the capture guard.
         os.environ.get("VLLM_GFX906_ALIGN_M1", "0") == "1"
-        and envs.VLLM_USE_V2_MODEL_RUNNER is False
         and not torch.cuda.is_current_stream_capturing()
         and _has_gfx906_align_m1_op()
         and expert_map is None

@@ -323,9 +323,12 @@ Then verify the schemas actually changed:
 - **Launch long sessions detached** (`setsid nohup … < /dev/null &`) — tool
   aborts kill the whole process group, not just the child.
 - **Disarm leftover profiling plugins** before measuring: armed
-  `/local/tmp/mtp1/*_arm.cfg` (`agdn`, `pfk4`, `syv9`) install forward hooks that
+  `/local/tmp/mtp1/*_arm.cfg` (`agdn`, `pfk4`, `t1*`) install forward hooks that
   call `os.path.exists`/`open` inside the graph and break inductor AOT compile.
-  Set `VLLM_PLUGINS=gfx906_fa` (the fork's own plugin) for a clean compiled boot.
+  Allowlist them away (`VLLM_PLUGINS=gfx906_fa`) for a clean compiled boot. The
+  `syv9_phase` plugin used to make this a *correctness* requirement - it failed in
+  `register()` on every boot from 0.35.0 on (it imported the upstream-deleted MRV1
+  runner) - and was removed from the venv 2026-12-20.
 - **`/tmp` is wiped on reboot** — put anything that must survive in `/local/tmp`.
 
 ## Definition of done

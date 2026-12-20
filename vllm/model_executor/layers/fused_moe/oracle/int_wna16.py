@@ -2193,8 +2193,6 @@ def _process_weights_gfx906(
         w2_scales,
         w13_zp,
         w2_zp,
-        None,  # w13_input_global_scale
-        None,  # w2_input_global_scale
         None,  # w13_bias
         None,  # w2_bias
     )

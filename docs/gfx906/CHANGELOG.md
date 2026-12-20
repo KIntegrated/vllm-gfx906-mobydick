@@ -8,6 +8,61 @@ the date an investigation began. Since 2026-09-27 open work is tracked as
 GitHub issues on `KIntegrated/vllm-gfx906-mobydick`; `ROADMAP.md` is the ordered
 index, and closing an item means recording it here and deleting its roadmap line.
 
+## 2026-12-20 (v0.35.0 merge resolved, PPL- and TP=2-validated; `syv9phase` plugin removed)
+
+- **v0.35.0 merge is resolved and gated** on `gfx906/v0.35.0` (`880d6d3d9c`, merged
+  `07cf640ad6`; 81 conflicts). Full working record and per-file decisions:
+  `MERGE-0.35.0-review.md`. Gates: `post-merge-sweep.sh` PASS on a marker-free tree;
+  extension build green (no `csrc/` change since the earlier green build, so it was a
+  3-step relink); import smoke 16/17 (the miss is a pre-existing import-order cycle in
+  `qwen4_exp/amd`, identical on `main`); **PPL PASS** dense `Qwen3.5-27B-AWQ` fp16
+  **14.3942** (359 tokens, 0 top-20 misses) against the 0.33-line baseline 14.3750;
+  **TP=2 serving smoke PASS** — dense 27B AWQ, TP=2, float16, graphs: TTFT 0.22-0.26 s
+  and **38.05 t/s decode** (two reps, identical `out_sha1`), with a coherent, correct
+  answer (Rayleigh scattering) through `/v1/chat/completions`.
+- **Two faults the PPL gate caught that no static check could**, both fatal before a
+  weight loaded. (1) A merge-induced `UnboundLocalError` in
+  `VllmConfig.__post_init__`: upstream's rewritten body drops the function-local
+  `from vllm.platforms import current_platform` that `main` had at the top, so the
+  fork's *later* local import in the PIECEWISE block became the only binding and made
+  the name local for the whole function. Removed the redundant import. Generalisable:
+  an upstream body that removes an *early* local import while the fork keeps a later
+  one is a whole-function shadow. (2) The stale `syv9_phase_plugin` (see below).
+- **`syv9phase-0.1` removed from the venv** (hand-installed in site-packages, so it
+  needed `rm` rather than `uv pip uninstall`). Its `register()` imports the fork's
+  MRV1 `vllm/v1/worker/gpu_model_runner.py`, which upstream deleted (#63373) and which
+  the fork still carries (issue #93) — from 0.35.0 on, **every** boot died in
+  `load_general_plugins()`. With it gone `load_general_plugins()` succeeds with no
+  override, so the `VLLM_PLUGINS=gfx906_fa` workaround is removed from
+  `post-merge-sweep.sh` and the serve recipes; the *hygiene* advice stays for the four
+  remaining profiler plugins (`agdn`/`mtp1`/`pfk4`/`t1`, armed from
+  `/local/tmp/mtp1/*_arm.cfg`), whose armed hooks still break dynamo AOT.
+- **Fixes landed with the merge**, all of them consequences of upstream removals the
+  static sweep cannot see:
+  - `gfx906_w4a16_moe.py` read `envs.VLLM_USE_V2_MODEL_RUNNER`, which no longer exists
+    (`envs.__getattr__` raises) — an `AttributeError` in the `VLLM_GFX906_ALIGN_M1=1`
+    A/B path. The M=1 align gate is now the explicit opt-in plus the capture guard.
+    A tree-wide scan for dangling `envs.<NAME>` references is clean.
+  - Upstream now **hard-fails** when `VLLM_USE_V2_MODEL_RUNNER` is set to anything but
+    `1` (MRV1 removed), so the 0.29-era V1 pin is dropped from
+    `_serve_tp2_gfx906.sh`, the `v1` arm of `_serve_qsa_tiny_gfx906.sh` fails fast with
+    a clear message, and the fork's `test_moe_align_m1_gfx906.py` no longer
+    manipulates the variable.
+- **Still open, deliberately**: the three modify/delete conflicts (#93) — each file
+  carries a real fork patch to port before upstream's deletion can be accepted; and
+  the TP=4 verification (Flash-Next TP=4 is explicitly deferred — the intended model
+  needs a base beyond 0.35.0, so TP=4 waits until after that merge).
+- **One upstream test adapted to a fork contract, tracked as #94.**
+  `test_rocm_unquantized_gemm_gfx1x_n_gt_5_falls_back` asserts `n > 5` falls back to
+  `torch.nn.functional.linear`; the fork's `n <= 16` arm routes low batch to
+  `triton_matmul` on every ROCm target, which its own
+  `test_rocm_unquantized_gemm_spec_gemv_m4_never_off_gfx906` pins (the M4 kernel is
+  gated inside the helper, so nothing gfx906-specific leaks). The fork's behaviour was
+  kept and the upstream helper now mocks `triton_matmul` and asserts the *intent* of
+  #40687/#45559 — that no skinny kernel handles the shape. It is a real hot-path
+  question, not a test artifact: the same arm carve-outs `m == 5120` on measured
+  grounds, so it gets `TODO(#94)` at the branch, issue **#94** and ROADMAP **V35-2**.
+
 ## 2026-12-20 (v0.33.0 promoted to `main`; v0.34.0/v0.35.0 release-note triage filed as #81-#92)
 
 - **`main` is now the 0.33.0 line** (`e17cebc3c9`, pushed). Promotion needed a

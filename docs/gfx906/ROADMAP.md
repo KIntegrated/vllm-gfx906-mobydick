@@ -120,6 +120,39 @@ re-run (none; #47930/#61261/#60174/#57032/#51581 all different), issue body read
 Left: post it. The acceptance numbers are from the **pre-refactor** shape — say so
 in the report (the persistence is code inference, not a re-measurement).
 
+## Next — 0.35-post (v0.35.0 merge follow-ups)
+
+### V35-1 — port the three modify/delete fork patches, then accept upstream's deletions · [#93](../../issues/93)
+
+Upstream v0.35 deletes `vllm/v1/worker/gpu_model_runner.py` (MRV1),
+`vllm/v1/spec_decode/llm_base_proposer.py` and
+`requirements/build/rocm.txt`; the fork patches all three, so the merge kept ours. Each
+carries real work to port first: MRV1's `gfx906_step_timer` hooks (MRV2 already has
+`prep_inputs`/`attn_metadata`; `gen_draft` has no direct counterpart because MRV2 drafts
+through `draft_tokens_handler`), and `llm_base_proposer.py`'s `Gfx906FAMetadata`
+registration in the multi-step drafting allowlist plus its optional-`aiter` import
+hardening — currently *inert*, since that file no longer imports at all. MRV1 is now
+imported by nothing, so it no longer blocks boots; delete the dead debug probe
+`benchmarks/kernels/gfx906/batchdesc_probe.py` with it. Details: the #93 comment and
+`MERGE-0.35.0-review.md`.
+
+### V35-2 — re-inspect the low-batch (`n <= 16`) ROCm GEMM routing · [#94](../../issues/94)
+
+The fork's `rocm_unquantized_gemm_impl` routes `2 <= n <= 16` to `triton_matmul` on every
+ROCm target, where upstream falls back to hipBLAS for `n > 5`. The branch is
+shape-dependent by its own evidence (it already carve-outs `m == 5120` as faster on
+hipBLAS), so re-measure the real low-batch shapes on gfx906 *and* a non-906 target
+before keeping, restricting to gfx906, or generalising. Surfaced by the v0.35.0 merge
+failing upstream's test.
+
+### V35-3 — TP=4 serving bring-up on the merged line · [#15](../../issues/15)
+
+Post-merge TP=4 verification is deliberately deferred: Flash-Next TP=4 is fragile on
+this rig, and the intended model needs a base *beyond* 0.35.0, so TP=4 waits until after
+that merge. A different model at TP=4 is an acceptable stand-in for the infrastructure
+check. TP=2 is green on the merged line (dense 27B AWQ: TTFT 0.22-0.26 s, 38.05 t/s
+decode, coherent; `MERGE-0.35.0-review.md`).
+
 ## Next — 0.30-post and 0.31
 
 ### QSA-FN-10 — next tester measurement list · [#5](../../issues/5)

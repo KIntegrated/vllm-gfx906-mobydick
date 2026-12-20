@@ -1081,3 +1081,96 @@ excluded).
 - **PPL gate PASS** (above).
 - Still to run: TP=2 serving smoke, then Flash-Next TP=4; then conclude the merge
   (`git commit`) and record it in `CHANGELOG.md` + a `RELEASE-0.35.0.md` snapshot.
+
+
+# POST-MERGE: TP=2 smoke PASS, and the syv9 plugin (and its workaround) removed
+
+The merge is committed (`880d6d3d9c`). Two follow-ups landed after it.
+
+## TP=2 serving smoke: PASS
+
+`_serve_tp2_gfx906.sh`, dense **Qwen3.5-27B-AWQ**, TP=2, float16, graph capture on,
+32k ctx, no spec decode:
+
+| rep | TTFT | decode t/s | agg t/s | out_sha1 |
+| --- | ---- | ---------- | ------- | -------- |
+| 0 | 0.264 s | **38.07** | 34.78 | 118eb931e04f |
+| 1 | 0.215 s | **38.05** | 35.39 | 118eb931e04f |
+
+Identical digests across reps, and the content is *correct*, not just fluent: asked why
+the sky is blue and red at sunset it answers "Rayleigh scattering ... blue and violet
+light have shorter, choppier waves" (verified twice - once through the reasoning
+channel, which is spelled `message.reasoning`, and once with `enable_thinking: false`).
+38.05 t/s matches the recorded dense-27B TP=2 band without spec decode.
+Teardown by SIGTERM + wait; VRAM back to the ~10 MB baseline on all four cards.
+
+## The stale `syv9phase` plugin: removed, workaround removed
+
+As instructed - it served no purpose any more. Detail worth keeping:
+
+- It was **hand-installed** (`.venv/lib/python3.12/site-packages/syv9_phase_plugin.py`
+  + `syv9phase-0.1.dist-info/` with only `entry_points.txt` + `METADATA`, no `RECORD`),
+  so `uv pip uninstall syv9phase` refuses; `rm` of both paths is the fix.
+- Its `register()` imports the fork's MRV1 `vllm/v1/worker/gpu_model_runner.py` - a file
+  upstream v0.35 deleted (#63373) and the fork still carries (issue #93) - and that file
+  no longer imports (`EncoderCacheManagerMetadata` was renamed). So from 0.35.0 on,
+  **every** boot died in `load_general_plugins()` unless `VLLM_PLUGINS` excluded it.
+- I checked the other four leftovers (`agdn`, `mtp1`, `pfk4`, `t1`) before touching
+  anything: `register()` succeeds for all of them, so they are inert unless armed from
+  `/local/tmp/mtp1/*_arm.cfg`. Only `syv9` was broken. They stay.
+- After removal, `load_general_plugins()` succeeds **with no override**. The workaround
+  is gone from `post-merge-sweep.sh` and `_serve_tp2_gfx906.sh`; the plugin list in
+  `README.md` and `_serve_qsa_tiny_gfx906.sh` no longer names `syv9_phase`; the SKILL
+  keeps the hygiene advice for the remaining four but records that it is no longer a
+  correctness requirement.
+
+## Other consequences of upstream removals (all fixed)
+
+- `gfx906_w4a16_moe.py` read `envs.VLLM_USE_V2_MODEL_RUNNER` - gone from `envs.py`, so
+  `envs.__getattr__` raises. Latent `AttributeError` in the `VLLM_GFX906_ALIGN_M1=1`
+  A/B path (short-circuit hid it by default). Dropped; a tree-wide scan for dangling
+  `envs.<NAME>` references is now clean.
+- Upstream hard-fails when `VLLM_USE_V2_MODEL_RUNNER != "1"` (MRV1 removed), so: the
+  0.29-era pin is gone from `_serve_tp2_gfx906.sh`; `_serve_qsa_tiny_gfx906.sh`'s `v1`
+  arm now fails fast with an explanation; `test_moe_align_m1_gfx906.py` no longer sets
+  the variable or asserts runner-dependence.
+- MRV1's dead `set_cudagraph_capturing_enabled` (removed upstream with no replacement)
+  dropped from the kept file. It still does not import for other removed symbols, which
+  is precisely why the file must be ported/deleted per issue #93 - but nothing imports
+  it now that `syv9` is gone, so it no longer blocks boots.
+
+
+# Touched-area unit suites, and one upstream test adapted (issue #94)
+
+Definition-of-done step: fork/upstream unit suites for the areas the merge touched, on a
+free GPU, no model load.
+
+| suite | result |
+| ----- | ------ |
+| `tests/model_executor/layers/test_rocm_unquantized_gemm.py` | **52 passed, 6 skipped** (after one adaptation, below) |
+| `tests/kernels/moe/test_moe_align_m1_gfx906.py` | 51 passed |
+| `tests/quantization/test_moe_wna16.py` | 56 passed, 9 skipped |
+| `tests/models/qwen4_exp/test_ple_residual_contract_amd.py` | 1 passed |
+
+**The one initial failure was a genuine cross-arch divergence, not a test artifact.**
+`test_rocm_unquantized_gemm_gfx1x_n_gt_5_falls_back` expects `n > 5` to fall back to
+`torch.nn.functional.linear` (upstream's contract, PR #40687); the fork's
+`rocm_unquantized_gemm_impl` has an extra `elif n <= 16 and bias is None:` arm that
+routes low batch to `_gfx906_spec_gemv_m4` (gfx906-only; returns `None` elsewhere) and
+then **`triton_matmul` on every ROCm target**. With the test's CPU mock tensors the
+Triton launch itself fails, so it never reaches the expected fallback.
+
+I first tried gating that arm on `on_gfx906()` — wrong: it broke the fork's own
+`test_rocm_unquantized_gemm_spec_gemv_m4_never_off_gfx906`, which explicitly pins that
+off-gfx906 low batch goes to `triton_matmul` (the gfx906-only part is the *kernel*, via
+the helper's `None` return). So the fork's behaviour is deliberate and its test is
+authoritative; the upstream test is the one that encodes a contract this fork does not
+follow. Resolution: revert the code change, mock `triton_matmul` in the upstream helper
+and assert what #40687/#45559 actually care about — that no *skinny* kernel
+(`wvSplitK`/`LLMM1`/`swmmac_gemm`) handles the shape.
+
+Tracked, not hand-waved: the divergence is a hot-path question, and the same arm already
+carves out `m == 5120` on measured grounds ("torch/hipBLAS is faster than this Triton
+skinny GEMM"). Filed **#94** (issue), `TODO(#94)` at the branch, ROADMAP **V35-2** —
+re-measure the real low-batch shapes on gfx906 and a non-906 target, then keep,
+restrict, or generalise.

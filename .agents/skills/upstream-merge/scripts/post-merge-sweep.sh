@@ -154,7 +154,7 @@ fi
 if [ "${1:-}" = "--imports" ]; then
   echo "== 7. import smoke (merge-sensitive modules)"
   # shellcheck disable=SC2016
-  if ! HIP_VISIBLE_DEVICES=0 FLASH_ATTENTION_TRITON_AMD_ENABLE=TRUE VLLM_PLUGINS=gfx906_fa \
+  if ! HIP_VISIBLE_DEVICES=0 FLASH_ATTENTION_TRITON_AMD_ENABLE=TRUE \
       "$PY" - <<'PYEOF'
 import vllm  # noqa: F401
 import vllm.config.attention  # noqa: F401

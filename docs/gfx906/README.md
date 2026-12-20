@@ -517,8 +517,9 @@ legacy; both documented in `running.md`). Harness: `docs/gfx906/_bench_gfx906.py
    cold-clock numbers ~3×; a median < 900 MHz prints a loud warning).
    `dvfs-mi50.md` has the ground rules.
 
-Profiler plugins are installed as entry points (`agdn_phase`, `syv9_phase`,
-`t1_cap`, `mtp1_phase`, `pfk4_phase`); their hooks do file I/O in the hot path
+Profiler plugins are installed as entry points (`agdn_phase`, `t1_cap`,
+`mtp1_phase`, `pfk4_phase` — `syv9_phase` was removed 2026-12-20, see the
+CHANGELOG); their hooks do file I/O in the hot path
 and make dynamo AOT fail (`Attempted to call function marked as skipped:
 posix.stat`). Allowlist them away for any bench:
 

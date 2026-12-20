@@ -75,6 +75,15 @@ def main() -> None:
         # Prefix caching makes a repeat of the same prompt a cache hit, which
         # reads as a ~10x faster "prefill". Off when measuring prefill itself.
         enable_prefix_caching=os.environ.get("BENCH_PREFIX_CACHE", "0") == "1",
+        # BENCH_BLOCK_SIZE pins the KV block size. It matters on this line: upstream
+        # v0.34 changed the default to 64 (#63231 / issue #82) while the fork's
+        # GFX906_FA is tuned for 16, so prefill numbers are only comparable when
+        # this is stated.
+        **(
+            {"block_size": int(os.environ["BENCH_BLOCK_SIZE"])}
+            if os.environ.get("BENCH_BLOCK_SIZE")
+            else {}
+        ),
         **extra_kwargs(),
     )
     tok = llm.get_tokenizer()
