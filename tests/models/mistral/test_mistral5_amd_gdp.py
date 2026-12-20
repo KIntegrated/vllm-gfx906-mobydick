@@ -8,7 +8,7 @@ import pytest
 import torch
 import torch.nn.functional as F
 
-from vllm.models.mistral.mistral_large5.amd import gdp
+from vllm.models.mistral.mistral5.amd import gdp
 from vllm.platforms import current_platform
 
 needs_rocm = pytest.mark.skipif(

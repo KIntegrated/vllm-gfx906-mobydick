@@ -521,7 +521,7 @@ class MistralGDPAttention(GatedDeltaNetAttention):
         )
         gate_logits, _ = self.w_decay_beta(hidden_states)
         output = hidden_states.new_empty(hidden_states.size(0), output_dim)
-        torch.ops.vllm.mistral_large5_amd_gdp_attention(
+        torch.ops.vllm.mistral5_amd_gdp_attention(
             mixed_qkv,
             gate_logits,
             output,
@@ -532,7 +532,7 @@ class MistralGDPAttention(GatedDeltaNetAttention):
 
 
 @eager_break_during_capture
-def mistral_large5_amd_gdp_attention(
+def mistral5_amd_gdp_attention(
     mixed_qkv: torch.Tensor,
     gate_logits: torch.Tensor,
     output: torch.Tensor,
@@ -543,7 +543,7 @@ def mistral_large5_amd_gdp_attention(
 
 
 direct_register_custom_op(
-    op_name="mistral_large5_amd_gdp_attention",
-    op_func=mistral_large5_amd_gdp_attention,
+    op_name="mistral5_amd_gdp_attention",
+    op_func=mistral5_amd_gdp_attention,
     mutates_args=["output"],
 )

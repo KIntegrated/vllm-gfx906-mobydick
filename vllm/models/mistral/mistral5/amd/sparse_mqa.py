@@ -14,14 +14,14 @@ from vllm.config.cache import CacheDType
 from vllm.model_executor.layers.attention import Attention
 from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivation
 from vllm.model_executor.layers.linear import QKVParallelLinear, RowParallelLinear
-from vllm.models.mistral.mistral_large5.amd.indexer import MistralLarge5Indexer
-from vllm.models.mistral.mistral_large5.amd.sparse_mqa_fp8_cache import (
+from vllm.models.mistral.mistral5.amd.indexer import Mistral5Indexer
+from vllm.models.mistral.mistral5.amd.sparse_mqa_fp8_cache import (
     FP8_ROW_BYTES,
     HEAD_SIZE,
     write_bf16_rows,
     write_fp8_rows,
 )
-from vllm.models.mistral.mistral_large5.amd.sparse_mqa_triton import (
+from vllm.models.mistral.mistral5.amd.sparse_mqa_triton import (
     triton_sparse_mqa_fp8_fwd,
     triton_sparse_mqa_fwd,
 )
@@ -328,7 +328,7 @@ class MistralSparseMQAAttention(nn.Module):
             prefix=f"{prefix}.o_proj",
         )
         self.indexer = (
-            MistralLarge5Indexer(
+            Mistral5Indexer(
                 vllm_config=vllm_config,
                 config=config,
                 topk_indices_buffer=topk_indices_buffer,

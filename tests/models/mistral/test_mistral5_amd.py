@@ -9,18 +9,18 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from vllm.models.mistral.mistral_large5.amd import verify_device
-from vllm.models.mistral.mistral_large5.amd.model import map_ml5_weight_name
-from vllm.models.mistral.mistral_large5.amd.mtp import (
-    MistralLarge5MTP,
+from vllm.models.mistral.mistral5.amd import verify_device
+from vllm.models.mistral.mistral5.amd.model import map_ml5_weight_name
+from vllm.models.mistral.mistral5.amd.mtp import (
+    Mistral5MTP,
     _shard_eagle_inputs,
     map_ml5_mtp_weight_name,
 )
-from vllm.models.mistral.mistral_large5.amd.sparse_mqa import (
+from vllm.models.mistral.mistral5.amd.sparse_mqa import (
     MistralSparseMQABackend,
     SparseMQAImpl,
 )
-from vllm.models.mistral.mistral_large5.amd.wide_residual import WideResidualConnection
+from vllm.models.mistral.mistral5.amd.wide_residual import WideResidualConnection
 from vllm.platforms import current_platform
 
 
@@ -60,7 +60,7 @@ def test_amd_config_accepts_gdp_full_and_shared_sparse_attention(rocm_ml5_config
 )
 @pytest.mark.parametrize(
     "architecture",
-    ["MistralLarge5ForCausalLM", "MistralLarge5ForConditionalGeneration"],
+    ["Mistral5ForCausalLM", "Mistral5ForConditionalGeneration"],
 )
 def test_amd_config_rejects_unvalidated_parallelism(
     rocm_ml5_config, monkeypatch, field, message, architecture
@@ -128,16 +128,16 @@ def test_rocm_entry_points_do_not_import_nvidia():
             """
 import sys
 from vllm.model_executor.layers.quantization import get_quantization_config
-from vllm.models.mistral import mistral_large5 as ml5
-from vllm.models.mistral.mistral_large5.quant_config import MistralLarge5QuantConfig
+from vllm.models.mistral import mistral5 as ml5
+from vllm.models.mistral.mistral5.quant_config import Mistral5QuantConfig
 from vllm.platforms import current_platform
 
 for name in ml5.__all__:
     assert ".amd." in getattr(ml5, name).__module__, name
-method = "mistral_large5"
+method = "mistral5"
 current_platform.verify_quantization(method)
-assert get_quantization_config(method) is MistralLarge5QuantConfig
-assert not any("mistral_large5.nvidia" in name for name in sys.modules)
+assert get_quantization_config(method) is Mistral5QuantConfig
+assert not any("mistral5.nvidia" in name for name in sys.modules)
 """,
         ],
         check=True,
@@ -205,7 +205,7 @@ def test_mtp_embeddings_are_resolved_before_rank_local_projection(tp_size, preco
                 inputs_embeds, hidden_states, tp_size - 1, tp_size
             )
 
-    draft = MistralLarge5MTP.__new__(MistralLarge5MTP)
+    draft = Mistral5MTP.__new__(Mistral5MTP)
     torch.nn.Module.__init__(draft)
     draft.model = RankLocalModel()
     result = draft(input_ids, torch.arange(2), hidden, embeds if precomputed else None)

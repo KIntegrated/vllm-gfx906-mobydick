@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""vLLM-native sequential MTP drafter (`MistralLarge5MTP`) for Mistral Large 5."""
+"""vLLM-native sequential MTP drafter (`Mistral5MTP`) for Mistral Large 5."""
 
 import copy
 from collections.abc import Iterable
@@ -33,13 +33,13 @@ from vllm.model_executor.models.utils import (
     get_draft_quant_config,
     maybe_prefix,
 )
-from vllm.models.mistral.mistral_large5.amd.mlp import ClampedReLU2FeedForward
-from vllm.models.mistral.mistral_large5.amd.model import (
+from vllm.models.mistral.mistral5.amd.mlp import ClampedReLU2FeedForward
+from vllm.models.mistral.mistral5.amd.model import (
     _map_ml5_layer_subname,
     prepare_ml5_weights,
 )
-from vllm.models.mistral.mistral_large5.amd.moe import MistralLatentMoE
-from vllm.models.mistral.mistral_large5.amd.sparse_mqa import (
+from vllm.models.mistral.mistral5.amd.moe import MistralLatentMoE
+from vllm.models.mistral.mistral5.amd.sparse_mqa import (
     MistralSparseMQAAttention,
 )
 from vllm.platforms import current_platform
@@ -53,7 +53,7 @@ def map_ml5_mtp_weight_name(
     *,
     latent_moe_shortcut: bool,
 ) -> str | None:
-    """Map a consolidated `mtp_*` checkpoint weight to `MistralLarge5MTP`."""
+    """Map a consolidated `mtp_*` checkpoint weight to `Mistral5MTP`."""
     if not raw_name.startswith("mtp_"):
         return None
     if ".shortcut_moe_" in raw_name and not latent_moe_shortcut:
@@ -99,7 +99,7 @@ def _shard_eagle_inputs(
     )
 
 
-class MistralLarge5MTPInputProjection(RowParallelLinear):
+class Mistral5MTPInputProjection(RowParallelLinear):
     """Project `[inputs_embeds, hidden_states]` -> `hidden_size`."""
 
     def forward(  # ty: ignore[incompatible-method-override]
@@ -115,7 +115,7 @@ class MistralLarge5MTPInputProjection(RowParallelLinear):
         return out
 
 
-class MistralLarge5MTPDecoderLayer(nn.Module):
+class Mistral5MTPDecoderLayer(nn.Module):
     """Single-residual-stream SparseMQA + MoE/dense decoder block for ML5 MTP."""
 
     def __init__(
@@ -134,7 +134,7 @@ class MistralLarge5MTPDecoderLayer(nn.Module):
         )
         if getattr(config, "index_topk", None) is None:
             raise ValueError(
-                "MistralLarge5MTP requires mtp.dsa with index_topk configured"
+                "Mistral5MTP requires mtp.dsa with index_topk configured"
             )
         self.self_attn = MistralSparseMQAAttention(
             vllm_config=vllm_config,
@@ -204,8 +204,8 @@ class MistralLarge5MTPDecoderLayer(nn.Module):
         "inputs_embeds": 0,
     }
 )
-class MistralLarge5MTPModel(nn.Module):
-    """Inner model container for `MistralLarge5MTP` (shares target embeds/buffer)."""
+class Mistral5MTPModel(nn.Module):
+    """Inner model container for `Mistral5MTP` (shares target embeds/buffer)."""
 
     def __init__(
         self,
@@ -236,7 +236,7 @@ class MistralLarge5MTPModel(nn.Module):
         elif norm_strategy != "eagle":
             raise ValueError(f"Unsupported ML5 MTP norm_strategy={norm_strategy!r}")
 
-        self.eagle_linear = MistralLarge5MTPInputProjection(
+        self.eagle_linear = Mistral5MTPInputProjection(
             hidden_size * 2,
             hidden_size,
             bias=False,
@@ -259,7 +259,7 @@ class MistralLarge5MTPModel(nn.Module):
         )
         self.layers = nn.ModuleDict(
             {
-                str(layer_offset + i): MistralLarge5MTPDecoderLayer(
+                str(layer_offset + i): Mistral5MTPDecoderLayer(
                     vllm_config=vllm_config,
                     config=config,
                     is_moe=(ffn_types[i] == "moe"),
@@ -296,7 +296,7 @@ class MistralLarge5MTPModel(nn.Module):
         return x
 
 
-class MistralLarge5MTP(nn.Module, SupportsMultiModalEmbeddings):
+class Mistral5MTP(nn.Module, SupportsMultiModalEmbeddings):
     """vLLM-native sequential MTP drafter for ML5 Nano and Flash."""
 
     has_own_embed_tokens = False
@@ -338,7 +338,7 @@ class MistralLarge5MTP(nn.Module, SupportsMultiModalEmbeddings):
         vllm_config.model_config = draft_model_config
         vllm_config.quant_config = draft_quant_config
         try:
-            self.model = MistralLarge5MTPModel(
+            self.model = Mistral5MTPModel(
                 vllm_config=vllm_config,
                 config=draft_hf_config,
                 layer_offset=layer_offset,

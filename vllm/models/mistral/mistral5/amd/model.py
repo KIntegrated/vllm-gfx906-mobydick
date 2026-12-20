@@ -49,20 +49,20 @@ from vllm.model_executor.models.utils import (
     maybe_prefix,
 )
 from vllm.models.mistral.common.layer_pattern import (
-    MistralLarge5LayerSpec,
+    Mistral5LayerSpec,
     blocks_of_sublayers,
     get_ml5_layer_specs,
 )
-from vllm.models.mistral.mistral_large5.amd.gdp import MistralGDPAttention
-from vllm.models.mistral.mistral_large5.amd.indexer import (
+from vllm.models.mistral.mistral5.amd.gdp import MistralGDPAttention
+from vllm.models.mistral.mistral5.amd.indexer import (
     packed_hybrid_block_size,
 )
-from vllm.models.mistral.mistral_large5.amd.mlp import ClampedReLU2FeedForward
-from vllm.models.mistral.mistral_large5.amd.moe import MistralLatentMoE
-from vllm.models.mistral.mistral_large5.amd.sparse_mqa import (
+from vllm.models.mistral.mistral5.amd.mlp import ClampedReLU2FeedForward
+from vllm.models.mistral.mistral5.amd.moe import MistralLatentMoE
+from vllm.models.mistral.mistral5.amd.sparse_mqa import (
     MistralSparseMQAAttention,
 )
-from vllm.models.mistral.mistral_large5.amd.wide_residual import (
+from vllm.models.mistral.mistral5.amd.wide_residual import (
     WideResidualConnection,
     WideResidualReadout,
 )
@@ -202,7 +202,7 @@ def _map_ml5_layer_subname(rest: str) -> str:
 
 
 def map_ml5_weight_name(name: str, sublayer_blocks: Sequence[int]) -> str | None:
-    """Map a Mistral consolidated ML5 weight name to `MistralLarge5ForCausalLM`."""
+    """Map a Mistral consolidated ML5 weight name to `Mistral5ForCausalLM`."""
     if name.startswith("mtp_") or ".image_tokens_fake_quantizer" in name:
         return None
     if name.startswith(_VISION_ONLY_PREFIXES):
@@ -231,7 +231,7 @@ def map_ml5_weight_name(name: str, sublayer_blocks: Sequence[int]) -> str | None
     return name
 
 
-class MistralLarge5DecoderLayer(nn.Module):
+class Mistral5DecoderLayer(nn.Module):
     """One fused ML5 wide-residual block: mixer (GDP or DSA) + optional FFN/MoE."""
 
     def __init__(
@@ -239,7 +239,7 @@ class MistralLarge5DecoderLayer(nn.Module):
         *,
         vllm_config: VllmConfig,
         config: PreTrainedConfig,
-        spec: MistralLarge5LayerSpec,
+        spec: Mistral5LayerSpec,
         topk_indices_buffer: torch.Tensor | None,
         prefix: str,
     ) -> None:
@@ -333,7 +333,7 @@ class MistralLarge5DecoderLayer(nn.Module):
 
 
 @support_torch_compile
-class MistralLarge5Model(nn.Module):
+class Mistral5Model(nn.Module):
     """ML5 decoder trunk with wide-residual streams and hybrid GDP/DSA blocks."""
 
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
@@ -365,7 +365,7 @@ class MistralLarge5Model(nn.Module):
 
         self.start_layer, self.end_layer, self.layers = make_layers(
             len(self.layer_specs),
-            lambda prefix: MistralLarge5DecoderLayer(
+            lambda prefix: Mistral5DecoderLayer(
                 vllm_config=vllm_config,
                 config=config,
                 spec=self.layer_specs[int(prefix.rsplit(".", 1)[-1])],
@@ -422,7 +422,7 @@ class MistralLarge5Model(nn.Module):
         return self.wide_residual_readout.read_normed(residual_streams, self.norm)
 
 
-class MistralLarge5HybridState(HasInnerState, IsHybrid, SupportsMambaPrefixCaching):
+class Mistral5HybridState(HasInnerState, IsHybrid, SupportsMambaPrefixCaching):
     """Linear-attention state layout & hybrid block packing for ML5."""
 
     @classmethod
@@ -514,9 +514,9 @@ def prepare_ml5_weights(
     )
 
 
-class MistralLarge5ForCausalLM(
+class Mistral5ForCausalLM(
     nn.Module,
-    MistralLarge5HybridState,
+    Mistral5HybridState,
     SupportsPP,
     MixtureOfExperts,
 ):
@@ -535,7 +535,7 @@ class MistralLarge5ForCausalLM(
         config = vllm_config.model_config.hf_text_config
         self.config = config
         self.quant_config = vllm_config.quant_config
-        self.model = MistralLarge5Model(
+        self.model = Mistral5Model(
             vllm_config=vllm_config, prefix=maybe_prefix(prefix, "model")
         )
         if get_pp_group().is_last_rank:
@@ -564,7 +564,7 @@ class MistralLarge5ForCausalLM(
         self.moe_layers = []
         example_moe: MistralLatentMoE | None = None
         for layer in self.model.layers:
-            if isinstance(layer, MistralLarge5DecoderLayer) and isinstance(
+            if isinstance(layer, Mistral5DecoderLayer) and isinstance(
                 layer.mlp, MistralLatentMoE
             ):
                 example_moe = layer.mlp
@@ -697,14 +697,14 @@ class MistralLarge5ForCausalLM(
     info=PixtralProcessingInfo,
     dummy_inputs=PixtralDummyInputsBuilder,
 )
-class MistralLarge5ForConditionalGeneration(  # unref: ignore[unused-class]
+class Mistral5ForConditionalGeneration(  # unref: ignore[unused-class]
     PixtralForConditionalGeneration,
-    MistralLarge5HybridState,
+    Mistral5HybridState,
     MixtureOfExperts,
 ):
-    """Pixtral multimodal wrapper around vLLM-native `MistralLarge5ForCausalLM`."""
+    """Pixtral multimodal wrapper around vLLM-native `Mistral5ForCausalLM`."""
 
-    language_model: MistralLarge5ForCausalLM
+    language_model: Mistral5ForCausalLM
 
     _trainer_vision_mapper = WeightsMapper(
         orig_to_new_regex={

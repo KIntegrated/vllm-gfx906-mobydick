@@ -20,8 +20,8 @@ from vllm.model_executor.layers.fused_moe.router.rocm_sigmoid_bias_flat_topk imp
 from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivation
 from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.model_executor.layers.linear import ReplicatedLinear
-from vllm.models.mistral.mistral_large5.amd.mlp import ClampedReLU2FeedForward
-from vllm.models.mistral.mistral_large5.amd.wide_residual import WideResidualReadout
+from vllm.models.mistral.mistral5.amd.mlp import ClampedReLU2FeedForward
+from vllm.models.mistral.mistral5.amd.wide_residual import WideResidualReadout
 
 RouterBiasSpace = Literal["logit", "score"]
 

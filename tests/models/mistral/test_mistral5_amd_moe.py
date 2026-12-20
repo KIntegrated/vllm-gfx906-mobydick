@@ -23,14 +23,14 @@ from vllm.model_executor.layers.fused_moe.oracle.mxfp4 import (
 from vllm.model_executor.layers.fused_moe.routed_experts import RoutedExperts
 from vllm.model_executor.layers.quantization import get_quantization_config
 from vllm.model_executor.layers.quantization.utils.quant_utils import kMxfp8Dynamic
-from vllm.models.mistral.mistral_large5.amd import mlp
-from vllm.models.mistral.mistral_large5.amd.mlp import clamped_relu2
-from vllm.models.mistral.mistral_large5.amd.moe import sigmoid_bias_routing
-from vllm.models.mistral.mistral_large5.amd.mxfp4_routed_experts import (
+from vllm.models.mistral.mistral5.amd import mlp
+from vllm.models.mistral.mistral5.amd.mlp import clamped_relu2
+from vllm.models.mistral.mistral5.amd.moe import sigmoid_bias_routing
+from vllm.models.mistral.mistral5.amd.mxfp4_routed_experts import (
     MistralMxfp4Mxfp8MoEMethod,
     _checked_weight_loader,
 )
-from vllm.models.mistral.mistral_large5.quant_config import MistralLarge5QuantConfig
+from vllm.models.mistral.mistral5.quant_config import Mistral5QuantConfig
 from vllm.platforms import current_platform
 
 BACKEND = Mxfp4MoeBackend.ROCM_TRITON_MXFP4_MXFP8
@@ -59,7 +59,7 @@ def mock_gfx950(monkeypatch):
 
 @pytest.mark.parametrize("backend", ["auto", "triton"])
 def test_shared_config_selects_packed_gfx950_experts(mock_gfx950, backend):
-    config = MistralLarge5QuantConfig.from_config({"mxfp8_linears": True})
+    config = Mistral5QuantConfig.from_config({"mxfp8_linears": True})
     layer = RoutedExperts.__new__(RoutedExperts)
     torch.nn.Module.__init__(layer)
     layer.moe_config = replace(_clamped_moe_config(), moe_backend=backend)
@@ -75,8 +75,8 @@ def test_shared_config_selects_packed_gfx950_experts(mock_gfx950, backend):
     )
 
 
-def test_mistral_large5_uses_shared_quant_registry():
-    assert get_quantization_config("mistral_large5") is MistralLarge5QuantConfig
+def test_mistral5_uses_shared_quant_registry():
+    assert get_quantization_config("mistral5") is Mistral5QuantConfig
 
 
 def test_oracle_auto_checks_gfx950(mock_gfx950, monkeypatch):

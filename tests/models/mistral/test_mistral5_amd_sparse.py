@@ -5,17 +5,17 @@
 import pytest
 import torch
 
-from vllm.models.mistral.mistral_large5.amd.indexer import (
+from vllm.models.mistral.mistral5.amd.indexer import (
     _bf16_indexer_logits,
     _indexer_q_quant_scale,
     _write_indexer_k,
 )
-from vllm.models.mistral.mistral_large5.amd.sparse_mqa_fp8_cache import (
+from vllm.models.mistral.mistral5.amd.sparse_mqa_fp8_cache import (
     FP8_ROW_BYTES,
     write_bf16_rows,
     write_fp8_rows,
 )
-from vllm.models.mistral.mistral_large5.amd.sparse_mqa_triton import (
+from vllm.models.mistral.mistral5.amd.sparse_mqa_triton import (
     triton_sparse_mqa_fp8_fwd,
     triton_sparse_mqa_fwd,
 )

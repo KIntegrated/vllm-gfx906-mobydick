@@ -24,7 +24,7 @@ from vllm.models.kimi_k3.common.dsa_cache import (
     SelfAddressedMLASpec,
 )
 from vllm.models.mistral.common.layer_pattern import get_ml5_layer_specs
-from vllm.models.mistral.mistral_large5.amd.sparse_mqa_fp8_cache import _pow2_scale
+from vllm.models.mistral.mistral5.amd.sparse_mqa_fp8_cache import _pow2_scale
 from vllm.triton_utils import tl, triton
 from vllm.utils.math_utils import cdiv
 from vllm.utils.torch_utils import (
@@ -86,7 +86,7 @@ def _draft_row_bytes_per_token(vllm_config: VllmConfig, attn_bytes: int) -> int:
         return 0
     draft = spec_config.draft_model_config.hf_config.get_text_config()
     if (
-        getattr(draft, "model_type", None) != "mistral_large5_mtp"
+        getattr(draft, "model_type", None) != "mistral5_mtp"
         or getattr(draft, "index_topk", None) is None
     ):
         return 0
@@ -283,12 +283,12 @@ def _indexer_k_cache_write_fake(
 
 
 direct_register_custom_op(
-    op_name="mistral_large5_amd_indexer_q_quant_scale",
+    op_name="mistral5_amd_indexer_q_quant_scale",
     op_func=_indexer_q_quant_scale,
     fake_impl=_indexer_q_quant_scale_fake,
 )
 direct_register_custom_op(
-    op_name="mistral_large5_amd_indexer_k_cache_write",
+    op_name="mistral5_amd_indexer_k_cache_write",
     op_func=_indexer_k_cache_write,
     mutates_args=["cache"],
     fake_impl=_indexer_k_cache_write_fake,
@@ -494,7 +494,7 @@ def _bf16_indexer_fake(
 
 
 direct_register_custom_op(
-    op_name="mistral_large5_amd_bf16_indexer",
+    op_name="mistral5_amd_bf16_indexer",
     op_func=_bf16_indexer,
     mutates_args=["cache", "topk"],
     fake_impl=_bf16_indexer_fake,
@@ -550,7 +550,7 @@ class MistralIndexerCache(nn.Module, AttentionLayerBase):
         )
 
 
-class MistralLarge5Indexer(nn.Module):
+class Mistral5Indexer(nn.Module):
     """Replicated NoPE lightning indexer producing request-relative top-k."""
 
     quant_block_size = _INDEX_HEAD_DIM
@@ -650,7 +650,7 @@ class MistralLarge5Indexer(nn.Module):
         k = self.k_norm(k)
         prefix = _encode_layer_name(self.k_cache.prefix)
         if self.indexer_op is None:
-            torch.ops.vllm.mistral_large5_amd_bf16_indexer(
+            torch.ops.vllm.mistral5_amd_bf16_indexer(
                 q,
                 k,
                 weights,
@@ -662,13 +662,13 @@ class MistralLarge5Indexer(nn.Module):
                 self.weights_scale,
             )
             return self.topk_indices_buffer
-        torch.ops.vllm.mistral_large5_amd_indexer_k_cache_write(
+        torch.ops.vllm.mistral5_amd_indexer_k_cache_write(
             k,
             self.k_cache.kv_cache,
             prefix,
             self.k_amax_floor,
         )
-        q_fp8, scaled_weights = torch.ops.vllm.mistral_large5_amd_indexer_q_quant_scale(
+        q_fp8, scaled_weights = torch.ops.vllm.mistral5_amd_indexer_q_quant_scale(
             q,
             weights,
             self.n_heads_padded,
