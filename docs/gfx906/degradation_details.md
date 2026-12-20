@@ -241,7 +241,12 @@ accounting arithmetic, arm matrix, fix directions): `oom-256k-prefill.md`.**
 ```bash
 cd /local/git/vllm-gfx906-mobydick && source ~/env-rocm-7.14-gfx906.sh
 HIP_VISIBLE_DEVICES=0 FLASH_ATTENTION_TRITON_AMD_ENABLE=TRUE HF_HUB_OFFLINE=1 \
-VLLM_ENABLE_V1_MULTIPROCESSING=0 BENCH_MODEL=/local/cache/huggingface/hub/models--cyankiwi--Qwen3.8-27B-AWQ-INT4/snapshots/63768c10df38c0395e12ef49edac1bd539eaeeea \
+# NOTE 2026-12-20: the original BENCH_MODEL above (/local/cache/huggingface/.../models--cyankiwi--Qwen3.8-27B-AWQ-INT4) no longer
+# exists on this box (/local/cache/huggingface/hub is empty), so the canary was
+# unrunnable. Repointed at the dense AWQ the PPL gate uses. The band below is
+# checkpoint-specific: it must be re-baselined on a KNOWN-HEALTHY boot before it
+# can be trusted (history: 39.2 t/s was healthy on the old checkpoint).
+VLLM_ENABLE_V1_MULTIPROCESSING=0 BENCH_MODEL=/data/models/qwen/Qwen3.5-27B-AWQ \
 .venv/bin/python - <<'EOF'
 import os, time, torch
 from vllm import LLM, SamplingParams
