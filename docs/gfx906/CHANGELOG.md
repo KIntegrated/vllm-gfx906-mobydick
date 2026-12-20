@@ -52,6 +52,35 @@ index, and closing an item means recording it here and deleting its roadmap line
   carries a real fork patch to port before upstream's deletion can be accepted; and
   the TP=4 verification (Flash-Next TP=4 is explicitly deferred — the intended model
   needs a base beyond 0.35.0, so TP=4 waits until after that merge).
+- **#93 closed: the three modify/delete conflicts are resolved** (2026-12-20). Each was
+  re-checked against the tree rather than the diff, and two of the three needed **no**
+  port at all:
+  - `vllm/v1/worker/gpu_model_runner.py` (MRV1, 7196 lines) — **deleted**. Its fork patch
+    was exactly three `gfx906_step_timer.region` hooks; two already existed on MRV2, and
+    the third (`gen_draft`) is now ported to MRV2's single `speculator.propose` call site
+    (no per-subclass wrapper needed). First reading: `gen_draft` is 19.38 of a 42.01
+    ms/step k=3 step (46 %), and the budget still balances exactly. Zero references
+    remained (the stale `syv9phase` plugin and `batchdesc_probe.py` were the last two).
+  - `vllm/v1/spec_decode/llm_base_proposer.py` — **deleted, nothing to port**. Its
+    `Gfx906FAMetadata` allowlist registration has no v0.35 counterpart: upstream removed
+    the drafter metadata allowlist entirely and the type never appears on the V2 path
+    (proved by a live MTP run). The `rocm_aiter_fa` hardening is upstreamed —
+    v0.35's backend imports the guarded `vllm._aiter_ops.rocm_aiter_ops` instead of a
+    module-level `aiter`.
+  - `requirements/build/rocm.txt` — **deleted, upstream folded it into
+    `requirements/rocm.txt`**. The fork's copy held only commented manual pins; the
+    torch/Triton guidance already lives in `README.md` ("TRITON 3.8.0") and is now
+    restated in `running.md` §0 with the reason the fork does not use upstream's wheel.
+- **A cross-file merge bug found only by running** (and now a sweep check): v0.35 removed
+  `SpeculativeConfig.use_eagle()` while the fork's `arg_utils.py` still called it, so
+  **any hybrid model + spec decode died at startup** with `AttributeError: 'SpeculativeConfig'
+  object has no attribute 'use_eagle'` (the fork's config was untouched by the merge, so no
+  marker or ruff check could see it). Fixed to v0.35's `uses_target_hidden_states`, which
+  is the same family — eagle/eagle3/dflash declare it, MTP *inherits* it from the EAGLE
+  config, DSpark sets it, and ngram is excluded, matching the old
+  `method in (eagle, eagle3, mtp, dflash, dspark)` exactly. `post-merge-sweep.sh` gained
+  check 7: config methods present on `ours` but gone from the worktree, with surviving
+  non-comment call sites, must fail the sweep.
 - **Perf bands: the merged line is at parity with `main`; the recorded bands no longer
   reproduce on either**, filed as **#95**. Dense-27B prefill 16 384 tok: main 237.0 vs
   merged 233.8 t/s (recorded 277.7); MoE-35B decode (`nreqs=1`): main 56.6-57.9 vs

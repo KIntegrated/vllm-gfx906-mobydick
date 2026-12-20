@@ -27,6 +27,14 @@ editable install of this repo; the compiled extensions live in-tree.
   the two build gotchas and the PyPI-wheel caveat: `README.md` ("TRITON 3.8.0").
   A fresh Triton *version* recompiles every Triton kernel it uses on first boot
   (~450 s with a cold cache) — one-time per version change.
+- **torch is installed by hand, not from upstream's requirements** (2026-12-20):
+  upstream v0.35.0 deleted `requirements/build/rocm.txt`, whose fork copy was
+  where the manual-pin comments lived. This fork builds against the gfx906-native
+  TheRock/ROCm 7.14 torch (`2.13.0+gfx906.2026xxxx`) instead of the AMD
+  multi-arch wheel named in `requirements/rocm.txt`, plus stock upstream Triton
+  v3.8.0 (above). Install/upgrade torch manually before `uv pip install -e .`;
+  `amdsmi` is left to the ROCm stack rather than pinned to a wheel (a broken
+  amdsmi is tolerated at import — see the amdsmi note below).
 - **TP=2+ serving needs the HIP blocking-sync `.pth` shim, once per venv**
   (2026-08-25): without it, every TP worker permanently pegs 1-2 host
   cores at ~100%+ each for the life of the process (HIP's default

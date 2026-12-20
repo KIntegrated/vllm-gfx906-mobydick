@@ -16,6 +16,35 @@ crashes, because upstream changed a signature/definition in one file while the
 fork's caller sat in another. They were found by **building and running**, not
 by reading conflict markers.
 
+### 16. An upstream *removal* can orphan a fork call site in a different file
+
+The sweep and the conflict list both work file-by-file, but a removal is a *pair*:
+upstream deletes a symbol in file A while the fork calls it in file B. There is no
+conflict, no marker, and ruff sees a valid attribute access, so nothing local catches
+it — and a 3-way count of file A looks clean precisely because the fork never touched
+it.
+
+Real case, v0.35.0: upstream's `SpeculativeConfig` rework removed `use_eagle()`; the
+fork's `arg_utils.py` (holding a backported Mamba+EAGLE retention fix) still called it,
+so **every hybrid model + spec-decode serve failed at startup** with `AttributeError`.
+It survived the marker sweep, ruff, the import smoke and the PPL gate framing — only the
+live MTP run found it.
+
+Guardrails, cheapest first:
+
+- After resolving, **grep call sites for every name either side removed**, not just for
+  names the merged files define. `post-merge-sweep.sh` check 7 does this for the config
+  modules automatically (a method on `ours` that is gone from the resolved worktree and
+  still has a non-comment call site fails the sweep). Run the sweep *before* committing.
+- Then **run one real serving path per changed subsystem**. For an engine/config merge
+  that means a live decode, not only an import smoke: an `AttributeError` on a config
+  helper fires on the first request, not at import.
+- When the replacement is a rename, prove equivalence instead of assuming it:
+  `python -c "import ...; print(issubclass(MTPConfig, EagleConfig), MTPConfig.flag)"`
+  settled `use_eagle()` → `uses_target_hidden_states` in one command (MTP inherits the
+  flag from the EAGLE config, DSpark sets its own, ngram is False).
+
+
 ## When to use
 
 - Starting the `gfx906/vX.Y.Z` merge train (branch cut + conflict resolution).

@@ -2750,7 +2750,10 @@ class EngineArgs:
             retention_interval_unset
             and model_config.is_hybrid
             and speculative_config is not None
-            and speculative_config.use_eagle()
+            # v0.35 removed use_eagle(); uses_target_hidden_states is its
+            # rename (same family: eagle/eagle3/mtp/dflash/dspark, and the
+            # MTP config inherits it from the EAGLE config).
+            and speculative_config.uses_target_hidden_states
         ):
             # The default sparse retention (0) keeps only the latest replay
             # boundary, which EAGLE's tail-block drop makes unreachable for

@@ -151,8 +151,84 @@ else
   echo "no merge in progress (skipped)"
 fi
 
+echo "== 7. config methods removed by the merge but still called"
+# Catches a fork call site that references an upstream-removed API when the two
+# sides of the removal live in different files (invisible to marker grep and to
+# ruff). Real case: v0.35.0 removed SpeculativeConfig.use_eagle() while the
+# fork's arg_utils.py still called it -> AttributeError on any hybrid + spec
+# serve. Only runs while a merge is open (ours = HEAD, theirs = the worktree).
+if [ -f .git/MERGE_HEAD ]; then
+  # shellcheck disable=SC2016
+  if ! "$PY" - <<'PYEOF'
+import pathlib
+import re
+import subprocess
+import sys
+
+CONFIG_FILES = [
+    "vllm/config/speculative.py",
+    "vllm/config/cache.py",
+    "vllm/config/vllm.py",
+    "vllm/config/attention.py",
+    "vllm/config/scheduler.py",
+    "vllm/config/model.py",
+]
+
+def methods(text: str) -> set[str]:
+    found = set(re.findall(r"^    def ([a-z][a-z_0-9]*)\(", text, re.M))
+    return found - {"__init__"}
+
+ours = subprocess.run(
+    ["git", "rev-parse", "HEAD"], capture_output=True, text=True, check=True
+).stdout.strip()
+bad = []
+for f in CONFIG_FILES:
+    path = pathlib.Path(f)
+    if not path.exists():
+        continue
+    before = subprocess.run(
+        ["git", "show", f"{ours}:{f}"], capture_output=True, text=True
+    ).stdout
+    if not before:
+        continue
+    for m in sorted(methods(before) - methods(path.read_text())):
+        # A literal '.' before the call: an unescaped dot matches the space in
+        # prose such as "removed use_eagle()", which is a false positive.
+        out = subprocess.run(
+            ["grep", "-rn", rf"\\.{m}\\(", "--include=*.py", "vllm/", "benchmarks/", "tests/"],
+            capture_output=True,
+            text=True,
+        ).stdout
+        hits = [
+            line
+            for line in out.splitlines()
+            if ".pyc" not in line
+            and f"    def {m}(" not in line
+            and not line.lstrip().startswith("#")
+            and " #" not in line.split(":", 2)[-1]
+        ]
+        if hits:
+            bad.append((f, m, hits))
+
+if bad:
+    print("removed config methods with surviving call sites:")
+    for f, m, hits in bad:
+        print(f"  {f}: {m}()")
+        for line in hits[:3]:
+            print(f"      {line.strip()}")
+    sys.exit(1)
+print("ok")
+PYEOF
+  then
+    echo "FAIL: port the call site to the new API (or confirm it is dead code)"
+    fail=1
+  fi
+else
+  echo "no merge in progress (skipped)"
+fi
+
 if [ "${1:-}" = "--imports" ]; then
-  echo "== 7. import smoke (merge-sensitive modules)"
+  echo "== 8. import smoke (merge-sensitive modules)"
   # shellcheck disable=SC2016
   if ! HIP_VISIBLE_DEVICES=0 FLASH_ATTENTION_TRITON_AMD_ENABLE=TRUE \
       "$PY" - <<'PYEOF'

@@ -122,20 +122,29 @@ in the report (the persistence is code inference, not a re-measurement).
 
 ## Next — 0.35-post (v0.35.0 merge follow-ups)
 
-### V35-1 — port the three modify/delete fork patches, then accept upstream's deletions · [#93](../../issues/93)
+### V35-1 — port the three modify/delete fork patches, then accept upstream's deletions · [#93](../../issues/93) — **DONE 2026-12-20**
 
 Upstream v0.35 deletes `vllm/v1/worker/gpu_model_runner.py` (MRV1),
 `vllm/v1/spec_decode/llm_base_proposer.py` and
 `requirements/build/rocm.txt`; the fork patches all three, so the merge kept ours. Each
-carries real work to port first: MRV1's `gfx906_step_timer` hooks (MRV2 already has
-`prep_inputs`/`attn_metadata`; `gen_draft` has no direct counterpart because MRV2 drafts
-through `draft_tokens_handler`), and `llm_base_proposer.py`'s `Gfx906FAMetadata`
-registration in the multi-step drafting allowlist plus its optional-`aiter` import
-hardening — currently *inert*, since that file no longer imports at all. MRV1 is now
-imported by nothing, so it no longer blocks boots. The dead MRV1 debug probe
-`benchmarks/kernels/gfx906/batchdesc_probe.py` (it spies on
-`_determine_batch_execution_and_padding`, which exists only on MRV1) was removed
-2026-12-20. Details: the #93 comment and
+carries real work to port first: **Resolved 2026-12-20** — two of the three needed no port at all:
+
+- MRV1 deleted. Its only fork patch was three `gfx906_step_timer.region` hooks; two were
+  already on MRV2 and the third (`gen_draft`) is now wrapped around MRV2's single
+  `speculator.propose` call site — no per-subclass wrapper needed. First reading:
+  `gen_draft` = 19.38 of a 42.01 ms/step k=3 step (46 %), budget still balanced. The dead
+  `batchdesc_probe.py` was removed with it.
+- `llm_base_proposer.py` deleted with **nothing to port**: v0.35 removed the drafter
+  metadata allowlist entirely (`Gfx906FAMetadata` never appears on the V2 path), and the
+  `rocm_aiter_fa` hardening is upstreamed (the backend imports the guarded
+  `vllm._aiter_ops.rocm_aiter_ops`).
+- `requirements/build/rocm.txt` deleted; upstream folded it into `requirements/rocm.txt`
+  and the fork's copy was only commented manual pins — the guidance moved to `running.md`
+  §0 / `README.md`.
+
+The work also surfaced a **cross-file merge bug** (`use_eagle()` removed upstream while
+`arg_utils.py` still called it) that only a live serve could find; `post-merge-sweep.sh`
+check 7 now guards the class. See the merge sheet. Details: the #93 comment and
 `MERGE-0.35.0-review.md`.
 
 ### V35-2 — re-inspect the low-batch (`n <= 16`) ROCm GEMM routing · [#94](../../issues/94)

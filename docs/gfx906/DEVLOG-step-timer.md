@@ -63,6 +63,27 @@ Consequences for the fork's measurement discipline:
    the cheap version (V1 hooks) is what exists, and a half-hooked V2 that silently
    reports zero would be worse than the honest `unaccounted` bucket.
 
+   **`gen_draft` was ported on 2026-12-20** (the v0.35.0 train, #93 — MRV1's
+   deletion forced it). No per-subclass wrapper is needed after all: MRV2 has a
+   single `self.speculator.propose(...)` call site in `sample_tokens`, so one
+   `region` around it covers every speculator. First reading (dense 27B, MTP k=3,
+   in-process, mclk pinned):
+
+   ```
+   gfx906 steptimer: steps=100 wall=42.01 ms/step  prep_inputs=0.39
+                     attn_metadata=1.15 gen_draft=19.38 unaccounted=21.10
+   ```
+
+   The budget still balances (`0.39 + 1.15 + 19.38 + 21.10 = 42.02` vs 42.01), and
+   the previously-opaque 99 % is now split: **`gen_draft` is 46 % of a k=3 step**
+   and the forward+sample chain is 50 %. `forward` remains unhooked, deliberately:
+   it is inside the captured graph on this stack, so a Python hook would time the
+   host dispatch around the replay, not the GPU work.
+
+   Worth knowing before quoting `gen_draft`: it excludes the cheap
+   `prepare_propose` (called just above the region) and, like every region here,
+   measures the *host* dispatch when the draft runs inside a captured graph.
+
 ## Overhead
 
 Disabled: one branch per region (`< 50 µs` for 10,000 regions, asserted in the

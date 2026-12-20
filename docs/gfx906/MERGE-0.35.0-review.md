@@ -1218,3 +1218,60 @@ Method notes worth keeping:
   launch line in the same command contained the same path (the repo warns about this).
   Kill by PID. I also switched branches while a bench was mid-flight once and had to
   redo the run - do the A/B arm on its branch, wait for `rc=0`, then switch.
+
+
+# #93 resolved: the three modify/delete conflicts
+
+Each was re-checked against the tree rather than the diff. Two needed no port.
+
+| file | resolution | evidence |
+| ---- | ---------- | -------- |
+| `vllm/v1/worker/gpu_model_runner.py` (MRV1) | **deleted** | fork patch was exactly 3 `gfx906_step_timer.region` hooks; 2 already on MRV2; `gen_draft` ported to MRV2's single `speculator.propose` call site. 0 references after removing the stale plugin + probe |
+| `vllm/v1/spec_decode/llm_base_proposer.py` | **deleted, nothing to port** | upstream removed the drafter metadata allowlist entirely (`rocm_types` appears nowhere in v0.35) and `Gfx906FAMetadata` never appears on the V2 path; the aiter hardening is upstreamed (`rocm_aiter_fa.py` now imports the guarded `vllm._aiter_ops.rocm_aiter_ops`) |
+| `requirements/build/rocm.txt` | **deleted, folded upstream** | fork copy was all comments + a commented `amdsmi`; upstream moved the build deps into `requirements/rocm.txt`. Guidance preserved in `README.md` ("TRITON 3.8.0") and restated in `running.md` §0 |
+
+The `gen_draft` port (the DEVLOG anticipated it):
+
+```
+gfx906 steptimer: steps=100 wall=42.01 ms/step  prep_inputs=0.39
+                  attn_metadata=1.15 gen_draft=19.38 unaccounted=21.10
+```
+
+`0.39 + 1.15 + 19.38 + 21.10 = 42.02` vs wall 42.01 — the budget still balances, and
+the previously-opaque remainder is split: `gen_draft` is 46 % of a k=3 step.
+
+## The bug this work surfaced: cross-file API removal
+
+The live MTP check died with
+
+```
+AttributeError: 'SpeculativeConfig' object has no attribute 'use_eagle'
+  vllm/engine/arg_utils.py:2753
+```
+
+v0.35 removed `use_eagle()` from `config/speculative.py` (the #92 rework, which we took
+wholesale), but the fork's `arg_utils.py` — whose retention-interval backport
+(`0c766af7fd`, on `main` via `gfx906/backport-nonqsa`) calls it — was not part of that
+file's conflict. **The two halves of the removal were in different files, so no marker
+grep, ruff check or 3-way count could see it**; only starting a hybrid+spec serve could.
+It is a startup failure for *any* hybrid model with speculative decoding — the fork's
+primary shape.
+
+Fixed to `uses_target_hidden_states`, verified equivalent to the old predicate by
+importing the configs:
+
+```
+MTP  subclasses Eagle : True  | uses_target_hidden_states = True   (inherited)
+Eagle                  : True
+DSpark subclasses Eagle: False | flag = True
+Ngram subclasses Eagle : False | flag = False
+```
+
+i.e. exactly `eagle, eagle3, mtp, dflash, dspark` and not ngram — the same set
+`use_eagle()` returned.
+
+**Sweep check 7** now covers the class: for the config modules, methods present on
+`ours` but absent from the resolved worktree, with surviving non-comment call sites,
+fail the sweep. (The first version false-positived on the word `use_eagle()` inside a
+prose comment — the `.` in the grep pattern was unescaped and matched the preceding
+space.) Run with `ours=main` over the fixed tree it reports 0 dangling call sites.
