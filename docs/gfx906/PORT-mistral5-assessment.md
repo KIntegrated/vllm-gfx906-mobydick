@@ -239,3 +239,84 @@ unapplied: the rename PR also maps the `ml5` family (`get_ml5_layer_specs`,
 Renamed, and #75400's four pre-rename AMD test files (`test_mistral_large5_amd*.py`,
 which the rename PR does not know about — upstream will hit the same thing when #75400
 lands) are renamed and updated too.
+
+
+# The MXFP4 emulation path: exactly what to wire (2026-12-20)
+
+**Question.** What `process_weights_after_loading` / oracle wiring would the gfx906 MoE
+need to consume the checkpoint's E2M1+E8M0 experts directly?
+
+## What the checkpoint actually stores (read from the safetensors header)
+
+| tensor | dtype | shape | meaning |
+| ------ | ----- | ----- | ------- |
+| `layers.N.experts.M.w1.weight` | **U8** | `[4096, 384]` | E2M1 packed 2/byte — logical `[4096, 768]` |
+| `layers.N.experts.M.w1.weight_scale` | **U8** | `[4096, 24]` | **E8M0**, one byte per 32-element block (768/32 = 24) |
+| `layers.N.experts.M.w2.*` | U8 | `[768, 192]` / `[768, 12]` | the same, `4096 → 768` |
+| `layers.N.attention.*`, `shared_experts.*` | **BF16** | e.g. `[4096, 3072]` | plus an unused `qscale_weight` F32 `[out, 96]` |
+
+Two structural facts that decide the design:
+
+1. The expert MLP is **ungated**: `w1` (`768→4096`), `w2` (`4096→768`) only — no `w3`,
+   matching `ffn_type: squared_relu`. The existing gfx906 WNA16 experts are already the
+   non-gated `w1`/`w2` shape, so no gating plumbing is needed.
+2. **The attention/linear weights are BF16 in the file**, not FP8 — the `params.json`
+   `qformat_weight: fp8_e4m3` is metadata (`qscale_weight`), not the storage format.
+
+## Why the native path cannot run here
+
+The CDNA kernel (`rocm_triton_mxfp4_moe.py`) is one line of arithmetic and one of
+plumbing — the arithmetic is:
+
+```python
+acc = tl.dot_scaled(a, a_s, "e4m3", w.T, w_s, "e2m1", acc=acc)
+```
+
+`tl.dot_scaled` with `e2m1` operands is a **hardware scaled-MMA** (CDNA3/4, Blackwell).
+gfx906 has no MFMA and no scaled MMA, so MXFP4 cannot execute natively. The bits have to
+be expanded and fed to a normal fp16/int4 GEMM.
+
+## The wiring, and why it is smaller than it looks
+
+`vllm/models/mistral/mistral5/quant_config.py` **already has the hook**:
+
+```python
+if isinstance(layer, RoutedExperts):
+    if current_platform.is_rocm():
+        return rocm_mxfp4.MistralMxfp4Mxfp8MoEMethod(layer.moe_config)  # gfx950
+    return Mxfp4MoEMethod(layer.moe_config)
+```
+
+and the ROCm class (`amd/mxfp4_routed_experts.py`, 146 lines) is the template. So the
+gfx906 path is a sibling of that class, not a new subsystem:
+
+1. **`Mistral5QuantConfig.get_quant_method`** — add an `on_gfx906()` branch returning the
+   new method class instead of `MistralMxfp4Mxfp8MoEMethod`.
+2. **`create_weights`** — allocate the *native* MXFP4 params (U8 packed + U8 E8M0 scales),
+   exactly as the AMD method does, so the checkpoint loads without transformation.
+3. **`process_weights_after_loading`** — the only new arithmetic. Unpack E2M1 (a 16-entry
+   LUT) → apply the E8M0 scale (`2**(b-127)`, one per 32) → requantize to **W4A16 group-64**
+   (per-64 absmax, int4, int32-packed + bf16 scales), in place. This is the same shape of
+   code as the fork's existing `_process_weights_gfx906` in `int_wna16.py`.
+4. **`get_fused_moe_quant_config`** — report **W4A16 keys** instead of `kMxfp4Static`, so
+   the oracle selects the fork's existing `Gfx906WNA16Experts`.
+5. **The GEMM is then unchanged** — the gfx906 WNA16 experts path does the work. **No new
+   kernel.**
+
+Plus one second, easy wire-up: force the linear branch to **unquantized** on gfx906
+(`mxfp8_linears` → False), since MXFP8 is equally unsupported here — and the file stores
+those weights as BF16 anyway, so nothing needs converting.
+
+## Consequences, good and bad
+
+- The `Mxfp4MoEWeights` backport listed earlier **becomes unnecessary** for the gfx906
+  path: it exists for the CDNA Triton class we would not use. (Its sibling dependency,
+  `mamba_utils.create_conv_temporal_state_spec`, is unrelated and still required.)
+- Memory: both ends are ~4.25 bpw, so the experts stay ~63 GB → **TP=4 fits**, with
+  headroom for KV.
+- **The one real risk is fidelity**: E2M1 (per-32 power-of-two scale) → int4 (per-64
+  absmax) is a 4-bit-to-4-bit requantization, so it is bounded but lossy. That is
+  measurable here with the fork's own PPL probe and a GSM8K run — which is the reason to
+  do it on this box rather than rent cloud for a calibrated conversion first.
+- Effort: roughly the size of the 146-line AMD sibling plus a branch — **days**, not
+  weeks, with the numeric risk being the thing to measure rather than the code volume.
