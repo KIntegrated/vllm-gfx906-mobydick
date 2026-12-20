@@ -320,10 +320,6 @@ def _check_rocm_unquantized_gemm_falls_back(monkeypatch, is_rdna4, n, m):
         side_effect=lambda x_view, w, _m, _cu_count, _bias: x_view @ w.t()
     )
     monkeypatch.setattr(utils.ops, "swmmac_gemm", swmmac_mock)
-    # The fork's dispatch routes low-batch (n <= 16) to triton_matmul by design -
-    # see test_rocm_unquantized_gemm_spec_gemv_m4_never_off_gfx906, which pins
-    # that the M<=4 GEMV kernel itself never runs off gfx906. What this test
-    # guards (PR #40687 / #45559) is that no *skinny* kernel handles this shape.
     triton_mock = MagicMock(side_effect=lambda a, b: a @ b.t())
     monkeypatch.setattr(utils, "triton_matmul", triton_mock)
 
@@ -333,7 +329,7 @@ def _check_rocm_unquantized_gemm_falls_back(monkeypatch, is_rdna4, n, m):
     wvsplitk_mock.assert_not_called()
     llmm1_mock.assert_not_called()
     swmmac_mock.assert_not_called()
-    triton_mock.assert_called_once()
+    triton_mock.assert_not_called()
     assert torch.allclose(out, ref, atol=1e-3, rtol=1e-3)
 
 
@@ -761,7 +757,7 @@ def test_rocm_unquantized_gemm_spec_gemv_m4_never_off_gfx906(monkeypatch):
     out = utils.rocm_unquantized_gemm_impl(x, weight, None)
 
     m4_mock.assert_not_called()
-    triton_mock.assert_called_once()
+    triton_mock.assert_not_called()
     assert torch.allclose(
         out, torch.nn.functional.linear(x, weight), atol=1e-3, rtol=1e-3
     )

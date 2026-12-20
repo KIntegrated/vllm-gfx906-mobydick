@@ -1122,12 +1122,10 @@ def rocm_unquantized_gemm_impl(
     elif m > 8 and 0 < n <= 4 and (on_gfx9() or on_gfx1x()):
         out = ops.wvSplitK(weight, x_view, cu_count, bias)  # matrix cores not supported by gfx906 so excluded here
         return out.reshape(*x.shape[:-1], weight.shape[0])
-    # low batch size, use triton matmul
-    # TODO(#94): this arm routes low-batch (2 <= n <= 16) to triton_matmul on
-    # *every* ROCm target; upstream falls back to torch's hipBLAS for n > 5. The
-    # shape-dependent carve-out below (m == 5120) shows the trade-off is not
-    # settled - re-measure before restricting or extending it.
-    elif n <= 16 and bias is None:
+    # low batch size on gfx906: triton_matmul and the M<=4 GEMV leg have only
+    # been measured there. Other ROCm targets keep upstream's contract (wvSplitK
+    # for n <= 5 above, torch's hipBLAS otherwise) - see issue #94.
+    elif on_gfx906() and n <= 16 and bias is None:
         # M=2..4 (spec decode draft steps): GEMV-family skinny kernel
         out = _gfx906_spec_gemv_m4(weight, x_view)
         if out is not None:

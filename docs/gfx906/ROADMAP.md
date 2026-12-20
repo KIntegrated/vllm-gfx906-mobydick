@@ -149,12 +149,16 @@ check 7 now guards the class. See the merge sheet. Details: the #93 comment and
 
 ### V35-2 — re-inspect the low-batch (`n <= 16`) ROCm GEMM routing · [#94](../../issues/94)
 
-The fork's `rocm_unquantized_gemm_impl` routes `2 <= n <= 16` to `triton_matmul` on every
-ROCm target, where upstream falls back to hipBLAS for `n > 5`. The branch is
-shape-dependent by its own evidence (it already carve-outs `m == 5120` as faster on
-hipBLAS), so re-measure the real low-batch shapes on gfx906 *and* a non-906 target
-before keeping, restricting to gfx906, or generalising. Surfaced by the v0.35.0 merge
-failing upstream's test.
+**Cross-target half DONE 2026-12-20**: the arm is now
+`on_gfx906() and n <= 16 and bias is None`, so non-906 ROCm targets keep upstream's
+contract (wvSplitK for `n <= 5` above, torch's hipBLAS otherwise). Zero local behaviour
+change — gfx906 is unaffected — and the two tests that pinned the old cross-target
+behaviour were **restored to upstream's assertions** rather than left adapted. Suite: 52
+passed / 6 skipped.
+
+**Still open:** measure the *gfx906* low-batch shapes (`n` 2..4 spec-draft steps, and
+5..16) against hipBLAS, to decide whether the `triton_matmul` leg and the `m == 5120`
+carve-out are right on this target.
 
 ### V35-4 — re-baseline the perf bands on the current box · [#95](../../issues/95)
 

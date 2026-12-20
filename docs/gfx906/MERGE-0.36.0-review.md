@@ -188,16 +188,23 @@ measured acceptance length. The tell was in hand: the two arms produced
 **byte-identical output digests** while reporting 87 vs 256 "tokens", which is
 impossible for the same text unless the counts are of different things.
 
-**The real numbers**, matched pair on one boot, from
-`usage.completion_tokens`:
+**The real numbers.** First from an ad-hoc usage-based client (thinking off,
+greedy), then re-run through the **canonical repo client**
+(`docs/gfx906/_bench_chat_serve.py`) as an interleaved MTP → plain → MTP trio on
+one boot:
 
-| arm | tok/s | tok/chunk | acceptance |
+| measurement | MTP k=3 | plain | ratio |
 |---|---|---|---|
-| MTP k=3 | **61.96** | 2.943 | 2.74 |
-| plain | **40.60** | 1.000 | — |
+| ad-hoc, `usage.completion_tokens` | 61.96 tok/s (2.943 tok/chunk) | 40.60 | 1.526× |
+| **canonical client** (mean of 2 reps) | **69.16 tok/s** | **40.75** | **1.70×** |
 
-**1.526×**, against the recorded healthy 1.503× — the spec path is fine, and
-slightly ahead. No code was at fault.
+Both arms of the canonical run reported `prompt_sha1=1a381a359c91` and the **same**
+`out_sha1=41b7f6cfae46` — spec decode returns exactly the plain output. Against
+the recorded healthy 1.503× the spec path is fine, and ahead. No code was at fault.
+
+The ratio is workload-dependent (1.53× greedy/thinking-off vs 1.70× through the
+chat template with `ignore_eos`), so a band must be quoted with its client and
+prompt form — the same rule as every other number here.
 
 Fixes: the TP=2 recipe gained a **`client`** subcommand calling the canonical
 usage-based client (`docs/gfx906/_bench_chat_serve.py`), and the trap is now
