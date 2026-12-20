@@ -34,6 +34,11 @@ class Mistral5QuantConfig(QuantizationConfig):
 
     @classmethod
     def get_supported_act_dtypes(cls) -> list[torch.dtype]:
+        from vllm.platforms.rocm import on_gfx906
+
+        # gfx906 has no usable bf16 path, so its kernels run fp16.
+        if on_gfx906():
+            return [torch.bfloat16, torch.float16]
         return [torch.bfloat16]
 
     @classmethod
@@ -53,6 +58,22 @@ class Mistral5QuantConfig(QuantizationConfig):
     ) -> QuantizeMethodBase | None:
         if isinstance(layer, RoutedExperts):
             if current_platform.is_rocm():
+                from vllm.platforms.rocm import on_gfx906
+
+                if on_gfx906():
+                    # gfx906 has no matrix cores, so upstream's ROCm MXFP4
+                    # backends cannot run. Use the fork's dot2/dot4 kernels,
+                    # which read the packed checkpoint layout directly.
+                    from vllm.model_executor.layers.quantization.gfx906_mxfp4 import (
+                        Gfx906Mxfp4MoEMethod,
+                    )
+
+                    limit = getattr(
+                        layer.moe_config, "activation_clamped_relu2_limit", None
+                    )
+                    return Gfx906Mxfp4MoEMethod(
+                        layer.moe_config, clamp_scale=float(limit or 16.0)
+                    )
                 from vllm.models.mistral.mistral5.amd import (
                     mxfp4_routed_experts as rocm_mxfp4,
                 )

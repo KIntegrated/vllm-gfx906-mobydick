@@ -917,10 +917,16 @@ def select_mxfp4_moe_backend(
     # Select kernels in order of backend.
     if rocm_clamped_relu2:
         # This path supports only native MXFP8; do not silently substitute
-        # another activation format for an explicit user override.
+        # another activation format for an explicit user override. gfx906 has no
+        # matrix cores for the packed kernel, so it falls back to the Triton
+        # emulation, which dequantizes the MXFP4 experts.
+        from vllm.platforms.rocm import on_gfx906
+
         AVAILABLE_BACKENDS = (
             [rocm_packed_backend] if requested_activation_key == kMxfp8Dynamic else []
         )
+        if on_gfx906():
+            AVAILABLE_BACKENDS.append(Mxfp4MoeBackend.EMULATION)
     else:
         AVAILABLE_BACKENDS = _filter_by_activation(
             _get_priority_backends_for_gpt_oss(), requested_activation_key

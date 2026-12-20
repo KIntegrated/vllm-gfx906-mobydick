@@ -188,10 +188,12 @@ class SparseMQAImpl(AttentionImpl[SparseMQAMetadata]):
     ) -> None:
         if not current_platform.is_rocm():
             raise NotImplementedError("AMD sparse MQA requires gfx950")
-        from vllm.platforms.rocm import on_gfx950
+        from vllm.platforms.rocm import on_gfx906, on_gfx950
 
-        if not on_gfx950():
-            raise NotImplementedError("AMD sparse MQA requires gfx950")
+        # The decode/prefill path is Triton; gfx906 runs it with the fork's
+        # Triton backend. The gfx950-only kernels are not needed here.
+        if not (on_gfx950() or on_gfx906()):
+            raise NotImplementedError("AMD sparse MQA requires gfx950 or gfx906")
         if alibi_slopes is not None or sliding_window is not None or logits_soft_cap:
             raise NotImplementedError("AMD sparse MQA requires unmodified logits")
         if attn_type != AttentionType.DECODER or self.pcp_world_size > 1:

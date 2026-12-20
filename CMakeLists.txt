@@ -1412,6 +1412,7 @@ if(VLLM_GPU_LANG STREQUAL "HIP")
     "csrc/rocm/torch_bindings.cpp"
     "csrc/rocm/moe_q_gemm_gfx906.cu"
     "csrc/rocm/dense_gemv_gfx906.cu"
+    "csrc/rocm/mxfp4_moe_gfx906.cu"
     "csrc/rocm/moe_align_m1_gfx906.cu")
 
 

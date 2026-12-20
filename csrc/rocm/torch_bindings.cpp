@@ -79,6 +79,23 @@ TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, rocm_ops) {
       "dense_gemv_gfx906(Tensor weight, Tensor x, int kchunk) -> Tensor");
   rocm_ops.impl("dense_gemv_gfx906", torch::kCUDA, &dense_gemv_gfx906);
 
+  // MXFP4 MoE for gfx906: weights stay in the checkpoint's packed OCP MXFP4
+  // layout (uint8 nibbles + E8M0 block scales). Decode is W4A16, prefill W4A8.
+  rocm_ops.def(
+      "mxfp4_moe_decode_gfx906(Tensor x, Tensor w1, Tensor w1_s, Tensor w2, "
+      "Tensor w2_s, Tensor topk_ids, Tensor topk_weights, "
+      "float clamp_scale=16.0) -> Tensor");
+  rocm_ops.impl("mxfp4_moe_decode_gfx906", torch::kCUDA,
+                &mxfp4_moe_decode_gfx906);
+
+  rocm_ops.def(
+      "mxfp4_moe_prefill_w4a8_gfx906(Tensor x, Tensor w1, Tensor w1_s, "
+      "Tensor w2, Tensor w2_s, Tensor topk_weights, Tensor sorted_token_ids, "
+      "Tensor expert_ids, Tensor num_tokens_post_padded, int top_k, "
+      "int block_size_m, float clamp_scale=16.0) -> Tensor");
+  rocm_ops.impl("mxfp4_moe_prefill_w4a8_gfx906", torch::kCUDA,
+                &mxfp4_moe_prefill_w4a8_gfx906);
+
   // M<=4 W16A16 dense GEMM (GEMV-family) for gfx906 spec decode (L1').
   rocm_ops.def(
       "dense_gemv_m4_gfx906(Tensor weight, Tensor x, int kchunk) -> Tensor");

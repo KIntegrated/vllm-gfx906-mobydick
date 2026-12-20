@@ -59,6 +59,23 @@ torch::Tensor dense_gemv_i8_gfx906(torch::Tensor weight, torch::Tensor scale,
 torch::Tensor dense_gemv_i8_m4_gfx906(torch::Tensor weight, torch::Tensor scale,
                                       torch::Tensor x, int64_t kchunk);
 
+// MXFP4 MoE for gfx906 (Mistral 5 / NemoChonk; see mxfp4_moe_gfx906.cu).
+// Weights stay in the checkpoint's packed OCP MXFP4 layout:
+//   w1 [E, N, K/2] uint8 nibbles, w1_s [E, N, K/32] uint8 E8M0, and the same for
+//   w2 [E, K, N/2] / w2_s [E, K, N/32]. Activation is clamped_relu2.
+// decode: W4A16 (half2 LDS LUT + v_dot2_f32_f16), no align-block/graph hostile
+// steps. prefill: W4A8 grouped BM=8 with v_dot4_i32_i8.
+torch::Tensor mxfp4_moe_decode_gfx906(
+    torch::Tensor x, torch::Tensor w1, torch::Tensor w1_s, torch::Tensor w2,
+    torch::Tensor w2_s, torch::Tensor topk_ids, torch::Tensor topk_weights,
+    double clamp_scale);
+torch::Tensor mxfp4_moe_prefill_w4a8_gfx906(
+    torch::Tensor x, torch::Tensor w1, torch::Tensor w1_s, torch::Tensor w2,
+    torch::Tensor w2_s, torch::Tensor topk_weights,
+    torch::Tensor sorted_token_ids, torch::Tensor expert_ids,
+    torch::Tensor num_tokens_post_padded, int64_t top_k, int64_t block_size_m,
+    double clamp_scale);
+
 // M=1 W16A16 dense GEMV for gfx906 (P3-2b; see dense_gemv_gfx906.cu).
 // weight [N, K] row-major fp16, x [1, K] fp16, kchunk 512|1024|2048|4096 (divides K).
 // Returns out [1, N] fp16.

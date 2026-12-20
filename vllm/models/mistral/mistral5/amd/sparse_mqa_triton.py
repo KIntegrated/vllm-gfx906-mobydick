@@ -167,6 +167,17 @@ def _run_sparse_mqa(
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     if attn_sink is not None:
         raise NotImplementedError("gfx950 sparse MQA does not support attention sinks")
+    # gfx906 has no bf16 arithmetic and runs the model in fp16, but this kernel is
+    # bf16 by construction (the fp8 dequant restype is bf16). Compute in bf16 here
+    # and hand the caller back its own dtype. The gfx950 path never takes this
+    # branch, so it is unchanged.
+    out_dtype = q.dtype if q.dtype == torch.float16 else None
+    if out_dtype is not None:
+        q = q.to(torch.bfloat16)
+        if not fp8 and kv.dtype == torch.float16:
+            kv = kv.to(torch.bfloat16)
+        if out is not None and out.dtype == torch.float16:
+            out = out.to(torch.bfloat16)
     assert q.ndim == 3 and q.dtype == torch.bfloat16 and q.shape[-1] == HEAD_SIZE
     assert q.stride(-1) == 1
     tokens, heads, _ = q.shape
@@ -181,7 +192,7 @@ def _run_sparse_mqa(
     max_logits = torch.empty((tokens, heads), dtype=torch.float32, device=q.device)
     lse = torch.empty_like(max_logits)
     if tokens == 0:
-        return out, max_logits, lse
+        return (out.to(out_dtype) if out_dtype is not None else out), max_logits, lse
     topk = indices.shape[-1]
     groups = triton.cdiv(heads, _BLOCK_H)
     if num_splits is None:
@@ -242,7 +253,7 @@ def _run_sparse_mqa(
             SPLITS=num_splits,
             num_warps=4,
         )
-    return out, max_logits, lse
+    return (out.to(out_dtype) if out_dtype is not None else out), max_logits, lse
 
 
 def triton_sparse_mqa_fwd(

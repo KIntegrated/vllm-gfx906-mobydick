@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Mistral Large 5 implementation for AMD gfx950."""
+"""Mistral 5 implementation for AMD gfx950 and gfx906."""
 
 from typing import TYPE_CHECKING
 
@@ -9,10 +9,13 @@ if TYPE_CHECKING:
 
 
 def verify_device(vllm_config: "VllmConfig | None" = None) -> None:
-    from vllm.platforms.rocm import on_gfx950
+    from vllm.platforms.rocm import on_gfx906, on_gfx950
 
-    if not on_gfx950():
-        raise NotImplementedError("Mistral Large 5 on ROCm requires gfx950.")
+    # gfx906 runs the Triton MXFP4/MXFP8 experts path; gfx950 has the native one.
+    if not (on_gfx950() or on_gfx906()):
+        raise NotImplementedError(
+            "Mistral 5 on ROCm requires gfx950 or gfx906."
+        )
     if vllm_config is None:
         return
 
