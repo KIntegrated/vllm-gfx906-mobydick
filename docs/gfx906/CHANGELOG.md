@@ -52,6 +52,12 @@ index, and closing an item means recording it here and deleting its roadmap line
   carries a real fork patch to port before upstream's deletion can be accepted; and
   the TP=4 verification (Flash-Next TP=4 is explicitly deferred — the intended model
   needs a base beyond 0.35.0, so TP=4 waits until after that merge).
+- **v0.35.0 promoted to `main`** (2026-12-20): fast-forward from `44946634af` to
+  `gfx906/v0.35.0` @ `d406a02668`, tagged `gfx906/v0.35.0-final`. Snapshot:
+  `RELEASE-0.35.0-final.md`. Gates: PPL dense 14.3942 / MoE 16.0275, TP=2 + MTP k=3
+  serving smoke coherent (acceptance 87.8 %), sweep clean incl. the new check 7.
+  Not validated: TP=4 (deferred), QSA/Qwen4Exp boot (RAM-bound), and the recorded
+  perf bands, which do not reproduce on `main` either (#95).
 - **#93 closed: the three modify/delete conflicts are resolved** (2026-12-20). Each was
   re-checked against the tree rather than the diff, and two of the three needed **no**
   port at all:
