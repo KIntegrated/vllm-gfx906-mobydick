@@ -173,6 +173,46 @@ that merge. A different model at TP=4 is an acceptable stand-in for the infrastr
 check. TP=2 is green on the merged line (dense 27B AWQ: TTFT 0.22-0.26 s, 38.05 t/s
 decode, coherent; `MERGE-0.35.0-review.md`).
 
+## Next — downstream port-back (`DodoidOfficial/project-906`)
+
+Recon: [`RECON-project-906.md`](RECON-project-906.md). Their fork is based on one of
+our own commits (`72293803f1`) and carries **213 commits / 230 files** we do not
+have (`+52,380 / −1,595`), focused on DCP + concurrent serving with GLM-5.3-Flash
+as the headline. Port per change with attribution (repo URL + Apache-2.0 in the
+code, the README's "Ported optimizations" section, the commit message), and
+**re-derive rather than apply** anything in a file we share with upstream — their
+copy is pre-0.34.
+
+### D906-1 — systematic port-back from `DodoidOfficial/project-906` · [#96](../../issues/96)
+
+Umbrella. Recon done: inventory, method, risks and the NemoChonk open question are
+in the recon doc.
+
+### D906-2 — port the custom all-reduce (one-shot / two-shot pull) · [#96](../../issues/96)
+
+`VLLM_GFX906_CUSTOM_AR=1`; they measure the two-shot at **8.7× over RCCL** at the
+decode payload. Gate: interleaved decode ms/step at the decode payload vs RCCL, at
+TP=2 and TP=4. It is also the transport their DCP uses.
+
+### D906-3 — evaluate the W4A8 kernels + load-time requant hook · [#96](../../issues/96)
+
+A single-layout int4-tile requant of unquantized BF16 linears at load, using a
+compressed-tensors-compatible symmetric convention; may supersede the planned
+`kInt4Static32Asym` online MoE method on the MXFP4 NemoChonk path. Gate: the
+numerics gate + PPL **before** any speed claim.
+
+### D906-4 — survey the decode/prefill kernels and tooling · [#96](../../issues/96)
+
+M4/M5/M6 + M7 crossover dispatch, `mla_multitoken_gfx906`, `moe_m9_full_gfx906`,
+`fp16_gemm_skinny_gfx906`, streaming/tiled top-k; plus 38 `tools/gfx906_fence`
+files and 19 `benchmarks/kernels/gfx906/*`. Take the tooling cheaply; measure each
+kernel before porting it.
+
+### D906-5 — assess DCP against the core-file policy · [#96](../../issues/96)
+
+~4× KV capacity over plain TP4, but it edits `vllm/v1/core/*` and the scheduler.
+Decide scope after D906-2/3, and do not start from their pre-0.34 diff.
+
 ## Next — 0.30-post and 0.31
 
 ### QSA-FN-10 — next tester measurement list · [#5](../../issues/5)
