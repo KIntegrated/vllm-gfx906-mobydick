@@ -1000,7 +1000,7 @@ def test_mistral5_mtp_propagates_target_max_model_len(monkeypatch: pytest.Monkey
     ("make_params", "mxfp8_linears"),
     [(_mistral5_nano_params, True), (_mistral5_flash_params, False)],
 )
-def test_ml5_quantization_config(
+def test_mistral5_quantization_config(
     monkeypatch: pytest.MonkeyPatch, make_params: Any, mxfp8_linears: bool
 ):
     """Nano stores scales for its linears; Flash quantizes the experts only."""
@@ -1018,9 +1018,9 @@ def test_ml5_quantization_config(
 @pytest.mark.parametrize("rocm", [False, True])
 @pytest.mark.parametrize(
     ("make_params", "mxfp8_linears"),
-    [(_ml5_nano_params, True), (_ml5_flash_params, False)],
+    [(_mistral5_nano_params, True), (_mistral5_flash_params, False)],
 )
-def test_ml5_published_checkpoint_quantization(
+def test_mistral5_published_checkpoint_quantization(
     monkeypatch: pytest.MonkeyPatch, rocm: bool, make_params: Any, mxfp8_linears: bool
 ):
     from vllm.transformers_utils import config as config_mod
@@ -1053,11 +1053,11 @@ def test_ml5_published_checkpoint_quantization(
 
 
 @pytest.mark.parametrize("backend", ["amd", "nvidia"])
-def test_prepare_ml5_weights_pairs_weights_with_scales(backend):
-    prepare_weights = prepare_ml5_weights
+def test_prepare_mistral5_weights_pairs_weights_with_scales(backend):
+    prepare_weights = prepare_mistral5_weights
     if backend == "amd":
         from vllm.models.mistral.mistral5.amd.model import (
-            prepare_ml5_weights as prepare_weights,
+            prepare_mistral5_weights as prepare_weights,
         )
 
     class _DummyLinear(LinearBase):

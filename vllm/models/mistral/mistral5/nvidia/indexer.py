@@ -27,7 +27,7 @@ from vllm.models.kimi_k3.common.dsa_cache import (
     KimiK3IndexerBackend,
     SelfAddressedMLASpec,
 )
-from vllm.models.mistral.common.layer_pattern import get_ml5_layer_specs
+from vllm.models.mistral.common.layer_pattern import get_mistral5_layer_specs
 from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
 from vllm.utils.deep_gemm import is_deep_gemm_supported, mqa_logits_use_mx_scales
@@ -166,7 +166,7 @@ def _fused_indexer_q_quant_scale_kernel(
             tl.store(topk_row + t_offs, neg_one, mask=t_offs < TOPK_TOKENS)
 
 
-def _ml5_indexer_q_quant_scale(
+def _mistral5_indexer_q_quant_scale(
     q: torch.Tensor,
     weights: torch.Tensor,
     n_heads_padded: int,
@@ -238,7 +238,7 @@ def _ml5_indexer_q_quant_scale(
     return q_fp8, weights_out
 
 
-def _ml5_indexer_q_quant_scale_fake(
+def _mistral5_indexer_q_quant_scale_fake(
     q: torch.Tensor,
     weights: torch.Tensor,
     n_heads_padded: int,
@@ -361,7 +361,7 @@ def _fused_indexer_k_norm_cache_kernel(
     )
 
 
-def _ml5_indexer_k_norm_cache_write(
+def _mistral5_indexer_k_norm_cache_write(
     index_k: torch.Tensor,
     layer_norm_weight: torch.Tensor,
     layer_norm_bias: torch.Tensor,
@@ -420,7 +420,7 @@ def _ml5_indexer_k_norm_cache_write(
     )
 
 
-def _ml5_indexer_k_norm_cache_write_fake(
+def _mistral5_indexer_k_norm_cache_write_fake(
     index_k: torch.Tensor,
     layer_norm_weight: torch.Tensor,
     layer_norm_bias: torch.Tensor,
@@ -443,16 +443,16 @@ def _ml5_indexer_k_norm_cache_write_fake(
 
 direct_register_custom_op(
     op_name="mistral5_indexer_q_quant_scale",
-    op_func=_ml5_indexer_q_quant_scale,
+    op_func=_mistral5_indexer_q_quant_scale,
     mutates_args=["topk_indices_buffer"],
-    fake_impl=_ml5_indexer_q_quant_scale_fake,
+    fake_impl=_mistral5_indexer_q_quant_scale_fake,
 )
 
 direct_register_custom_op(
     op_name="mistral5_indexer_k_norm_cache_write",
-    op_func=_ml5_indexer_k_norm_cache_write,
+    op_func=_mistral5_indexer_k_norm_cache_write,
     mutates_args=["indexer_k_cache"],
-    fake_impl=_ml5_indexer_k_norm_cache_write_fake,
+    fake_impl=_mistral5_indexer_k_norm_cache_write_fake,
 )
 
 
@@ -499,7 +499,7 @@ def packed_hybrid_block_size(
     config = vllm_config.model_config.hf_text_config
     if getattr(config, "index_topk", None) is None:
         return None
-    specs = get_ml5_layer_specs(config)
+    specs = get_mistral5_layer_specs(config)
     num_states = sum(spec.is_linear_attention for spec in specs)
     num_attn = sum(not spec.is_linear_attention for spec in specs)
     num_indexers = sum(spec.has_indexer for spec in specs)

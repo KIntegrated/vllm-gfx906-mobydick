@@ -69,7 +69,7 @@ from vllm.model_executor.models.utils import (
 from vllm.models.mistral.common.layer_pattern import (
     Mistral5LayerSpec,
     blocks_of_sublayers,
-    get_ml5_layer_specs,
+    get_mistral5_layer_specs,
 )
 from vllm.models.mistral.mistral5.nvidia.all_reduce_wide_residual import (
     is_fused_allreduce_wide_residual_enabled,
@@ -187,7 +187,7 @@ def _make_empty_wide_residual_intermediate_tensors_factory(
     return make_empty_intermediate_tensors
 
 
-def _map_ml5_layer_subname(rest: str) -> str:
+def _map_mistral5_layer_subname(rest: str) -> str:
     """Map a Mistral consolidated per-sublayer parameter path to vLLM-native names."""
     conn_match = _CONNECTION_LOGIT.match(rest)
     if conn_match is not None:
@@ -229,7 +229,7 @@ def _map_ml5_layer_subname(rest: str) -> str:
     return rest
 
 
-def map_ml5_weight_name(name: str, sublayer_blocks: Sequence[int]) -> str | None:
+def map_mistral5_weight_name(name: str, sublayer_blocks: Sequence[int]) -> str | None:
     """Map a Mistral consolidated ML5 weight name to `Mistral5ForCausalLM`."""
     if name.startswith("mtp_") or ".image_tokens_fake_quantizer" in name:
         return None
@@ -253,7 +253,7 @@ def map_ml5_weight_name(name: str, sublayer_blocks: Sequence[int]) -> str | None
                 f"length {len(sublayer_blocks)}"
             )
         block_idx = sublayer_blocks[sublayer_idx]
-        mapped_rest = _map_ml5_layer_subname(match.group(2))
+        mapped_rest = _map_mistral5_layer_subname(match.group(2))
         return f"model.layers.{block_idx}.{mapped_rest}"
 
     return name
@@ -538,7 +538,7 @@ class Mistral5Model(nn.Module):
         super().__init__()
         config = vllm_config.model_config.hf_text_config
         self.config = config
-        self.layer_specs = get_ml5_layer_specs(config)
+        self.layer_specs = get_mistral5_layer_specs(config)
         self.num_residual_streams = config.num_residual_streams
         self.residual_in_fp32 = bool(getattr(config, "residual_in_fp32", False))
 
@@ -713,7 +713,7 @@ class Mistral5HybridState(HasInnerState, IsHybrid, SupportsMambaPrefixCaching):
         )
 
 
-def prepare_ml5_weights(
+def prepare_mistral5_weights(
     root: nn.Module,
     packed_modules_mapping: dict[str, list[str]],
     weights: Iterable[tuple[str, torch.Tensor]],
@@ -915,11 +915,11 @@ class Mistral5ForCausalLM(
         self, weights: Iterable[tuple[str, torch.Tensor]]
     ) -> Iterable[tuple[str, torch.Tensor]]:
         sublayer_blocks = blocks_of_sublayers(self.config.hybrid_layer_pattern)
-        return prepare_ml5_weights(
+        return prepare_mistral5_weights(
             self,
             self.packed_modules_mapping,
             weights,
-            lambda raw_name: map_ml5_weight_name(raw_name, sublayer_blocks),
+            lambda raw_name: map_mistral5_weight_name(raw_name, sublayer_blocks),
         )
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:

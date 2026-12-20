@@ -188,3 +188,54 @@ later-authored patch is not a newer state.
    MXFP4 experts + FP8 indexer; see the checkpoint addendum above).
 4. **Runtime validation** — nothing here has been loaded yet: no weights are on disk
    (60.4 GB) and the model code needs (1) before it can even parse a config.
+
+
+# `mistral_common` and the trunk-infrastructure gap (2026-12-20, cont.)
+
+## mistral_common: it is **not** 2.0
+
+The "bump to 2.0" was my inference from the patch text; #75658 is a **still-open draft**
+whose own body says 2.0 is unnecessary: #75326 merged on `mistral_common >= 1.13.0`,
+because the v15 tokenizer and `max` reasoning effort it needs are already in 1.13.0.
+
+- `requirements/common.txt` on `main` — and after the port — already says
+  `mistral_common[image] >= 1.13.0`.
+- The **venv** was stale at 1.11.7. Installed **1.13.1** (latest release; PyPI also has
+  2.0.0rc1 as a prerelease only). Imports fine; the tokenizer/protocol entry points load.
+
+So: an install, not a code change — and no prerelease pin, which #75658's body notes would
+break `uv pip install vllm` with older uv (it silently resolves an older vLLM instead).
+
+## The real remaining work is **trunk infrastructure the PRs silently use**
+
+`gh pr diff` is a diff against the PR's *base* — trunk. Anything the PRs use that landed
+on trunk from *other* merged PRs is context, not an addition, so it is **invisible in the
+patch**. The 0.35 base is from the release branch, which meets trunk ~1000 commits
+earlier. Result: the patches apply with 0 failed hunks and still need code that is absent.
+
+Measured by importing every module of the ported tree (26 of 30 import cleanly):
+
+| gap | blocks | size |
+| --- | ------ | ---- |
+| `mamba_utils.create_conv_temporal_state_spec` | `gdp`, `model`, `mtp` | **not one function**: its types `MambaSpec` / `ComponentSpec` / `ConvComponentSpec` are absent too, and `mamba_utils.py` is +187/−39 behind trunk — the mamba component-KV-layout infrastructure |
+| `modular_kernel.Mxfp4MoEWeights` | `rocm_triton_mxfp4_moe` (the expert path) | part of the same MXFP4-expert story |
+| `cuda` (CuTeDSL file) | `_all_reduce_wide_residual_cutedsl` | CUDA-only, irrelevant here |
+
+This also re-reads the earlier static scan: the "5 absent modules" were the *same
+phenomenon* seen from the other side.
+
+**Consequence for the decision.** The port is still far smaller than the rc merge, but it
+is not free: it now requires backporting core mamba/KV-layout infrastructure onto a file
+the fork has already modified. That is exactly the infrastructure the rc *has*. Worth a
+deliberate re-look at the two options with this number in hand.
+
+## Also fixed while here
+
+The `git mv` shortcut that preserved #75400's edits left a **third rename form**
+unapplied: the rename PR also maps the `ml5` family (`get_ml5_layer_specs`,
+`prepare_ml5_weights`, `map_ml5_weight_name`, `is_ml5`, `_ml5_*_params`, …). Applying
+`mistral_large5`/`MistralLarge5` was not enough — `common/layer_pattern.py` exports
+`get_mistral5_layer_specs` while the excluded tree still called `get_ml5_layer_specs`.
+Renamed, and #75400's four pre-rename AMD test files (`test_mistral_large5_amd*.py`,
+which the rename PR does not know about — upstream will hit the same thing when #75400
+lands) are renamed and updated too.

@@ -23,7 +23,7 @@ from vllm.models.kimi_k3.common.dsa_cache import (
     KimiK3IndexerBackend,
     SelfAddressedMLASpec,
 )
-from vllm.models.mistral.common.layer_pattern import get_ml5_layer_specs
+from vllm.models.mistral.common.layer_pattern import get_mistral5_layer_specs
 from vllm.models.mistral.mistral5.amd.sparse_mqa_fp8_cache import _pow2_scale
 from vllm.triton_utils import tl, triton
 from vllm.utils.math_utils import cdiv
@@ -109,7 +109,7 @@ def packed_hybrid_block_size(
     config = vllm_config.model_config.hf_text_config
     if getattr(config, "index_topk", None) is None:
         return None
-    specs = get_ml5_layer_specs(config)
+    specs = get_mistral5_layer_specs(config)
     num_states = sum(spec.is_linear_attention for spec in specs)
     num_attn = sum(not spec.is_linear_attention for spec in specs)
     num_indexers = sum(spec.has_indexer for spec in specs)
