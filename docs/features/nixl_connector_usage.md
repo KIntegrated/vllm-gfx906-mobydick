@@ -92,6 +92,23 @@ mknod /dev/nvidia-caps-imex-channels/channel0 c "$major" 0
 
 Check the transport with `UCX_PROTO_INFO=y`: KV reads should show `cuda_ipc`, not `tcp`. Transfers across hosts use RDMA and need no channel: pass `--enable-extensible-kv-cache` to keep the feature on.
 
+#### Intel XPU
+
+The XPU Docker image builds UCX with Level Zero support, so NIXL can move KV cache directly between XPU device memory:
+
+- **Intra-node:** Level Zero IPC (`ze_ipc`), GPU-to-GPU.
+- **Inter-node:** GPUDirect RDMA over InfiniBand/RoCE (e.g. `UCX_TLS=ib,rc,ze_copy`). Without an RDMA NIC, UCX falls back to host staging over TCP.
+
+`ze_ipc` currently requires:
+
+- **Same `ZE_AFFINITY_MASK` for P and D; pick cards with `--device-ids`** (e.g. both `ZE_AFFINITY_MASK=0,1`, P `--device-ids 0`, D `--device-ids 1`). With per-instance masks, D cannot see P's GPU and the copy fails with `0x70000003` (`GET_ZCOPY failed`).
+- **`--cap-add SYS_PTRACE`** (or `--privileged`) in containers. Otherwise: `pidfd_getfd ... Operation not permitted`.
+- **Separate containers on one node:** also `--pid=host` and all participating GPUs mounted. Otherwise: `pidfd_open(<pid>) failed: No such process`.
+
+See [run_xpu_disagg_accuracy_test.sh](../../tests/v1/kv_connector/nixl_integration/run_xpu_disagg_accuracy_test.sh) for a full example.
+
+If these can't be met, set `UCX_TLS=^ze_ipc`: intra-node transfers are then staged through host memory (`ze_copy` + `cma`), which is slower.
+
 ## Basic Usage (on the same host)
 
 ### Producer (Prefiller) Configuration
@@ -141,6 +158,12 @@ python tests/v1/kv_connector/nixl_integration/toy_proxy_server.py \
 
 NIXL pull transfers with `--decode-context-parallel-size` greater than 1 require an MLA model. When `--cp-kv-cache-interleave-size` is omitted, vLLM resolves it from the global KV cache groups before profiling. Explicit values are preserved and must divide the cache block size without exceeding it. For a block size of 16, explicit values of 1 and 8 are valid; 3 and 32 are rejected under either connector name.
 
+### KV cache checksums
+
+Set `"enable_kv_checksum": true` in `--kv-transfer-config` on both the prefiller and the decoder to verify transferred KV blocks.
+`NixlConnector` pull mode carries checksums through `kv_transfer_params`, and `NixlPushConnector` carries them on its completion notifications.
+See [KV cache checksums](disagg_prefill.md#kv-cache-checksums) for configuration details and limits.
+
 ## Environment Variables
 
 - `VLLM_NIXL_SIDE_CHANNEL_PORT`: Port for NIXL handshake communication
@@ -154,6 +177,7 @@ NIXL pull transfers with `--decode-context-parallel-size` greater than 1 require
     - Default: "localhost"
     - Set when prefiller and decoder are on different machines
     - Connection info is passed via KVTransferParams from prefiller to decoder for handshake
+    - After a [process checkpoint](../serving/online_serving/README.md#process-checkpoint-apis) restore, an interface address the restored pod lacks becomes its address on the same interface. Process checkpoints need `--checkpoint-prepare-on-startup` and pull mode, and a checkpoint taken after a restore cannot be restored.
 
 - `kv_lease_duration` (via `kv_connector_extra_config`): Lease duration (in seconds) for the prefiller's KV cache blocks. (Optional)
     - Default: 30

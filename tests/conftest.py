@@ -331,8 +331,7 @@ def workspace_init():
     reset_workspace_manager()
 
 
-@pytest.fixture
-def narrow_dummy_fp8_weights(monkeypatch: pytest.MonkeyPatch) -> None:
+def narrow_dummy_fp8_init(monkeypatch: pytest.MonkeyPatch) -> None:
     """Keep dummy FP8 weights within +-1, as before full-range dummy FP8 codes.
 
     For tests that compare dummy-weight outputs of paths that are not bitwise
@@ -355,6 +354,11 @@ def narrow_dummy_fp8_weights(monkeypatch: pytest.MonkeyPatch) -> None:
 
     monkeypatch.setattr(dummy_loader, "initialize_single_dummy_weight", initialize)
     monkeypatch.setenv("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
+
+
+@pytest.fixture
+def narrow_dummy_fp8_weights(monkeypatch: pytest.MonkeyPatch) -> None:
+    narrow_dummy_fp8_init(monkeypatch)
 
 
 @pytest.fixture(scope="session", autouse=True)
@@ -1493,12 +1497,9 @@ class VllmRunner:
         from vllm.platforms import current_platform
 
         try:
-            # Give the engine core time to run its own graceful shutdown
-            # (model_executor teardown + empty_cache + process-group destroy)
-            # before the process manager SIGKILLs it at the default 5s. On ROCm
-            # a hard kill leaves the whole allocation for the driver's slow async
-            # VRAM reclamation, which starves the next test's startup.
-            shutdown_timeout = 60.0 if current_platform.is_rocm() else None
+            # A forced exit can leave VRAM in use when the next model loads.
+            # Allow CUDA and ROCm workers to finish their own teardown.
+            shutdown_timeout = 60.0 if current_platform.is_cuda_alike() else None
             self.llm.llm_engine.engine_core.shutdown(timeout=shutdown_timeout)
         except Exception:
             # Don't fail the test on shutdown errors since cleanup will still
@@ -1805,13 +1806,14 @@ def _find_free_port() -> int:
 
 @pytest.fixture
 def reserve_ports():
-    """Return a function that holds free loopback ports until teardown.
+    """Return a function that holds free ports until teardown.
 
     Releasing a probe socket before the engine binds lets any other
     ephemeral bind or connect (NIXL/UCX, torch.distributed, another engine)
-    take the port. The held sockets set `SO_REUSEADDR` and never listen, so
-    the kernel skips their ports for ephemeral allocation while libzmq, which
-    also sets `SO_REUSEADDR`, can still bind them.
+    take the port. The held sockets bind the wildcard address, set
+    `SO_REUSEADDR` and never listen, so the kernel skips their ports for
+    ephemeral allocation on any local address while libzmq, which also sets
+    `SO_REUSEADDR`, can still bind them.
     """
     with contextlib.ExitStack() as stack:
 
@@ -1820,7 +1822,7 @@ def reserve_ports():
             for _ in range(count):
                 sock = stack.enter_context(socket.socket())
                 sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-                sock.bind(("127.0.0.1", 0))
+                sock.bind(("", 0))
                 ports.append(sock.getsockname()[1])
             return ports
 

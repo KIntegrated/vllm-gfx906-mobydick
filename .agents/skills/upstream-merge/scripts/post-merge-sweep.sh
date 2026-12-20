@@ -151,7 +151,26 @@ else
   echo "no merge in progress (skipped)"
 fi
 
-echo "== 7. config methods removed by the merge but still called"
+echo "== 7. no conflicted content was staged (a marker-bearing blob reads as resolved)"
+# Resolving clears a path from the unmerged list, so `git add <dir>` mid-merge can
+# stage a file that *still holds markers* and silently mark it done. The merge
+# commit then contains conflict markers, which no worktree-only check sees.
+if [ -f .git/MERGE_HEAD ]; then
+  staged_bad=$(git ls-files -s | while read -r _ hash _ path; do
+    git cat-file blob "$hash" 2>/dev/null | grep -q '^<<<<<<< ' && echo "$path"
+  done)
+  if [ -z "$staged_bad" ]; then
+    echo "ok"
+  else
+    echo "FAIL: staged blob still contains conflict markers:"
+    echo "$staged_bad" | sed 's/^/  /'
+    fail=1
+  fi
+else
+  echo "no merge in progress (skipped)"
+fi
+
+echo "== 8. config methods removed by the merge but still called"
 # Catches a fork call site that references an upstream-removed API when the two
 # sides of the removal live in different files (invisible to marker grep and to
 # ruff). Real case: v0.35.0 removed SpeculativeConfig.use_eagle() while the

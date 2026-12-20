@@ -121,6 +121,19 @@ def restore(path: str) -> None:
     print(f"  restored {path} ({len(_hunks(_lines(path)))} conflicts)")
 
 
+def take(path: str, side: str, expect: str | None = None) -> None:
+    """Take one whole side of the FIRST conflict, after asserting its first line."""
+    got = _first(path, side)
+    if expect is not None:
+        assert got == expect, f"\n  {path}: expected {expect!r}\n  got      {got!r}"
+    lines = _lines(path)
+    i, j = _hunks(lines)[0]
+    ours, theirs, _ = _sides(lines, i, j)
+    body = ours if side == "ours" else theirs
+    open(path, "w").write("\n".join(lines[:i] + body + lines[j + 1 :]))
+    print(f"  took {side} for {path} hunk 1")
+
+
 def _main(argv: list[str]) -> int:
     cmd, path = argv[1], argv[2]
     if cmd == "map":
@@ -133,6 +146,8 @@ def _main(argv: list[str]) -> int:
         resolve(path, int(argv[3]), open(argv[4]).read())
     elif cmd == "union":
         union(path, int(argv[3]), argv[4] if len(argv) > 4 else "ot")
+    elif cmd in ("ours", "theirs"):
+        take(path, cmd, argv[3] if len(argv) > 3 else None)
     elif cmd == "restore":
         restore(path)
     else:

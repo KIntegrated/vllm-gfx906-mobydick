@@ -171,15 +171,17 @@ def _maybe_disable_gpu_pin_in_place():
 
 
 _maybe_set_cuda_compatibility_path()
+
+# ROCm: a parent that used the GPU exports ROCPROFILER_REGISTER_LIBRARY, which
+# makes rocprofiler-sdk initialize before torch's profiler can register with it.
+if _get_torch_version_attr("hip") and not os.environ.get("ROCP_TOOL_LIBRARIES"):
+    os.environ.setdefault("ROCPROFILER_REGISTER_FORCE_LOAD", "0")
 _maybe_promote_torch_symbols_for_rocm()
 _maybe_disable_gpu_pin_in_place()
 
 import torch
 
-from vllm.logger import init_logger
 from vllm.utils.torch_version import is_torch_equal_or_newer
-
-logger = init_logger(__name__)
 
 # set some common config/environment variables that should be set
 # for all processes created by vllm and all processes

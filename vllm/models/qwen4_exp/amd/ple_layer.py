@@ -25,6 +25,9 @@ from vllm.model_executor.layers.mamba.mamba_utils import (
     MambaStateShapeCalculator,
     is_conv_state_dim_first,
 )
+from vllm.model_executor.layers.quantization.base_config import (
+    QuantizationConfig,
+)
 from vllm.model_executor.models.utils import AutoWeightsLoader
 from vllm.utils.torch_utils import direct_register_custom_op
 from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
@@ -555,6 +558,11 @@ class Qwen4ExpNGramEmbedding(nn.Module):
         prefix: str,
         layer_name: str,
         runtime_dtype: torch.dtype,
+        *,
+        data_parallel_rank: int = 0,
+        quant_config: QuantizationConfig | None = None,
+        params_dtype: torch.dtype | None = None,
+        use_sequence_parallel: bool = False,
     ) -> None:
         super().__init__()
         self.embedding_dim = embedding_dim
@@ -865,6 +873,10 @@ class Qwen4ExpPLELayer(nn.Module, MambaBase):
             f"{prefix}.ple_embedding",
             prefix,
             runtime_dtype=model_config.dtype,
+            data_parallel_rank=vllm_config.parallel_config.data_parallel_rank,
+            quant_config=quant_config,
+            params_dtype=model_config.dtype,
+            use_sequence_parallel=self.use_sequence_parallel,
         )
         self.key_proj = ReplicatedLinear(
             int(config.ple_embed_dim),

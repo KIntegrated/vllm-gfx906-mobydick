@@ -88,7 +88,6 @@ class TritonAttentionMetadata:
     seq_lens_cpu_upper_bound: torch.Tensor | None
     is_prefilling: torch.Tensor | None
     block_table: torch.Tensor
-    slot_mapping: torch.Tensor
 
     seq_threshold_3D: int
     num_par_softmax_segments: int
@@ -173,6 +172,15 @@ class TritonAttentionMetadataBuilder(AttentionMetadataBuilder[TritonAttentionMet
             self.max_seqs_64_segments = (current_platform.num_compute_units() - 1) // (
                 NUM_PAR_SOFTMAX_SEGMENTS * self.num_heads_kv
             )
+        elif current_platform.is_rocm():
+            from vllm.platforms.rocm import get_cdna_version
+
+            # 64 segments stay faster until the 16-segment grid has about two
+            # programs per CU (measured on MI325X, 304 CUs).
+            if get_cdna_version() == 3:
+                self.max_seqs_64_segments = (
+                    2 * current_platform.num_compute_units() - 1
+                ) // (NUM_PAR_SOFTMAX_SEGMENTS * self.num_heads_kv)
         headdim_padded = next_power_of_2(self.headdim)
         max_query_len_3d = 1
         speculative_config = vllm_config.speculative_config
@@ -258,7 +266,6 @@ class TritonAttentionMetadataBuilder(AttentionMetadataBuilder[TritonAttentionMet
         query_start_loc = common_attn_metadata.query_start_loc
         seq_lens = common_attn_metadata.seq_lens
         block_table_tensor = common_attn_metadata.block_table_tensor
-        slot_mapping = common_attn_metadata.slot_mapping
 
         attn_metadata = TritonAttentionMetadata(
             num_actual_tokens=num_actual_tokens,
@@ -278,7 +285,6 @@ class TritonAttentionMetadataBuilder(AttentionMetadataBuilder[TritonAttentionMet
             seq_lens_cpu_upper_bound=common_attn_metadata.seq_lens_cpu_upper_bound,
             is_prefilling=common_attn_metadata.is_prefilling,
             block_table=block_table_tensor,
-            slot_mapping=slot_mapping,
             causal=common_attn_metadata.causal,
             seq_threshold_3D=self.seq_threshold_3D,
             num_par_softmax_segments=self.num_par_softmax_segments,
@@ -865,6 +871,8 @@ class TritonAttentionImpl(AttentionImpl):
         softmax_segm_expsum = attn_metadata.softmax_segm_expsum
 
         mm_prefix_range_tensor = attn_metadata.mm_prefix_range_tensor
+        if mm_prefix_range_tensor is not None and not layer.use_mm_prefix:
+            mm_prefix_range_tensor = None
 
         if self._try_forward_torch_sdpa(
             query[:num_actual_tokens],
