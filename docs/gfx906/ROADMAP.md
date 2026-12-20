@@ -241,7 +241,26 @@ copy is pre-0.34.
 ### D906-1 — systematic port-back from `DodoidOfficial/project-906` · [#96](../../issues/96)
 
 Umbrella. Recon done: inventory, method, risks and the NemoChonk open question are
-in the recon doc.
+in the recon doc. **NemoChonk now boots** on this rig (TP=4, 4x MI50, 26 GB/GPU) — see
+D906-3 for the MXFP4 MoE kernels that made it possible. Output is still degenerate, so
+the remaining work is `D906-6`.
+
+### D906-6 — make NemoChonk produce coherent text · [#96](../../issues/96)
+
+It boots and generates, but every generated token detokenizes to nothing, on **both**
+`/v1/chat/completions` and raw `/v1/completions` (400-token request, empty `content`
+and `reasoning`). That is degenerate logits, not a template or tokenizer problem
+(`tekken.json` is present and `--tokenizer-mode mistral` loads it). Order of attack:
+
+1. `VLLM_GFX906_MXFP4_MOE_MODE=ref` — pure-PyTorch dequant reference. Separates the
+   ported dot2/dot4 kernels from everything else in one boot.
+2. The **MXFP8 dense/shared linears**: the checkpoint quantizes them fp8_e4m3 block-32
+   with ue8m0 scales. `Mistral5QuantConfig` routes them through modelopt's MXFP8
+   builder, which may be another gfx950 assumption (`read on gfx906` pending).
+3. The bf16 cast in `sparse_mqa_triton` (accepted for gfx906) — check its numerics
+   against the reference before trusting it.
+4. `--dtype bfloat16` on gfx906 is not an option (no usable bf16), so a working path
+   has to be fp16 end to end.
 
 ### D906-2 — port the custom all-reduce (one-shot / two-shot pull) · [#96](../../issues/96) — **DONE 2026-12-20**
 
@@ -261,12 +280,19 @@ boot); it now fails closed, leaving collectives on RCCL.
 Still open: TP=4 measurement, and a wider payload sweep to pick between `2stage_pull_fused`
 and `1stage_pull` (theirs cross over at ~32 KiB).
 
-### D906-3 — evaluate the W4A8 kernels + load-time requant hook · [#96](../../issues/96)
+### D906-3 — evaluate the W4A8 kernels + load-time requant hook · [#96](../../issues/96) — **MoE half DONE 2026-12-20**
 
-A single-layout int4-tile requant of unquantized BF16 linears at load, using a
-compressed-tensors-compatible symmetric convention; may supersede the planned
-`kInt4Static32Asym` online MoE method on the MXFP4 NemoChonk path. Gate: the
-numerics gate + PPL **before** any speed claim.
+The **MoE** half is ported and is what got NemoChonk to boot: `gfx906_dot4.h` +
+`mxfp4_moe_gfx906.cu` give a W4A16 decode path (half2 LDS LUT + `v_dot2_f32_f16`) and a
+**W4A8** grouped prefill path (`v_dot4_i32_i8`), reading the packed MXFP4 checkpoint
+layout directly — no requantization at all. Wrapped by
+`quantization/gfx906_mxfp4.py`, which also carries a pure-PyTorch dequant reference
+(`VLLM_GFX906_MXFP4_MOE_MODE=ref`) for A/B against the kernels.
+
+NOT ported yet: their **dense/linear** W4A8 (`w4a8_single_gemm_gfx906`, the
+`gfx906_quant_w4a8.py` load-time requant hook) and the sparse-MQA HIP kernels
+(`sparse_mqa_fp8_gfx906.cu`) — we currently take the Triton sparse-MQA path with a
+bf16 cast instead.
 
 ### D906-4 — survey the decode/prefill kernels and tooling · [#96](../../issues/96)
 
