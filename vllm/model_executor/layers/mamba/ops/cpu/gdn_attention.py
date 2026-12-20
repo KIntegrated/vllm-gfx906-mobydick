@@ -6,7 +6,7 @@ from __future__ import annotations
 import torch
 import torch.nn.functional as F
 
-import vllm._custom_ops as ops
+import vllm._cpu_ops as ops
 from vllm.forward_context import ForwardContext, get_forward_context
 from vllm.logger import init_logger
 from vllm.model_executor.layers.mamba.mamba_utils import is_conv_state_dim_first
@@ -400,7 +400,7 @@ def _unpacked_conv_weight(layer) -> torch.Tensor:
 
     On AMX and aarch64+bf16 the conv1d weight is packed in place at load time,
     so the torch spec-decode path relies on the un-packed copy stashed by
-    ``dispatch_cpu_unquantized_gemm``.
+    `dispatch_cpu_unquantized_gemm`.
     """
     w = getattr(layer.conv1d, "_cpu_unpacked_conv_weight", None)
     if w is not None:
@@ -575,7 +575,7 @@ def _spec_forward(
     """Run the GDN core for the multi-query (speculative) tokens.
 
     Returns the core attention output for the spec tokens, in the same token
-    order as ``mixed_qkv_spec`` (i.e. ordered by ``spec_query_start_loc``).
+    order as `mixed_qkv_spec` (i.e. ordered by `spec_query_start_loc`).
     """
     num_spec_decodes = attn_metadata_i.num_spec_decodes
     spec_state_indices = attn_metadata_i.spec_state_indices_tensor
@@ -798,7 +798,7 @@ def _spec_aware_nonspec_subset(
     peeled to the per-seq recurrent update and the prefill tail goes to the
     chunked path with the builder's prefill-only metadata (W1 contract).
 
-    Returns outputs ordered like ``non_spec_token_indx``.
+    Returns outputs ordered like `non_spec_token_indx`.
     """
     num_decodes = attn_metadata_i.num_decodes
     num_decode_tokens = attn_metadata_i.num_decode_tokens

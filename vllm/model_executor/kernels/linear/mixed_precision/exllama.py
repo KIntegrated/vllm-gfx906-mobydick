@@ -96,9 +96,11 @@ class ExllamaLinearKernel(MPLinearKernel):
         if c.partition_weight_shape[1] % (32 // c.weight_type.size_bits) != 0:
             return (
                 False,
-                "Output features must be a multiple of the pack "
-                "factor (32 / num_bits) so that we can correctly "
-                "pack the zero points",
+                (
+                    "Output features must be a multiple of the pack "
+                    "factor (32 / num_bits) so that we can correctly "
+                    "pack the zero points"
+                ),
             )
 
         if c.act_type != torch.float16 and not (
@@ -109,9 +111,11 @@ class ExllamaLinearKernel(MPLinearKernel):
         if c.weight_type not in cls.SUPPORTED_QUANT_TYPES:
             return (
                 False,
-                f"Quant type ({c.weight_type}) not supported by "
-                "Exllama, supported types are: "
-                f"{cls.SUPPORTED_QUANT_TYPES}",
+                (
+                    f"Quant type ({c.weight_type}) not supported by "
+                    "Exllama, supported types are: "
+                    f"{cls.SUPPORTED_QUANT_TYPES}"
+                ),
             )
         if c.weight_type == scalar_types.uint4 and not on_gfx906():
             return False, "AWQ Exllama routing is only enabled on gfx906"
@@ -119,16 +123,20 @@ class ExllamaLinearKernel(MPLinearKernel):
         if c.group_size <= 0:
             return (
                 False,
-                f"Group size ({c.group_size}) must be positive, "
-                "Exllama does not support channelwise quantization",
+                (
+                    f"Group size ({c.group_size}) must be positive, "
+                    "Exllama does not support channelwise quantization"
+                ),
             )
 
         if c.full_weight_shape[0] % c.group_size != 0:
             return (
                 False,
-                f"Group size ({c.group_size}) does not evenly divide"
-                " the number of input features "
-                f"({c.full_weight_shape[0]})",
+                (
+                    f"Group size ({c.group_size}) does not evenly divide"
+                    " the number of input features "
+                    f"({c.full_weight_shape[0]})"
+                ),
             )
 
         return True, None

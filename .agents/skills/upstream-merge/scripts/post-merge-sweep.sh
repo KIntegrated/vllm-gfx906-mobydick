@@ -9,14 +9,20 @@
 # Checks (cheap -> slower):
 #   1. no conflict markers anywhere in tracked files
 #   2. tree-wide ruff F821 (undefined names) + F811 (redefinitions)
-#   3. in-memory syntax compile of vllm/ and tools/ (no .pyc writes, so it does
-#      not trip over root-owned __pycache__ dirs)
+#   3. in-memory syntax compile of vllm/, tools/, tests/, benchmarks/ (no .pyc
+#      writes, so it does not trip over root-owned __pycache__ dirs). While a
+#      merge is open, files still carrying markers are excluded from 2-4 so the
+#      signal is about files that were actually resolved.
 #   4. duplicate top-level def/class scan over the files git flagged as conflicted
-#   5. optional: import a set of merge-sensitive modules by name
+#   5. staging completeness while a merge is open: an edit made to a file that is
+#      NOT in the conflict list (e.g. the new home of a file upstream moved) is
+#      invisible to a staging loop that iterates that list
+#   6. optional: import a set of merge-sensitive modules by name
 #
-# Exit non-zero on: conflict markers, any F821, a compile error, or a failed
-# --imports import. F811 and duplicate defs are reported but do not fail (they
-# are sometimes pre-existing upstream; check attribution before deleting).
+# Exit non-zero on: conflict markers, any F821, a compile error, an unstaged edit
+# outside the conflict list, or a failed --imports import. F811 and duplicate defs
+# are reported but do not fail (they are sometimes pre-existing upstream; check
+# attribution before deleting).
 set -u
 
 REPO=$(git rev-parse --show-toplevel 2>/dev/null) || {
@@ -34,32 +40,63 @@ if git grep -nE '^(<<<<<<<|>>>>>>>)' -- . >/tmp/pm-conflict-markers.txt 2>/dev/n
 else
   echo "ok"
 fi
+# Paths still carrying markers. Checks 2-4 exclude them: while a merge is open an
+# unresolved file is *expected* to be broken, and that noise hides a broken
+# resolution. Leave the list empty when the merge is closed.
+git grep -lE '^<<<<<<<' -- . 2>/dev/null | sort -u >/tmp/pm-marked.txt
+[ -s /tmp/pm-marked.txt ] && \
+  echo "   (merge open: $(wc -l < /tmp/pm-marked.txt) file(s) still with markers - excluded from checks 2-4)"
+true
 
 echo "== 2. ruff F821 (undefined names)"
 if ! "${RUFF[@]}" check --select F821 --output-format concise vllm/ tests/ \
-      >/tmp/pm-f821.txt 2>&1; then
-  echo "FAIL: undefined names:"; cat /tmp/pm-f821.txt; fail=1
+      >/tmp/pm-f821-raw.txt 2>&1; then
+  # Files still carrying markers are expected to fail while the merge is open;
+  # drop them so the signal is about files that were actually RESOLVED.
+  awk -v m=/tmp/pm-marked.txt 'NR==FNR { skip[$0]; next }
+      /^Found [0-9]+ error/ { next }
+      { p=$0; sub(/:.*/, "", p) } !(p in skip)' /tmp/pm-marked.txt /tmp/pm-f821-raw.txt \
+    > /tmp/pm-f821.txt
+  if [ -s /tmp/pm-f821.txt ]; then
+    echo "FAIL: undefined names:"; cat /tmp/pm-f821.txt; fail=1
+  else
+    echo "ok ($(wc -l < /tmp/pm-marked.txt) marker file(s) excluded)"
+  fi
 else
   echo "ok"
 fi
 
 echo "== 3. ruff F811 (redefinitions)"
 if ! "${RUFF[@]}" check --select F811 --output-format concise vllm/ tests/ \
-      >/tmp/pm-f811.txt 2>&1; then
-  echo "WARN (check attribution; pre-existing upstream is possible):"
-  cat /tmp/pm-f811.txt
+      >/tmp/pm-f811-raw.txt 2>&1; then
+  awk -v m=/tmp/pm-marked.txt 'NR==FNR { skip[$0]; next }
+      /^Found [0-9]+ error/ { next }
+      { p=$0; sub(/:.*/, "", p) } !(p in skip)' /tmp/pm-marked.txt /tmp/pm-f811-raw.txt \
+    > /tmp/pm-f811.txt
+  if [ -s /tmp/pm-f811.txt ]; then
+    echo "WARN (check attribution; pre-existing upstream is possible):"
+    cat /tmp/pm-f811.txt
+  else
+    echo "ok"
+  fi
 else
   echo "ok"
 fi
 
-echo "== 4. syntax compile vllm/ tools/ (in memory)"
-if ! "$PY" - >/tmp/pm-compile.txt 2>&1 <<'PYEOF'
+echo "== 4. syntax compile vllm/ tools/ tests/ benchmarks/ (in memory)"
+if ! PM_MARKED=/tmp/pm-marked.txt "$PY" - >/tmp/pm-compile.txt 2>&1 <<'PYEOF'
+import os
 import pathlib
 import sys
 
+skip = set(
+    filter(None, open(os.environ.get("PM_MARKED", "/dev/null")).read().split("\n"))
+)
 bad = []
-for root in ("vllm", "tools"):
+for root in ("vllm", "tools", "tests", "benchmarks"):
     for p in sorted(pathlib.Path(root).rglob("*.py")):
+        if str(p) in skip:
+            continue
         try:
             compile(p.read_text(encoding="utf-8"), str(p), "exec")
         except SyntaxError as e:
@@ -93,8 +130,29 @@ else
   echo "no conflict list (run the skill's step-0 command to populate $CONFLICTS)"
 fi
 
+echo "== 6. staging completeness (edits outside the conflict list)"
+if [ -f .git/MERGE_HEAD ]; then
+  unstaged=$(git diff --name-only --diff-filter=ACMR 2>/dev/null | sort -u)
+  if [ -z "$unstaged" ]; then
+    echo "ok"
+  else
+    echo "unstaged while a merge is open (stage these; a resolution is not done until it is staged):"
+    echo "$unstaged" | sed 's/^/  /'
+    if [ -s "$CONFLICTS" ]; then
+      hidden=$(comm -23 <(echo "$unstaged") <(sort -u "$CONFLICTS"))
+      if [ -n "$hidden" ]; then
+        echo "FAIL: edited outside the conflict list and not staged:"
+        echo "$hidden" | sed 's/^/  /'
+        fail=1
+      fi
+    fi
+  fi
+else
+  echo "no merge in progress (skipped)"
+fi
+
 if [ "${1:-}" = "--imports" ]; then
-  echo "== 6. import smoke (merge-sensitive modules)"
+  echo "== 7. import smoke (merge-sensitive modules)"
   # shellcheck disable=SC2016
   if ! HIP_VISIBLE_DEVICES=0 FLASH_ATTENTION_TRITON_AMD_ENABLE=TRUE VLLM_PLUGINS=gfx906_fa \
       "$PY" - <<'PYEOF'

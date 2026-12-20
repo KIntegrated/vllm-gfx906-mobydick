@@ -10,12 +10,12 @@ import pytest
 import torch
 
 from vllm.model_executor.layers.layernorm import GemmaRMSNorm
-from vllm.models.qwen4_exp.amd import indexer_qsa
+from vllm.models.qwen4_exp.amd import qsa_indexer
 from vllm.models.qwen4_exp.amd import (
     model as _qwen4_exp_model,  # noqa: F401
 )
 from vllm.models.qwen4_exp.amd import ple_layer as ple_layer_module
-from vllm.models.qwen4_exp.amd.indexer_qsa import (
+from vllm.models.qwen4_exp.amd.qsa_indexer import (
     QSAIndexer,
     apply_qsa_rmsnorm,
     apply_qsa_rope,
@@ -27,6 +27,7 @@ from vllm.models.qwen4_exp.amd.ops.qsa_prepare import (
 )
 from vllm.platforms import current_platform
 from vllm.triton_utils import HAS_TRITON
+from vllm.utils.torch_utils import set_random_seed
 
 pytestmark = pytest.mark.skipif(
     not current_platform.is_rocm(),
@@ -250,7 +251,7 @@ def test_qsa_fused_prepare_replaces_the_unfused_chain(
         calls.append((args, kwargs))
         return main_outputs
 
-    monkeypatch.setattr(indexer_qsa, "qsa_prepare", fake_prepare)
+    monkeypatch.setattr(qsa_indexer, "qsa_prepare", fake_prepare)
     monkeypatch.setattr(
         QSAIndexer,
         "_update_and_compress",
@@ -304,7 +305,7 @@ def test_qsa_unsupported_config_keeps_the_unfused_chain(
 ) -> None:
     indexer = _make_indexer(use_fused=False)
     monkeypatch.setattr(
-        indexer_qsa,
+        qsa_indexer,
         "qsa_prepare",
         lambda *args, **kwargs: pytest.fail("unfused path ran the fused kernel"),
     )
@@ -799,7 +800,7 @@ def test_addressable_token_topk_caps_a_full_context_budget(
     MBT 4096, which OOMed the loader at layer 7 of 40.
     """
 
-    from vllm.models.qwen4_exp.amd.indexer_qsa import addressable_token_topk
+    from vllm.models.qwen4_exp.amd.qsa_indexer import addressable_token_topk
 
     assert addressable_token_topk(budget, ratio, max_model_len) == expected
 
@@ -812,10 +813,162 @@ def test_addressable_token_topk_never_truncates_an_addressable_row() -> None:
     ratio, which the index-expansion kernel requires.
     """
 
-    from vllm.models.qwen4_exp.amd.indexer_qsa import addressable_token_topk
+    from vllm.models.qwen4_exp.amd.qsa_indexer import addressable_token_topk
 
     for max_model_len in (1, 63, 64, 65, 4096, 32768, 32770, 131072, 262144):
         for ratio in (2, 4, 8):
             width = addressable_token_topk(10**9, ratio, max_model_len)
             assert width >= math.ceil(max_model_len / ratio)
             assert width % ratio == 0
+
+
+# --- upstream v0.35 coverage ported during the 0.35.0 merge ---
+# The fork's and upstream's AMD-QSA suites overlap. These are upstream's tests for
+# behaviour the merge brought in: the rows-profile column bound
+# (ops/qsa.py's _ROWS_KERNEL_PROFILES / UPCAST_FP8 arms) and fp8 KV construction
+# (amd/qsa.py's fp8 KV dtype support). Upstream's 5-argument reference helper is
+# kept under a distinct name: the fork's _qsa_mqa_paged_reference has a different
+# contract (it takes query_positions/sequence_lengths/compress_ratio).
+def _qsa_mqa_paged_reference_upstream(
+    q: torch.Tensor,
+    k_cache: torch.Tensor,
+    page_table: torch.Tensor,
+    token_to_req: torch.Tensor,
+    visible_lengths: torch.Tensor,
+) -> torch.Tensor:
+    pages = page_table.index_select(0, token_to_req.long()).long()
+    keys = k_cache[pages, :, 0, :].flatten(1, 2)
+    scores = torch.einsum("rhd,rnd->rnh", q.float(), keys.float())
+    logits = torch.relu(scores).sum(dim=-1) / math.sqrt(q.shape[-1])
+    positions = torch.arange(keys.shape[1], device=q.device).unsqueeze(0)
+    return logits.masked_fill(positions >= visible_lengths.unsqueeze(1), -torch.inf)
+
+def _indexer_tensor(shape: tuple[int, ...], dtype: str) -> torch.Tensor:
+    torch_dtype = {
+        "bf16": torch.bfloat16,
+        "fp16": torch.float16,
+        "fp8": current_platform.fp8_dtype(),
+    }[dtype]
+    return torch.randn(shape, device="cuda").to(torch_dtype)
+
+@requires_qsa_kernels
+@pytest.mark.parametrize("single_row_decode", [False, True], ids=["tiled", "rows"])
+@pytest.mark.parametrize(
+    ("page_size", "compress_ratio", "table_width"),
+    [(16, 4, 24), (8, 4, 24), (16, 8, 24)],
+    ids=["p16_c4", "p8_c4", "p16_c8"],
+)
+@pytest.mark.parametrize("max_seq_len", [64, 48], ids=["covering", "short"])
+def test_qsa_select_bounds_columns_to_max_seq_len(
+    monkeypatch: pytest.MonkeyPatch,
+    single_row_decode: bool,
+    page_size: int,
+    compress_ratio: int,
+    table_width: int,
+    max_seq_len: int,
+) -> None:
+    # The longest request (64 tokens) sees exactly cdiv(64, compress_ratio)
+    # compressed blocks, and its last one gets the top score. A bound that
+    # covers it keeps the selection; a shorter bound drops that block.
+    monkeypatch.setattr(
+        qsa_ops, "_ROWS_KERNEL_PROFILES", {qsa_ops.get_cdna_version(): (32, 32, 4)}
+    )
+    scored_columns = []
+    real_mqa_paged = qsa_ops.qsa_mqa_paged
+
+    def mqa_paged(*args, **kwargs):
+        scored_columns.append(kwargs["num_columns"])
+        return real_mqa_paged(*args, **kwargs)
+
+    monkeypatch.setattr(qsa_ops, "qsa_mqa_paged", mqa_paged)
+    set_random_seed(0)
+    token_topk = 8
+    num_columns = -(-64 // compress_ratio)
+    last_block = num_columns - 1
+    lengths = torch.tensor([64, 5, 33, 8, 47, 12, 60], device="cuda", dtype=torch.int32)
+    num_requests = lengths.numel()
+    num_pages = num_requests * table_width + 8
+    q = _indexer_tensor((num_requests, 2, 32), "bf16")
+    k_cache = _indexer_tensor((num_pages, page_size, 1, 32), "bf16")
+    page_table = torch.randperm(num_pages, device="cuda", dtype=torch.int32)[
+        : num_requests * table_width
+    ].view(num_requests, table_width)
+    last_page = page_table[0, last_block // page_size]
+    k_cache[last_page, last_block % page_size, 0] = 4 * q[0].sum(dim=0)
+    args = (
+        q,
+        k_cache,
+        page_table,
+        torch.arange(num_requests, device="cuda", dtype=torch.int32),
+        (lengths - 1).long(),
+        lengths,
+        token_topk,
+        compress_ratio,
+    )
+
+    expected = qsa_ops.qsa_select_paged_tokens(
+        *args, single_row_decode=single_row_decode
+    )
+    actual = qsa_ops.qsa_select_paged_tokens(
+        *args, single_row_decode=single_row_decode, max_seq_len=max_seq_len
+    )
+
+    bounded_columns = -(-max_seq_len // compress_ratio)
+    assert scored_columns == [table_width * page_size, bounded_columns]
+
+    def top_block_selected(selection: torch.Tensor) -> bool:
+        top = (selection >= last_block * compress_ratio) & (selection < 64)
+        return bool(top.any())
+
+    assert top_block_selected(expected[0])
+    if max_seq_len >= 64:
+        # top-k emits the selected blocks in unspecified order.
+        torch.testing.assert_close(
+            actual.sort(dim=1).values, expected.sort(dim=1).values, rtol=0, atol=0
+        )
+    else:
+        assert not top_block_selected(actual[0])
+
+
+@requires_qsa_kernels
+@pytest.mark.parametrize("cdna_version", [3, 4])
+@pytest.mark.parametrize("use_fp8", [False, True])
+@pytest.mark.parametrize(
+    "num_rows,num_query_heads,num_kv_heads,page_size",
+    [
+        # Ids give programs (rows x KV heads). BF16 on CDNA3/4 pads the head
+        # group to 16 rows. From 32 programs it takes its splits from the
+        # program count (on CDNA4, up to 128 programs use more splits and
+        # four warps), and from 2048 programs one split writes the output
+        # directly. FP8 keeps the shared profiles; past 512 programs it uses
+        # one warp.
+        pytest.param(1, 24, 2, 1792, id="tp1_p2"),
+        pytest.param(257, 24, 2, 1792, id="tp1_p514"),
+        pytest.param(16, 12, 1, 1792, id="tp2_p16"),
+        pytest.param(513, 12, 1, 1792, id="tp2_p513"),
+        pytest.param(8, 6, 1, 1024, id="tp4_p8"),
+        pytest.param(32, 6, 1, 1024, id="tp4_p32"),
+        pytest.param(128, 6, 1, 1024, id="tp4_p128"),
+        pytest.param(129, 6, 1, 1024, id="tp4_p129"),
+        pytest.param(257, 6, 1, 1024, id="tp4_p257"),
+        pytest.param(513, 6, 1, 1024, id="tp4_p513"),
+        pytest.param(2048, 6, 1, 1024, id="tp4_p2048"),
+        pytest.param(1, 3, 1, 1024, id="tp8_p1"),
+        pytest.param(513, 3, 1, 1024, id="tp8_p513"),
+    ],
+)
+
+@requires_qsa_kernels
+@pytest.mark.parametrize("kv_cache_dtype", ["fp8", "fp8_e4m3"])
+def test_qsa_impl_constructs_with_fp8_kv(kv_cache_dtype: str) -> None:
+    """QSA accepts FP8 KV cache dtypes without probing FlashAttention."""
+    from vllm.models.qwen4_exp.amd.qsa import Qwen4ExpQSAImpl
+
+    impl = Qwen4ExpQSAImpl(
+        num_heads=24,
+        head_size=128,
+        scale=0.088,
+        num_kv_heads=2,
+        kv_cache_dtype=kv_cache_dtype,
+    )
+    assert impl.kv_cache_dtype == kv_cache_dtype

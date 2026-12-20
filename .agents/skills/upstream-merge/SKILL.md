@@ -1,6 +1,6 @@
 ---
 name: upstream-merge
-description: "Merge a new upstream vLLM release into the gfx906 fork (2x MI50, ROCm 7.14) and validate it. Use when starting or reviewing a `gfx906/vX.Y.Z` merge train, resolving merge conflicts against `upstream/releases/*`, triaging merge-induced breakage, or when a post-merge build/PPL/serving failure could be a semantic (non-conflicting) merge bug. Derived from the v0.28.0/v0.29.0/v0.30.0 merges, 2026-08-26..2026-09-26."
+description: "Merge a new upstream vLLM release into the gfx906 fork (2x MI50, ROCm 7.14) and validate it. Use when starting or reviewing a `gfx906/vX.Y.Z` merge train, resolving merge conflicts against `upstream/releases/*`, triaging merge-induced breakage, or when a post-merge build/PPL/serving failure could be a semantic (non-conflicting) merge bug. Derived from the v0.28.0-v0.33.0 merges and the v0.35.0 train, 2026-08-26..2026-12-20."
 ---
 
 # Merging an upstream vLLM release into the gfx906 fork
@@ -85,6 +85,36 @@ while read -r f; do
 done < /tmp/conflicts.txt
 ```
 
+**Shape decides whether a hunk-union is safe.** Classify each conflict by shape
+before resolving — the L/G/C/D classes above describe *ownership*:
+
+- **A - both sides added, disjoint** (new tests at EOF, new imports, new params):
+  union the two sides. A union is only correct if both halves' symbols survive —
+  after resolving, grep every name either side's code references.
+- **R - one side replaced the other's structure** (a dispatch collapsed into one
+  function, an if/elif chain reordered, a parameter list re-used): **never union
+  hunk-by-hunk.** The text *between* two markers is common, so a union silently
+  emits two `def`s sharing one body, or a kernel launch with the wrong argument
+  list. Read the whole function and rewrite it.
+- **M - modify vs delete**: a *decision*, not a resolution — file an issue and
+  stage "keep ours" only as a placeholder (0.35.0: MRV1 removal, issue #93).
+- **N - upstream renamed or moved it** (file, class, or method): port the fork's
+  patch into the new home; the old path then vanishes from the conflict list.
+
+**If a file the fork patches is *not* in the conflict list, suspect a move** —
+otherwise you resolve nothing and the merge drops the fork's patch:
+
+```bash
+git log --format='%h %s' $MB..upstream/releases/vX.Y.Z --name-status -- <dir> | grep '^[ARD]'
+git log --follow --oneline <path>
+```
+
+v0.35.0 split `skinny_gemms.cu` into a `.cuh` plus per-shape `.cu` files, moved
+`sampler.cu`'s `top_k_per_row_decode` into `attention/dsa/topk/`, and renamed
+`common/qsa_cache.py` -> `qsa_indexer.py` with class renames. The fork's guards had
+to be re-ported into the new files, the CMake source list updated, and every stale
+importer renamed.
+
 Sequencing rules learned: **do not merge first**, and **not onto an rc** —
 merge a released tag (`vX.Y.Z`), or you re-merge the same files when final lands.
 
@@ -97,7 +127,20 @@ git merge --no-commit --no-ff vX.Y.Z    # stop and resolve by hand
 
 For a pure upstream-carry file, `git checkout --theirs -- <f>` is right — but it
 replaces the **whole file**, discarding any of our non-conflicting hunks in it.
-Only do that when the whole file is a carry.
+Only do that when the whole file is a carry, which is a provenance question:
+
+```bash
+git log --format='%h %s' main -- <f>          # any fork commits? if yes, STOP
+git merge-base --is-ancestor <newest> upstream/releases/vX.Y.Z
+git diff --stat :2:<f> :3:<f>                 # is theirs a superset?
+```
+
+A **`NO` from `--is-ancestor` is not proof of divergence**: release branches
+cherry-pick the same PR under a new hash, so find the twin and judge by the diff:
+
+```bash
+git log --grep='<PR subject>' upstream/releases/vX.Y.Z
+```
 
 ### 2. Static sweep (before any build) — script: `scripts/post-merge-sweep.sh`
 
@@ -187,11 +230,21 @@ Then verify the schemas actually changed:
    arity; `envs.py` had lost an env var the fork's `arg_utils.py` still reads;
    `use_v2_model_runner`'s fork cases broke upstream's `SimpleNamespace` tests.
    Guard: import smoke + the feature's tests; a clean merge is not a correct one.
+   The same shape needs no signature: v0.35.0 merged a *test* whose helper
+   upstream had removed (`_is_dflash_candidate_draft`, MRV1 #63373), and an
+   upstream hook read a member the fork's branch never creates
+   (`fuse_indexer_wk_weights_proj` on gfx906). Both resolved without a marker.
+   **After resolving a union, grep every name either side's code references.**
 4. **Your own resolution is a prime suspect.** 0.29 produced a duplicated
    `dot22_8_f` declaration (caught by the C++ build); 0.30 produced
    `**score_kwargs, **_index_score_launch_kwargs()` — a duplicate `num_warps`
    keyword that only raises when the kernel is *executed*. Parsing is not
-   running: exercise every resolved kernel launch.
+   running: exercise every resolved kernel launch. In 0.35.0 the worst
+   near-miss was a resolution script rather than a conflict: an accidental empty
+   replacement while *displaying* a hunk deleted live code, and a replacement
+   that repeated a context line emitted a duplicate `def`. Keep read-only viewing
+   separate from mutating helpers, and after each batch `ast.parse` every resolved
+   `.py` — a marker-free file can still be broken.
 5. **Fork tests are the spec for fork invariants — run them, and repair them.**
    The `AttentionConfig(indexer_kv_dtype="fp16")` test was red and exposed a
    latent dtype bug (the fork's Literal accepted `"fp16"` but nothing
@@ -213,7 +266,11 @@ Then verify the schemas actually changed:
 9. **Re-check fork defaults after every release.** 0.29 made Model Runner V2
    upstream's default; the fork must keep `VLLM_USE_V2_MODEL_RUNNER=0` in every
    recipe. Same class: env vars upstream deletes, cudagraph capture ladders,
-   registry duplicates.
+   registry duplicates. And when a merge *adopts* a fork optimization upstream,
+   the fork's knob goes inert: v0.35.0 made the GDN `core_attn_out` zero-fill
+   unconditional — what `GFX906_GDN_EMPTY_CORE_OUT` existed to skip — leaving the
+   env var, the README table and the DEVLOG advertising a knob that does nothing.
+   Scan the knobs a merge consumes.
 10. **Off-by-default ≠ dead, and sweep stale verdicts first.** Check the record
     (ROADMAP/DEVLOG/DEAD-ENDS) before deleting a flag; fix code comments that
     assert a default or a "pending gate" the record has overtaken
@@ -222,20 +279,32 @@ Then verify the schemas actually changed:
     changes as a commented note, not as a silent toolchain swap.
 12. **The merge must not be the first thing tested.** Land urgent upstreamable
     fixes first; a merge invalidates the base a tester is serving on.
-13. **Read the release notes' breaking-changes list, then grep for each removal.**
-    An upstream removal with no conflict marker leaves fork code that still
-    *references* it — often behind a `getattr(..., None)`/`is_set(name)` guard that
-    turns a real check into a no-op or an exception. v0.30.0: `seq_lens_cpu`
-    removed killed the fork's `#47042` guard (fixed 2026-09-26); the
-    `VLLM_PREFIX_CACHE_RETENTION_INTERVAL` env removal crashed `arg_utils.py`'s
-    deprecated-env read. Both were in the notes under "Breaking Changes".
+13. **Staging is by conflict list; the fixes are not.** Resolving a moved file's
+    new home leaves it unstaged, and a loop that `git add`s the conflict list never
+    sees it — the 0.35.0 LLMM1 guard port sat unstaged until a
+    `git diff --name-only` check caught it. `post-merge-sweep.sh` step 6 fails on
+    this. `git checkout --merge -- <path>` restores a file from the index stages
+    when a resolution goes wrong.
+14. **Resolve the C++ half first and build early.** Doing `csrc/` + CMake before
+    the Python work turns the extension build into a cheap correctness gate: in
+    0.35.0 it caught the moved `skinny_gemms` sources, stale CMake entries, and a
+    binding whose op upstream had removed (`selective_scan_fwd`, Mamba1 #68177) —
+    all before any model was loaded.
+15. **`resolve(path, idx, …)` takes the *n-th conflict still present*, so index 1 is
+    the only correct index for a top-to-bottom batch.** Resolving 1, 2, 3 writes the
+    second and third texts into the wrong sites — and it is silent: once the markers
+    are gone the file still parses, so only a diff against the fork's own version
+    shows it. Cost one scrambled `layers/utils.py` in 0.35.0, recovered with
+    `git checkout --merge -- <path>`. Use
+    `scripts/resolve_conflict.py first <path> '<expected first ours-line>' <file>`,
+    which asserts the target before editing; `map` prints the hunk map first.
 
 ## Release, promotion & the next train
 
 - **One `RELEASE-X.Y.Z.md` snapshot** per release: what it is (base, merge
   commit, conflict count), a gates table, and an explicit *not-validated* list.
 - **One `MERGE-X.Y.Z-review.md`** per-file resolution sheet: structural changes,
-  conflicts resolved (file / class L-G-C-D / resolution), remaining conflicts,
+  conflicts resolved (file / class L-G-C-D / shape A-R-M-N / resolution), remaining conflicts,
   porting opportunities, breaking changes that bite the fork, what is not
   testable on this box, the validation log, and next steps.
 - **Promotion** advances `main` to the release-branch tip (fast-forward) and is
