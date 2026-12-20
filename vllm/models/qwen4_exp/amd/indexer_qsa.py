@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import os
 from typing import TYPE_CHECKING, cast
 
 import torch
@@ -33,7 +34,6 @@ if TYPE_CHECKING:
     from .qsa import Qwen4ExpQSAAttention
 
 logger = init_logger(__name__)
-
 
 
 def addressable_token_topk(
@@ -156,7 +156,9 @@ class QSAIndexer(nn.Module):
         if torch.cuda.is_available():
             validate_selection_width(self.token_topk)
         self.rotary_emb = rotary_emb
-        self.use_fused_pre_indexer = supports_fused_pre_indexer(
+        self.use_fused_pre_indexer = (
+            os.environ.get("VLLM_GFX906_QSA_FUSED_INDEXER", "1") == "1"
+        ) and supports_fused_pre_indexer(
             rotary_emb,
             self.index_head_dim,
             self.index_kv_heads,

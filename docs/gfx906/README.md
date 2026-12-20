@@ -5,6 +5,48 @@ This fork optimizes vLLM for AMD **gfx906 (Vega 20)** — MI50/MI60, 60 CUs,
 measured on a single MI50 with ROCm 7.14, torch 2.13, single request,
 `pp=2048`/`tg=256`, `cudagraph_mode=FULL_DECODE_ONLY`.
 
+## Run this box: the anti-wedge env knobs, and one precondition
+
+Two wedges that repeatedly killed weight loads on this box are **configured away**,
+not worked around. Each knob covers a different family; set them in the launcher (or
+rely on `vllm/env_override.py`, see below) rather than inventing retries. Mechanisms,
+measurements and the failed alternatives are in `degradation_details.md` (the
+2026-12-11 and 2026-12-19 entries).
+
+| knob | value | what it prevents | symptom when missing |
+|---|---|---|---|
+| `GPU_PINNED_MIN_XFER_SIZE` | `4194304` (MiB ⇒ 4 TiB) | ROCclr pinning a pageable copy's **source** as a GPU userptr and keeping it locked, then failing under RAM pressure | `qcm fence wait loop timeout` → `Failed to evict process queues` → `GPU reset begin!. Source: 4` (→ BACO) during a load storm |
+| `NCCL_P2P_DISABLE` | `1` | the HSA **P2P-IPC handshake** (RCCL falls back to the SHM bounce transport) | `NCCL error: unhandled cuda error` during worker init; earlier as a stuck worker |
+
+- **`GPU_PINNED_MIN_XFER_SIZE` is in MiB**, not bytes or KB (`pinnedMinXferSize_ =
+  value * Mi`), and pinning applies when `size > threshold` — so any value above a
+  real copy disables it. The plain `GPU_PINNED_XFER_SIZE` needs nothing:
+  `Settings::create` inflates it to the same 4 TiB and it never allocates.
+- **It only works if set before ROCclr reads its settings, which `import vllm`
+  already does.** `vllm/env_override.py` sets it before `import torch`, so vLLM
+  launch scripts need not repeat it; **non-vLLM loaders must export it in their own
+  launcher** (Strata uses `=1000000`, same meaning: never pin). Upstream's placement
+  — `RocmPlatform.pre_register_and_update()` (PR #56343) — runs too late here and is
+  a measured no-op.
+- **Verify it took effect** with `AMD_LOG_LEVEL=5` around a pageable device copy:
+  `HSA Copy Using Pinned resource` means the mechanism is live, `HSA Copy Using
+  Staging resource` means it is off (a 64 MiB source becomes 64 × 1 MiB staging
+  lines).
+- **`NCCL_P2P_DISABLE=1` gives up the P2P transport** (allreduce over SHM / host-RAM
+  bounce). It is the documented workaround for the P2P-IPC family and the cost is
+  small on a decode-bound workload, but reach for it when the IPC handshake is
+  actually failing. `--disable-custom-all-reduce` is a separate knob and already
+  default in the serve recipes — upstream `CustomAllreduce` is MI300/XGMI territory
+  and is incoherent on gfx906 (P2P-1 NO-GO).
+- **Precondition: host-RAM headroom, which no knob above covers.** On this 15.8 GiB
+  box a 4×TP load of a 176 GB checkpoint is host-RAM-bound, and a *third* failure
+  appears there: amdkfd's userptr-restore worker fails with `Failed to allocate
+  buffer on kernel queue` → `amdgpu_amdkfd_restore_userptr_worker: Failed to resume
+  KFD`, leaving VRAM flat and the workers spinning in a retry loop. Drop caches
+  (`sync; echo 3 > /proc/sys/vm/drop_caches`) before the boot, and treat a flat-VRAM
+  stall carrying that dmesg line as kill-and-retry — the cards return to the
+  10.8 MB baseline and no reboot is needed.
+
 ## Which attention backend and KV format to use — decision table
 
 **Read this first.** Two things are independently choosable: the attention

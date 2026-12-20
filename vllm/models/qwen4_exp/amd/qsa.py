@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import os
 from typing import ClassVar, cast
 
 import torch
@@ -15,6 +16,7 @@ from vllm.config import VllmConfig, get_current_vllm_config
 from vllm.config.cache import CacheDType
 from vllm.distributed import get_tensor_model_parallel_world_size
 from vllm.forward_context import get_forward_context
+from vllm.logger import init_logger
 from vllm.model_executor.layers.attention.attention import (
     set_default_quant_scales,
 )
@@ -65,6 +67,8 @@ from ..common.qsa_cache import (
 )
 from . import model
 from .indexer_qsa import QSAIndexer
+
+logger = init_logger(__name__)
 
 
 def _octave_mid_o_capacity(vllm_config: VllmConfig) -> int:
@@ -502,10 +506,19 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
         # The fused prepare writes raw BF16 K/V; an Octave cache is packed by
         # do_kv_cache_update instead.
         self.use_fused_qsa_prepare = (
-            self.attn_output_gate
+            os.environ.get("VLLM_GFX906_QSA_FUSED_PREPARE", "1") == "1"
+            and self.attn_output_gate
             and self.indexer.use_fused_pre_indexer
             and self.head_dim & (self.head_dim - 1) == 0
             and self.kv_cache_dtype not in _OCTAVE_CACHE_DTYPES
+        )
+        logger.info_once(
+            "QSA fusions: prepare=%s (attn_output_gate=%s head_dim=%d "
+            "fused_pre_indexer=%s)",
+            self.use_fused_qsa_prepare,
+            self.attn_output_gate,
+            self.head_dim,
+            self.indexer.use_fused_pre_indexer,
         )
         max_tokens = vllm_config.scheduler_config.max_num_batched_tokens
         self.register_buffer(

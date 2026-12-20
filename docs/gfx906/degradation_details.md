@@ -3559,3 +3559,103 @@ After the fix, on the same boot: **`CANARY: 256 tok / 6.6s = 38.7 t/s` rc=0**.
 is an environment property, not a degradation marker. No host reboot was
 actually required; the parked suites/canary/TP=2 gate were run on the fresh
 boot and the MTP path needed the code fix, not a reboot.
+
+## 2026-12-11 — the wedge mechanism: ROCclr pin-in-place (GPU_PINNED_MIN_XFER_SIZE)
+
+Root-caused by the Strata session on this box (handover `/tmp/gfx906-wedge.md`, Strata
+PR Niko1221/Strata#9341): **pin-in-place**. `rocblit.cpp`'s `DmaBlitManager::getBuffer` pins
+a pageable copy's *source* in place when `size > pinnedMinXferSize_` — registering it as a
+GPU userptr and keeping it locked — and only stages through its own pinned buffer below that.
+A load storm of such registrations (Strata's expert-cache fill; vLLM's safetensors load)
+under RAM pressure kills the queue:
+
+```
+amdgpu 0000:0c:00.0: qcm fence wait loop timeout expired
+amdgpu 0000:0c:00.0: The cp might be in an unrecoverable state due to an unsuccessful queues preemption
+amdgpu 0000:0c:00.0: Failed to evict process queues
+amdgpu 0000:0c:00.0: GPU reset begin!. Source:  4      (-> BACO)
+```
+
+which is exactly the signature recorded against the 2026-12-06 Strata entry.
+
+**Units and semantics** (ROCm/clr @ develop, `rocclr/device/rocm/rocsettings.cpp:45-47`):
+
+```cpp
+pinnedXferSize_ = GPU_PINNED_XFER_SIZE * Mi;
+pinnedMinXferSize_ =
+    flagIsDefault(GPU_PINNED_MIN_XFER_SIZE) ? 1 * Mi : GPU_PINNED_MIN_XFER_SIZE * Mi;
+```
+
+— the knob is in **MiB**, not bytes or KB (vLLM's #56343 comment "In KB, so 4 GiB" is wrong;
+`4 * 1024 * 1024` is 4 TiB). `rocblit.cpp:990`:
+
+```cpp
+enablePin && (size > MinSizeForPinnedXfer) && !dev().info().hostUnifiedMemory_;
+```
+
+so a threshold above any real copy disables pinning entirely. `pinnedXferSize_` is inflated to
+the same 4 TiB by `Settings::create`, but since `doHostPinning` is false it is never used to
+allocate — no side effect.
+
+**Measured on this box** (direct `hipMemcpy` of a pageable 64 MiB heap buffer to device,
+`AMD_LOG_LEVEL=5`, `/local/tmp/pinpoint.py`):
+
+| knob set | ROCclr log |
+|---|---|
+| unset (default 1 MiB) | `HSA Copy Using Pinned resource size 33554432` |
+| `=1` (MiB) | `HSA Copy Using Pinned resource size 33554432` |
+| `=4194304` (4 TiB) | `HSA Copy Using Staging resource size 1048576` (×64) |
+
+**Where it must be set.** ROCclr reads the setting once, when the device settings are created,
+and importing vLLM is itself enough to initialise ROCclr. Bracket (vLLM before this change):
+
+| knob set at | result |
+|---|---|
+| after `import torch` | Staging (works) |
+| after `from vllm.platforms import current_platform` | Pinned (too late) |
+| after `import vllm` | Pinned (too late) |
+
+So upstream's placement — `RocmPlatform.pre_register_and_update()`, which can only run after
+`current_platform` is resolved — sets the env var after the runtime has already cached the
+default. The fork now sets it in `vllm/env_override.py`, which runs before `import torch`
+(verified: `import vllm` ⇒ `env='4194304'` and every copy staged).
+
+Not a card fault and not the load lottery: what the retries were working around was a
+fixable copy path. The remaining load-lottery entries above are separate (amdsmi pre-symptom,
+`hipErrorLaunchFailure` at worker init) and still need retries.
+
+## 2026-12-19 16:59–17:20 UTC — KFD userptr-restore wedge during a 4xTP Flash-Next load, with the pin fix active
+
+**Context.** Boot of 2026-12-19 15:21 UTC (uptime ~50 h), 4x MI50, 15.8 GiB system RAM, 8 GiB swap.
+Launched a Qwen3.8-Flash-Next TP=4 boot (production config, `SPEC=''`, `VLLM_GFX906_PLE_DEBUG`
+pointing at a mode file) at 16:58:58 UTC, for the H2 PLE gate. Before it, the resident
+`strata-hy4-rs2` engine (2 days up, 122.8 GB VRAM) was SIGTERM'd and released cleanly in 20 s.
+
+**Symptom.** 20 minutes after launch: `health` 000, VRAM flat at ~0.3 GiB per GPU, engine log
+frozen at `pynccl: vLLM is using nccl==2.30.4` (17:00:22), all four `VLLM::Worker` processes in
+state=R with ~245 k jiffies of CPU each (a retry loop, not a block), RAM available stable at
+~2840 MB and not diverging.
+
+**Kernel log** (uptime 181878 s ≈ 16:59 UTC, i.e. at the very start of the load):
+`amdgpu 0000:0c:00.0: Failed to allocate buffer on kernel queue` →
+`amdgpu 0000:0c:00.0: Failed to restore process queues` →
+`amdgpu_amdkfd_restore_userptr_worker: Failed to resume KFD`, repeating. 83 such lines this
+boot, in two clusters: uptime 176321 s (~15:26 UTC, during the Strata session) and 181878 s
+(this load).
+
+**Why this is not the #93–#113 pin-in-place mechanism.** `GPU_PINNED_MIN_XFER_SIZE` was present
+in the workers' environments (`/proc/1660844/environ`, `/proc/1660912/environ`), i.e. the
+`vllm/env_override.py` fix that makes ROCclr use a *staging* resource instead of registering
+pageable sources as userptrs was in effect. The failing allocation here is a **kernel queue**
+buffer inside amdkfd's userptr-restore worker, reached with only ~2840 MB of host RAM available
+while four workers staged a 176 GB checkpoint — host-RAM pressure, not copy pinning. Both reach
+the same worker, which is why the signature looks alike.
+
+**Recovery.** SIGTERM to the engine, then SIGKILL to the six pids: KFD process list empty, VRAM
+back to the 10.8 MB baseline on all four cards, RAM available back to 10214 MB. No reset, no
+reboot. Retry launched at 17:24:58 UTC after `sync; echo 3 > /proc/sys/vm/drop_caches`
+(10352 MB available at launch).
+
+**Actionable.** For this checkpoint on this box the load's host-RAM headroom is the controlling
+variable, not the pin knob: drop caches before a 4xTP Flash-Next boot, and treat a flat-VRAM
+stall with `restore_userptr_worker` in dmesg as a kill-and-retry (the GPU itself is clean).

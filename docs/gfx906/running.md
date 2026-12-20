@@ -115,6 +115,12 @@ editable install of this repo; the compiled extensions live in-tree.
 
 ---
 
+> **Before launching anything that loads weights on this box, read the anti-wedge
+> env knobs in [`README.md`](README.md#run-this-box-the-anti-wedge-env-knobs-and-one-precondition):**
+> `GPU_PINNED_MIN_XFER_SIZE` (ROCclr pin-in-place) and `NCCL_P2P_DISABLE` (the HSA
+> P2P-IPC handshake), plus the drop-caches precondition. Two load-wedge families are
+> configured away there; the recipes below assume both are in place.
+
 ## 1. Stable launch recipe
 
 ```bash
