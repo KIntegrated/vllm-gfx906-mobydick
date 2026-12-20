@@ -41,10 +41,10 @@ def verify_device(vllm_config: "VllmConfig | None" = None) -> None:
 
     if vllm_config.model_config is None:
         return
-    from vllm.models.mistral.common.layer_pattern import get_ml5_layer_specs
+    from vllm.models.mistral.common.layer_pattern import get_mistral5_layer_specs
 
     config = vllm_config.model_config.hf_text_config
-    for spec in get_ml5_layer_specs(config):
+    for spec in get_mistral5_layer_specs(config):
         if not spec.is_linear_attention and not spec.use_sparse:
             raise NotImplementedError(
                 f"Mistral Large 5 on ROCm does not support dense/off attention "

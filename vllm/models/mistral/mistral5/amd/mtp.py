@@ -35,8 +35,8 @@ from vllm.model_executor.models.utils import (
 )
 from vllm.models.mistral.mistral5.amd.mlp import ClampedReLU2FeedForward
 from vllm.models.mistral.mistral5.amd.model import (
-    _map_ml5_layer_subname,
-    prepare_ml5_weights,
+    _map_mistral5_layer_subname,
+    prepare_mistral5_weights,
 )
 from vllm.models.mistral.mistral5.amd.moe import MistralLatentMoE
 from vllm.models.mistral.mistral5.amd.sparse_mqa import (
@@ -47,7 +47,7 @@ from vllm.platforms import current_platform
 _MTP_LAYER_WEIGHT = re.compile(r"^mtp_layers\.(\d+)\.(.+)$")
 
 
-def map_ml5_mtp_weight_name(
+def map_mistral5_mtp_weight_name(
     raw_name: str,
     layer_offset: int,
     *,
@@ -73,7 +73,7 @@ def map_ml5_mtp_weight_name(
     if match is None:
         return None
     layer_idx = layer_offset + int(match.group(1))
-    subname = _map_ml5_layer_subname(match.group(2))
+    subname = _map_mistral5_layer_subname(match.group(2))
     return f"model.layers.{layer_idx}.{subname}"
 
 
@@ -417,11 +417,11 @@ class Mistral5MTP(nn.Module, SupportsMultiModalEmbeddings):
             (name, w) for name, w in weights if self.is_checkpoint_tensor_used(name)
         )
         latent_shortcut = bool(getattr(self.config, "latent_moe_shortcut", False))
-        prepared = prepare_ml5_weights(
+        prepared = prepare_mistral5_weights(
             self,
             self.packed_modules_mapping,
             mtp_weights,
-            lambda raw_name: map_ml5_mtp_weight_name(
+            lambda raw_name: map_mistral5_mtp_weight_name(
                 raw_name, self.layer_offset, latent_moe_shortcut=latent_shortcut
             ),
         )

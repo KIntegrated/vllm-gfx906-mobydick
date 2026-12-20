@@ -10,11 +10,11 @@ import pytest
 import torch
 
 from vllm.models.mistral.mistral5.amd import verify_device
-from vllm.models.mistral.mistral5.amd.model import map_ml5_weight_name
+from vllm.models.mistral.mistral5.amd.model import map_mistral5_weight_name
 from vllm.models.mistral.mistral5.amd.mtp import (
     Mistral5MTP,
     _shard_eagle_inputs,
-    map_ml5_mtp_weight_name,
+    map_mistral5_mtp_weight_name,
 )
 from vllm.models.mistral.mistral5.amd.sparse_mqa import (
     MistralSparseMQABackend,
@@ -25,7 +25,7 @@ from vllm.platforms import current_platform
 
 
 @pytest.fixture
-def rocm_ml5_config(monkeypatch):
+def rocm_mistral5_config(monkeypatch):
     monkeypatch.setitem(
         sys.modules, "vllm.platforms.rocm", SimpleNamespace(on_gfx950=lambda: True)
     )
@@ -47,8 +47,8 @@ def rocm_ml5_config(monkeypatch):
     )
 
 
-def test_amd_config_accepts_gdp_full_and_shared_sparse_attention(rocm_ml5_config):
-    verify_device(rocm_ml5_config)
+def test_amd_config_accepts_gdp_full_and_shared_sparse_attention(rocm_mistral5_config):
+    verify_device(rocm_mistral5_config)
 
 
 @pytest.mark.parametrize(
@@ -63,7 +63,7 @@ def test_amd_config_accepts_gdp_full_and_shared_sparse_attention(rocm_ml5_config
     ["Mistral5ForCausalLM", "Mistral5ForConditionalGeneration"],
 )
 def test_amd_config_rejects_unvalidated_parallelism(
-    rocm_ml5_config, monkeypatch, field, message, architecture
+    rocm_mistral5_config, monkeypatch, field, message, architecture
 ):
     from vllm.model_executor.models import config as models_config
 
@@ -75,27 +75,27 @@ def test_amd_config_rejects_unvalidated_parallelism(
         "verify_and_update_config",
         lambda _: None,
     )
-    setattr(rocm_ml5_config.parallel_config, field, 2)
+    setattr(rocm_mistral5_config.parallel_config, field, 2)
     with pytest.raises(NotImplementedError, match=message):
         models_config.MODELS_CONFIG_MAP[architecture].verify_and_update_config(
-            rocm_ml5_config
+            rocm_mistral5_config
         )
 
 
 @pytest.mark.parametrize("connector", ["explicit", "offloading", "hisparse"])
-def test_amd_config_rejects_kv_connectors(rocm_ml5_config, connector):
+def test_amd_config_rejects_kv_connectors(rocm_mistral5_config, connector):
     if connector == "offloading":
-        rocm_ml5_config.cache_config.kv_offloading_size = 1.0
+        rocm_mistral5_config.cache_config.kv_offloading_size = 1.0
     elif connector == "hisparse":
-        rocm_ml5_config.attention_config.hisparse_config = SimpleNamespace(
+        rocm_mistral5_config.attention_config.hisparse_config = SimpleNamespace(
             auto_total_host_mem_gib=1.0
         )
     else:
-        rocm_ml5_config.kv_transfer_config = SimpleNamespace(
+        rocm_mistral5_config.kv_transfer_config = SimpleNamespace(
             is_kv_transfer_instance=True
         )
     with pytest.raises(NotImplementedError, match="KV connectors"):
-        verify_device(rocm_ml5_config)
+        verify_device(rocm_mistral5_config)
 
 
 @pytest.mark.parametrize(
@@ -106,12 +106,12 @@ def test_amd_config_rejects_kv_connectors(rocm_ml5_config, connector):
         {"index_topk_pattern": None, "index_sharing": ["full", "off", "full"]},
     ],
 )
-def test_amd_config_rejects_dense_or_off_attention(rocm_ml5_config, overrides):
-    text_config = rocm_ml5_config.model_config.hf_text_config
+def test_amd_config_rejects_dense_or_off_attention(rocm_mistral5_config, overrides):
+    text_config = rocm_mistral5_config.model_config.hf_text_config
     for field, value in overrides.items():
         setattr(text_config, field, value)
     with pytest.raises(NotImplementedError, match="dense/off attention in layer 1"):
-        verify_device(rocm_ml5_config)
+        verify_device(rocm_mistral5_config)
 
 
 def test_amd_sparse_backend_does_not_advertise_dcp_or_kv_connectors():
@@ -128,12 +128,12 @@ def test_rocm_entry_points_do_not_import_nvidia():
             """
 import sys
 from vllm.model_executor.layers.quantization import get_quantization_config
-from vllm.models.mistral import mistral5 as ml5
+from vllm.models.mistral import mistral5
 from vllm.models.mistral.mistral5.quant_config import Mistral5QuantConfig
 from vllm.platforms import current_platform
 
-for name in ml5.__all__:
-    assert ".amd." in getattr(ml5, name).__module__, name
+for name in mistral5.__all__:
+    assert ".amd." in getattr(mistral5, name).__module__, name
 method = "mistral5"
 current_platform.verify_quantization(method)
 assert get_quantization_config(method) is Mistral5QuantConfig
@@ -149,13 +149,13 @@ def test_amd_checkpoint_weight_mapping():
     trunk_weight = "layers.5.attention.indexer.wq_b.qscale_weight"
     draft_weight = "mtp_layers.0.shortcut_moe_pre_norm.weight"
     assert (
-        map_ml5_weight_name(trunk_weight, [0, 0, 1, 1, 2, 3])
+        map_mistral5_weight_name(trunk_weight, [0, 0, 1, 1, 2, 3])
         == "model.layers.3.self_attn.indexer.wq_b.qscale_weight"
     )
-    assert map_ml5_weight_name(draft_weight, [0]) is None
-    assert map_ml5_mtp_weight_name(trunk_weight, 52, latent_moe_shortcut=True) is None
+    assert map_mistral5_weight_name(draft_weight, [0]) is None
+    assert map_mistral5_mtp_weight_name(trunk_weight, 52, latent_moe_shortcut=True) is None
     assert (
-        map_ml5_mtp_weight_name(draft_weight, 52, latent_moe_shortcut=True)
+        map_mistral5_mtp_weight_name(draft_weight, 52, latent_moe_shortcut=True)
         == "model.layers.52.mlp.shortcut_norm.weight"
     )
 
