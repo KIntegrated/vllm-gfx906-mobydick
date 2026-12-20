@@ -184,12 +184,27 @@ Working record: [`MERGE-0.36.0-review.md`](MERGE-0.36.0-review.md). Merged on
 dense PPL 14.3942, TP=2 + MTP k=3 smoke PASS at **69.15 tok/s** = 1.70x over plain,
 canonical client, 0.04 % order effect).
 
-### V36-1 — land the four model patches on the 0.36 branch · [#99](../../issues/99)
+### V36-1 — land the four model patches on the 0.36 branch · [#99](../../issues/99) — **DONE 2026-12-20**
 
-`#75326` (Mistral 5 base) applies **cleanly** on this branch; `#75400`, `#75716`,
-`#75856` follow. No `create_conv_temporal_state_spec` shim is needed here — 0.36
-already ships `MultiComponentSpec`. Also worth asking upstream to cherry-pick
-`#75326` into `releases/v0.36.0`, as they did for Mistral Large 4 (`fa87f894e9`).
+All four applied and validated on `gfx906/v0.36.0` (`a23aa2c26b` base, `993eb97f2f`,
+`4ff600ccb1`, `ece9c17777`). No `create_conv_temporal_state_spec` shim is needed here —
+0.36 already ships `MultiComponentSpec`. **Result: the package imports 28/29 modules**
+(the miss is the CUDA-only CuTeDSL all-reduce) and `tests/models/mistral` collects
+**244 tests, 0 errors**. Three lessons, all recorded in the commits:
+
+- `git apply -3` **cannot perform a rename whose source is only staged, not committed** —
+  it created the new paths and left all 12 old ones behind. #75326+#75400 were therefore
+  committed first to give #75716 a pre-image.
+- #75716 predates #75400, so it renames only what it knows: the 12 `amd/` modules stayed
+  in `mistral_large5/`. Moved and renamed in one pass.
+- The rename has a **third namespace family**, `ml5` (`get_ml5_layer_specs` →
+  `get_mistral5_layer_specs`), which a `mistral_large5`/`MistralLarge5` rewrite misses — it
+  cost 3 test-collection errors and 5 module-import failures before the import sweep found
+  it. An import sweep of the new package is the cheap gate for this class of port.
+
+Still worth asking upstream to cherry-pick `#75326` into `releases/v0.36.0`, as they did
+for Mistral Large 4 (`fa87f894e9`). Runtime validation (first light on a real checkpoint)
+stays open under #99.
 
 ### V36-2 — settle the GPTQ/Exllama carve-out as a permanent decision · [#97](../../issues/97)
 
