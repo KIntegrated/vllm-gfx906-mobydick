@@ -8,7 +8,16 @@
 #
 #   _serve_tp2_gfx906.sh start <tag> <snap> <served-name> <max-len> <tool> <reason>
 #   _serve_tp2_gfx906.sh wait <tag>                 # /health poll, ~25 min
+#   _serve_tp2_gfx906.sh client <tag> <served-name> [prompt-file] [reps] [max-tokens]
 #   _serve_tp2_gfx906.sh stop <tag>                 # SIGTERM + VRAM release
+#
+# Measure with `client`, never with a hand-rolled SSE reader. One streaming
+# delta is one engine STEP, not one token: under spec decode it carries the
+# k accepted tokens concatenated, so a delta counter undercounts t/s by exactly
+# the acceptance length (measured TP=2 dense-27B MTP k=3: 20.8 "t/s" counted
+# from deltas vs 61.96 tok/s from usage.completion_tokens - a 2.9x error that
+# looked like a merge regression). `_bench_chat_serve.py` takes the count from
+# `usage.completion_tokens`.
 #
 # Flags (the 2026-08-29 long-context recipe): TP=2, float16,
 # max-num-seqs 4, max-num-batched-tokens 4096, trimmed capture [1,2,3,4],
@@ -43,6 +52,13 @@ start)
       --generation-config auto \
       > "/local/tmp/lcbench_${tag}_server.log" 2>&1 < /dev/null &
   echo "launched $tag (pid $!) -> /local/tmp/lcbench_${tag}_server.log"
+  ;;
+client)
+  tag="$2"; name="$3"; prompt="${4:-/local/tmp/ab_prompt.txt}"
+  reps="${5:-2}"; maxtok="${6:-256}"
+  exec .venv/bin/python docs/gfx906/_bench_chat_serve.py \
+    --url http://127.0.0.1:8000 --model "$name" --prompt-file "$prompt" \
+    --reps "$reps" --max-tokens "$maxtok" --tag "$tag"
   ;;
 wait)
   tag="$2"

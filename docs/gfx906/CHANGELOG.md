@@ -8,6 +8,51 @@ the date an investigation began. Since 2026-09-27 open work is tracked as
 GitHub issues on `KIntegrated/vllm-gfx906-mobydick`; `ROADMAP.md` is the ordered
 index, and closing an item means recording it here and deleting its roadmap line.
 
+## 2026-12-20 (v0.36.0rc1 merge resolved; and a "2x-slow MTP" alarm that was the client's fault)
+
+- **v0.36.0rc1 merge is resolved and gated** on `gfx906/v0.36.0` (`850cfdf489`, merged
+  `89a179d974` = the `releases/v0.36.0` tip = the `v0.36.0rc1` tag; **98 conflicts**, 92
+  `UU` + 6 modify/delete). Full per-file record: `MERGE-0.36.0-review.md`. Gates:
+  `post-merge-sweep.sh` **PASS 8/8**; C++/HIP build **rc=0**; `import vllm` →
+  `0.36.0rc2.dev1021+g850cfdf48`; **dense PPL 14.3942** (matches the recorded baseline
+  exactly); **MoE PPL 15.9183** vs recorded 15.9555 (0.23 % low, marginally outside the
+  15.94–16.02 band — the #95 family); unit suites green except QSA; **TP=2 + MTP k=3
+  smoke PASS**.
+- **The 0.36 line deletes the GPTQ/Exllama 4-bit path the fork's dense AWQ is built on**
+  (upstream #73517, `5d8fb5b037`, 28 files, +64/−2451). Carried as a **permanent
+  keep-ours carve-out**, including **four headers the merge deleted with no conflict
+  marker** (`compat.cuh`, `matrix_view.cuh`, `qdq_2.cuh`, `qdq_3.cuh`). Validated
+  end-to-end, not just compiling: the dense PPL run selects `ExllamaLinearKernel` for
+  **236 linear layers** and reproduces 14.3942 exactly. Exllama stays ROCm-only; CUDA
+  follows upstream. Issue **#97** — the third upstream removal/absorption the fork has
+  had to absorb (after GDN zero-fill and `--offload-compress`).
+- **A "spec-decode regression" chased through a host reboot was a client bug.** A
+  hand-rolled streaming client counted **SSE deltas as tokens** and read MTP k=3 at
+  **20.8 "t/s"** against a plain arm at 40.6 — the documented slow-spec/fast-plain
+  degraded-host signature, and it survived a reboot with deterministic output, so it was
+  written up as merge-induced. One delta is one engine **step**:
+  `v1/engine/output_processor.py` DELTA mode concatenates every accepted token of the
+  step, so a delta counter reports ≈ `tok/s ÷ acceptance_len` (observed 2.943, the
+  measured acceptance length). The tell was already on screen: both arms produced
+  **byte-identical output digests** while reporting 87 vs 256 "tokens". Re-measured from
+  `usage.completion_tokens`, matched pair on one boot: **MTP k=3 = 61.96 tok/s**
+  (2.943 tok/chunk) vs **plain = 40.60 tok/s** (1.000) = **1.526×**, against the recorded
+  healthy 1.503×. No code was at fault. Fixes: the TP=2 recipe gained a `client`
+  subcommand calling the canonical usage-based client
+  (`docs/gfx906/_bench_chat_serve.py`), and the trap is recorded in
+  `mi50-serving-benchmarking` §1.2 and the top-level `AGENTS.md` hygiene list. The repo
+  **already had the rule** — the scratch client in `/local/tmp` ignored it.
+- **QSA suite repaired** (`bc91557734`): 30 failed → **4 failed / 155 passed**. The 24
+  bulk failures were one renamed helper (`_qsa_mqa_paged_reference_upstream`) with
+  upstream's callers left on the name; two more were `__new__`-built `QSAIndexer` stubs
+  missing attributes the merged code reads. The remaining 4 are **not** merge fallout: 3
+  are proven pre-existing (a bf16 per-row `inf` reproducing on **main's** `ops/qsa.py`
+  with byte-identical kernels), and 1 is a policy call — the portable-vs-aiter top-k on
+  ROCm, issue **#98**.
+- **Merge tooling hardened**: `resolve_conflict.py` gained `ours`/`theirs` (assert a
+  side, don't just take it); `post-merge-sweep.sh` gained **check 7** — "no conflicted
+  content was staged", which is what `git add <dir>` mid-merge silently does.
+
 ## 2026-12-20 (v0.35.0 merge resolved, PPL- and TP=2-validated; `syv9phase` plugin removed)
 
 - **v0.35.0 merge is resolved and gated** on `gfx906/v0.35.0` (`880d6d3d9c`, merged

@@ -30,7 +30,18 @@ tps = r.usage.completion_tokens / dt             # hmm
    "this build is 3x slow" that survived four server reboots and a canary run.
    Take the token count from `usage.completion_tokens`
    (`stream_options={"include_usage": True}`); use the chunk arrival time only
-   for the clock.
+   for the clock. **Under spec decode the undercount factor is exactly the
+   acceptance length** — one delta is one engine *step*
+   (`v1/engine/output_processor.py`, DELTA mode concatenates every accepted
+   token of the step), so a delta counter reports ≈ `tok/s ÷ acceptance_len`.
+   Measured 2026-12-20 on the 0.36 merge, TP=2 dense-27B MTP k=3: **20.8 "t/s"
+   counted from deltas vs 61.96 tok/s from `usage`** (2.943 tok/chunk) — filed
+   as an MTP merge regression and chased through a host reboot before the
+   counting was checked; the healthy 1.53x over the plain arm was there all
+   along. The plain arm reads the same either way (`tok/chunk = 1.000`), which
+   is the tell that the two arms are being counted differently. Use the repo
+   client, never a hand-rolled reader: `docs/gfx906/_bench_chat_serve.py`, or
+   `_serve_tp2_gfx906.sh client <tag> <served-name>`.
 3. **Reasoning vs content.** A thinking model streams `reasoning` first; a
    counter that only looks at `delta.content` sees zero tokens and silently
    reports the *whole* wall time as "decode".

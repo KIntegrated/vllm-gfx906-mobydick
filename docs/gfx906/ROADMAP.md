@@ -173,6 +173,41 @@ that merge. A different model at TP=4 is an acceptable stand-in for the infrastr
 check. TP=2 is green on the merged line (dense 27B AWQ: TTFT 0.22-0.26 s, 38.05 t/s
 decode, coherent; `MERGE-0.35.0-review.md`).
 
+## Next — 0.36-post (v0.36.0rc1 merge follow-ups)
+
+Working record: [`MERGE-0.36.0-review.md`](MERGE-0.36.0-review.md). Merged on
+`gfx906/v0.36.0` (`850cfdf489`, 98 conflicts); gates green (sweep 8/8, build rc=0,
+dense PPL 14.3942, TP=2 + MTP k=3 smoke PASS at **61.96 tok/s**, 1.526x over plain).
+
+### V36-1 — land the four model patches on the 0.36 branch · [#99](../../issues/99)
+
+`#75326` (Mistral 5 base) applies **cleanly** on this branch; `#75400`, `#75716`,
+`#75856` follow. No `create_conv_temporal_state_spec` shim is needed here — 0.36
+already ships `MultiComponentSpec`. Also worth asking upstream to cherry-pick
+`#75326` into `releases/v0.36.0`, as they did for Mistral Large 4 (`fa87f894e9`).
+
+### V36-2 — settle the GPTQ/Exllama carve-out as a permanent decision · [#97](../../issues/97)
+
+Upstream #73517 deleted the stack the fork's dense AWQ path uses; it is carried
+keep-ours, with four headers restored that vanished **without a conflict marker**.
+Make the workaround list discoverable so the next merge cannot drop it silently.
+
+### V36-3 — decide the QSA top-k policy on ROCm (`portable` vs aiter) · [#98](../../issues/98)
+
+The last of the 4 remaining QSA failures, and a policy difference rather than merge
+fallout: the fork deliberately pins the portable top-k on gfx906, upstream's merged
+selection prefers aiter. An `on_gfx906()` guard satisfies both.
+
+### V36-4 — merge the 0.36 **stable** increment, then promote to `main`
+
+`v0.36.0` will land as commits on `releases/v0.36.0` on top of the rc tip (0.35.0
+gained 2 post-tag pins; 0.34.0rc1 → 0.34.0 was 19 commits). Merge that increment,
+re-gate, then fast-forward `main` and tag `gfx906/v0.36.0-final`.
+
+Still open from the 0.35 train: **V35-3** TP=4 bring-up (#15) and **V35-4**
+re-baselining the perf bands (#95) — the corrected TP=2 MTP/plain pair above is the
+first entry, measured with the canonical client.
+
 ## Next — downstream port-back (`DodoidOfficial/project-906`)
 
 Recon: [`RECON-project-906.md`](RECON-project-906.md). Their fork is based on one of
