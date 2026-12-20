@@ -181,7 +181,8 @@ decode, coherent; `MERGE-0.35.0-review.md`).
 
 Working record: [`MERGE-0.36.0-review.md`](MERGE-0.36.0-review.md). Merged on
 `gfx906/v0.36.0` (`850cfdf489`, 98 conflicts); gates green (sweep 8/8, build rc=0,
-dense PPL 14.3942, TP=2 + MTP k=3 smoke PASS at **61.96 tok/s**, 1.526x over plain).
+dense PPL 14.3942, TP=2 + MTP k=3 smoke PASS at **69.15 tok/s** = 1.70x over plain,
+canonical client, 0.04 % order effect).
 
 ### V36-1 — land the four model patches on the 0.36 branch · [#99](../../issues/99)
 

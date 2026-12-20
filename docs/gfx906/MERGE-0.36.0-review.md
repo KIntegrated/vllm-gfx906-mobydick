@@ -189,18 +189,22 @@ measured acceptance length. The tell was in hand: the two arms produced
 impossible for the same text unless the counts are of different things.
 
 **The real numbers.** First from an ad-hoc usage-based client (thinking off,
-greedy), then re-run through the **canonical repo client**
-(`docs/gfx906/_bench_chat_serve.py`) as an interleaved MTP → plain → MTP trio on
-one boot:
+greedy), then as an interleaved MTP → plain → MTP trio through the **canonical
+repo client** (`docs/gfx906/_bench_chat_serve.py`) on one boot:
 
 | measurement | MTP k=3 | plain | ratio |
 |---|---|---|---|
 | ad-hoc, `usage.completion_tokens` | 61.96 tok/s (2.943 tok/chunk) | 40.60 | 1.526× |
-| **canonical client** (mean of 2 reps) | **69.16 tok/s** | **40.75** | **1.70×** |
+| **canonical client** (mean of 2 reps) | **69.15 tok/s** | **40.75** | **1.70×** |
 
-Both arms of the canonical run reported `prompt_sha1=1a381a359c91` and the **same**
-`out_sha1=41b7f6cfae46` — spec decode returns exactly the plain output. Against
-the recorded healthy 1.503× the spec path is fine, and ahead. No code was at fault.
+The repeat arm controls for order: mtp1 **69.16** vs mtp2 **69.13** tok/s
+(0.04 % apart), acceptance length **3.71** against the recorded 3.63. Every arm
+in the trio — both spec arms *and* the plain arm — reported
+`prompt_sha1=1a381a359c91` and the **same** `out_sha1=41b7f6cfae46`: spec decode
+returns exactly the plain output, token for token.
+
+Against the recorded healthy 1.503× the spec path is fine, and ahead. No code was
+at fault.
 
 The ratio is workload-dependent (1.53× greedy/thinking-off vs 1.70× through the
 chat template with `ignore_eos`), so a band must be quoted with its client and

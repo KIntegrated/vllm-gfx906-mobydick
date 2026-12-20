@@ -36,8 +36,11 @@ index, and closing an item means recording it here and deleting its roadmap line
   measured acceptance length). The tell was already on screen: both arms produced
   **byte-identical output digests** while reporting 87 vs 256 "tokens". Re-measured from
   `usage.completion_tokens`, matched pair on one boot: **MTP k=3 = 61.96 tok/s**
-  (2.943 tok/chunk) vs **plain = 40.60 tok/s** (1.000) = **1.526×**, against the recorded
-  healthy 1.503×. No code was at fault. Fixes: the TP=2 recipe gained a `client`
+  (2.943 tok/chunk) vs **plain = 40.60 tok/s** (1.000) = **1.526×**; through the canonical
+  repo client (`_bench_chat_serve.py`), as an interleaved MTP → plain → MTP trio,
+  **MTP 69.15 tok/s vs plain 40.75 = 1.70×** with a **0.04 %** order effect, acceptance
+  3.71 (recorded 3.63), and every arm byte-identical (`out_sha1` equal). Against the
+  recorded healthy 1.503× the spec path is fine, and ahead. No code was at fault. Fixes: the TP=2 recipe gained a `client`
   subcommand calling the canonical usage-based client
   (`docs/gfx906/_bench_chat_serve.py`), and the trap is recorded in
   `mi50-serving-benchmarking` §1.2 and the top-level `AGENTS.md` hygiene list. The repo
