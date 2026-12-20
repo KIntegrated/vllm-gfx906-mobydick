@@ -208,6 +208,9 @@ class Gfx906WNA16Experts(FusedMoEExpertsModular):
         # columns; apply_moe_activation handles the non-gated activation),
         # verified against the reference in test_gfx906_moe_gemm.py
         # (Nemotron-3.5-Lightning shapes, group-64).
+        # CLAMPED_RELU2_NO_MUL: the same non-gated shape with a tanh clamp,
+        # used by Mistral 5 routed experts (apply_moe_activation takes the
+        # limit from moe_config.activation_clamped_relu2_limit).
         return activation in [
             MoEActivation.SILU,
             MoEActivation.GELU,
@@ -215,6 +218,7 @@ class Gfx906WNA16Experts(FusedMoEExpertsModular):
             MoEActivation.SWIGLUOAI,
             MoEActivation.SWIGLUSTEP,
             MoEActivation.RELU2_NO_MUL,
+            MoEActivation.CLAMPED_RELU2_NO_MUL,
         ]
 
     @staticmethod

@@ -320,3 +320,58 @@ those weights as BF16 anyway, so nothing needs converting.
   do it on this box rather than rent cloud for a calibrated conversion first.
 - Effort: roughly the size of the 146-line AMD sibling plus a branch — **days**, not
   weeks, with the numeric risk being the thing to measure rather than the code volume.
+
+
+# MXFP4 -> W4A16 on gfx906 is mostly already built (2026-12-20)
+
+Following the wiring above turned up a **first-class online-requantization framework**
+that does nearly all of it already:
+
+- `vllm/model_executor/layers/quantization/online/` — `int4.py`, `mxfp4.py`,
+  `moe_base.py`, `requantization.py`. `OnlineMoEMethodBase` loads the *source* weights on
+  meta (`create_requantization_source_weights`), dequantizes them, and quantizes to the
+  target one group of experts at a time (`iter_weights_for_quantization`), so peak memory
+  is the quantized model plus one layer. `skip_checkpoint_backend_selection()` is applied
+  to the source, which is exactly the "don't select an MXFP4 kernel" problem.
+- Requested purely by config: `QuantizationConfigArgs` (`{linear, moe, ignore, targets}`),
+  string names from `QUANT_KEY_NAMES`, composed onto the checkpoint config
+  (`weight_utils.maybe_compose_online_quantization`) and consulted ahead of weight loading
+  (`base_config.py:338`, `fused_moe/utils.py:123`).
+- `_ONLINE_MOE_METHODS[kInt4Static32] = Int4PerGroup32OnlineMoEMethod` — "symmetric int4
+  weight-only MoE, one scale per 32 input channels, on the WNA16 MoE oracle".
+
+## Measured selection on this box (no weights needed)
+
+With the Mistral 5 expert shape (`hidden 768 -> intermediate 4096`, 512 experts,
+`CLAMPED_RELU2_NO_MUL`, clamp 16.0):
+
+| config key | oracle result | experts |
+| ---------- | ------------- | ------- |
+| `int4_per_group_32` | `WNA16MoEBackend.EMULATION` | `Int4EmulationTritonExperts` (Triton fallback) |
+| `int4_per_group_32_asym` | **`WNA16MoEBackend.GFX906_HIP`** | **`Gfx906WNA16Experts`** |
+
+`_get_priority_backends()` already puts `GFX906_HIP` **first**; the only thing that
+rejects it for the symmetric key is `_backend_incompatibility_reason`:
+`"zero points are required (AWQ-style checkpoints)"`. The asym key satisfies it, and
+`Gfx906WNA16Experts._supports_quant_scheme` already lists the `...32Asym` key.
+
+## What is left, precisely
+
+1. **A `kInt4Static32Asym` online MoE method.** `_ONLINE_MOE_METHODS` has only the
+   symmetric `kInt4Static32`; the asym *helper* already exists
+   (`quantize_uint4_per_group_asym`, `online/int4.py:65`, plus a stacked-experts variant at
+   :148). So this is a class mirroring `Int4PerGroup32OnlineMoEMethod` that quantizes with a
+   zero point and calls `select_wna16_moe_backend(..., may_have_zp=True)`, plus one registry
+   line. ~80 lines.
+2. **Done:** `Gfx906WNA16Experts._supports_activation` now accepts
+   `CLAMPED_RELU2_NO_MUL` — the kernel is activation-agnostic (`apply_moe_activation`
+   handles it, taking the limit from `moe_config.activation_clamped_relu2_limit`, and
+   `is_gated` is False so N is not halved).
+3. Then the config is
+   `{"moe": {"weight": "int4_per_group_32_asym", "activation": null}}`, with the linear half
+   left unquantized (the file stores those weights as BF16 anyway).
+
+**Useful negative result:** the *symmetric* key does not fail — it silently selects the
+Triton emulation backend. That means the model can be brought up **today** on this box via
+`{"moe": {"weight": "int4_per_group_32", "activation": null}}`, running the slow fallback,
+which makes a correctness/AQ first-light possible before any new code lands.
