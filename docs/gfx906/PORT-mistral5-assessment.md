@@ -91,3 +91,57 @@ worth doing on whichever base, but it must not be confused with the port itself.
    serving number.
 4. If 0.36 trunk features are wanted *beyond* this model later, revisit the rc merge
    then — the port does not foreclose it, whereas the merge would.
+
+
+# Addendum — is `urakozz/...-W4A16-g64-AutoRound` a good base for the port? (2026-12-20)
+
+**Short answer: no, not on its own — but it is a useful half, and it names the missing
+piece precisely.** It is a *partial* requant served with a recipe, not a gfx906-ready
+checkpoint.
+
+What the repository actually contains (native Mistral format — `params.json` +
+`tekken.json`, **no `config.json`**):
+
+| | |
+| -- | -- |
+| size | 60.4 GB, 5 shards, 61 309 tensors |
+| `quantization_config` | `quant_method: auto-round`, `bits 4`, `group_size 64`, `sym`, `packing_format: auto_round:auto_gptq` |
+| **INT4-format tensors** | **672 of 61 309 = 1.10 %** (`.qweight`/`.qzeros`/`.scales` × the 224 GDN linears) |
+| everything else | `.weight` + `.weight_scale` — the **512 MoE experts remain MXFP4**, the DSA indexer stays FP8 (`fp8_indexer: true`, `quantize_indexer_q_projection: true`) |
+| `params.json` still declares | `qformat_weight: fp8_e4m3` (BLOCK, ue8m0 scales) + `converted.PackMxfp4RoutedExperts: true` |
+| MTP | present, `depth: 3`, `is_moe: true` (matches the fork's MTP k=3 default) |
+
+The README says it plainly: **224 linears = 32 gated-delta blocks × 7 projections** are
+quantised, and "the release's other FP8 and MXFP4 linears" are run as-is.
+
+Why that is the wrong half for this box: the gated-delta linears are the part gfx906
+*can* already do — and the 95B bulk (the MXFP4 experts) plus the FP8 indexer are exactly
+what it cannot. The checkpoint also does not reduce the port's code needs: native format
+still means the mistral5 model code **plus `mistral_common` 2.0**.
+
+Checked the neighbours too: there is **no AWQ** NemoChonk, and the only other INT4-tagged
+repo (`akumaburn/...-LiberShift-W4A16-INT4`) has **0 %** INT4-format tensors (experts are
+`.weight` + `.weight_scale`, same MXFP4 native metadata, and no `quantization_config`).
+GGUF/EXL3/MLX variants are irrelevant to vLLM-on-gfx906.
+
+### When it *becomes* a good base
+
+If the fork accepts the MXFP4-expert work, this checkpoint is a reasonable starting
+point: it already gives (a) a working INT4/GPTQ-format path for 224 of the linears on the
+same packing the fork's `auto_gptq` + WNA16 kernels use, and (b) a published recipe
+(`nemochonk_gdn_recipe.json`, Hadamard rotations) to extend. Note `expert_hidden_dim =
+4096`, so g64 sharding divides cleanly for TP — unlike the Nemotron g64 case that needed
+`--enable-expert-parallel`.
+
+The two real options for the experts:
+
+1. **Re-quantise the experts to W4A16** (AutoRound/GPTQ g64) — a 95B job (400 iters × 960
+   samples on ~60 GB of weights); feasible on 4× MI50 in principle, but a project of its
+   own, and AutoRound support on ROCm has to be established first.
+2. **Emulate MXFP4→fp16/W4A16 on the fly** with a gfx906 MoE kernel — the fork's own
+   specialty; `rocm_triton_mxfp4_moe` (open #75880) is the CDNA analogue of exactly this,
+   and would be the thing to port/adapt. The indexer then also needs an fp16/dequantised
+   path (`cache_layout="NORMAL"`, per #75856).
+
+Either way the port of the *model code* (the three PRs) is unchanged and still the cheap
+first step; this checkpoint only changes what the weights do once they load.
