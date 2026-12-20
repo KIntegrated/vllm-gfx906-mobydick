@@ -132,8 +132,10 @@ carries real work to port first: MRV1's `gfx906_step_timer` hooks (MRV2 already 
 through `draft_tokens_handler`), and `llm_base_proposer.py`'s `Gfx906FAMetadata`
 registration in the multi-step drafting allowlist plus its optional-`aiter` import
 hardening — currently *inert*, since that file no longer imports at all. MRV1 is now
-imported by nothing, so it no longer blocks boots; delete the dead debug probe
-`benchmarks/kernels/gfx906/batchdesc_probe.py` with it. Details: the #93 comment and
+imported by nothing, so it no longer blocks boots. The dead MRV1 debug probe
+`benchmarks/kernels/gfx906/batchdesc_probe.py` (it spies on
+`_determine_batch_execution_and_padding`, which exists only on MRV1) was removed
+2026-12-20. Details: the #93 comment and
 `MERGE-0.35.0-review.md`.
 
 ### V35-2 — re-inspect the low-batch (`n <= 16`) ROCm GEMM routing · [#94](../../issues/94)
