@@ -1174,3 +1174,47 @@ carves out `m == 5120` on measured grounds ("torch/hipBLAS is faster than this T
 skinny GEMM"). Filed **#94** (issue), `TODO(#94)` at the branch, ROADMAP **V35-2** —
 re-measure the real low-batch shapes on gfx906 and a non-906 target, then keep,
 restrict, or generalise.
+
+
+# Perf bands on the merged line: at parity with main, and the records do not reproduce
+
+Asked to confirm that prefill and decode land in the known bands - and, when they did
+not, to find the cause. Short version: **the merged line is at parity with `main`, and
+neither line reproduces the October records**, so nothing here is a merge regression.
+Filed as **#95** (re-baseline the bands; they are currently a trap for exactly this
+kind of check).
+
+Measured 2026-12-20, in-process, GPU DPM pinned (`gfx906-perf on`, mclk 1000 verified),
+12 logical CPUs, same harness and env on both branches:
+
+| metric | main (0.33) | merged (0.35) | recorded band | verdict |
+| ------ | ----------- | ------------- | ------------- | ------- |
+| dense prefill, 16 384 tok | **237.0** t/s | **233.8** t/s | 277.7 (`DEVLOG-kv-formats.md` P32-10) | parity; record not reproducible |
+| dense decode | - | 25.0-25.3 t/s | 25.14-25.60 | in band |
+| MoE decode, nreqs=1 | **56.6-57.9** t/s | **58.2-58.8** t/s | 65.9-67.0 | parity (merged marginally ahead) |
+
+Each suspected cause was tested with one run and one changed variable:
+
+| suspect | arm | result |
+| ------- | --- | ------ |
+| block size (issue #82) | `BENCH_BLOCK_SIZE=16` | 230.8-231.0 t/s - **identical**, #82's hypothesis refuted |
+| chunking | `max_num_batched_tokens=16384` (one chunk vs two) | 233.8 t/s, +1 % |
+| CPU governor | `schedutil` @2.6 GHz -> `performance` @3.45 GHz | 58.2-58.8 vs 58.7 t/s - nothing |
+| CPU cores | `taskset -c 0-5` (6 of 12) | 59.4 t/s - *faster*, so not host-bound |
+| the merge | `main` (0.33), same harness | same or slower: prefill 237.0, MoE 57.9 |
+
+Method notes worth keeping:
+
+- `_bench_gfx906.py`'s recorded MoE band is a **`BENCH_NREQS=32`** figure (the harness
+  defaults to 1). At `nreqs=32` the 2048-token prompts OOM this card at util 0.95, so
+  state the request count with any MoE number.
+- `_bench_longctx.py` **hardcodes `max_num_seqs=1`** - its `BENCH_MAX_SEQS` is read but
+  never passed - so it cannot produce a 4-seq dense decode figure. It now also accepts
+  `BENCH_BLOCK_SIZE` (added for the #82 arm).
+- The October numbers were taken on a box that `running.md:103` records as having
+  **16 cores**; `nproc` is 12 now (i7-6850K, 6c/12t), RAM 15.8 GB. Host config belongs
+  next to every band.
+- Process hygiene: `pkill -f bench_moe_main[.]sh` killed *my own shell* because the
+  launch line in the same command contained the same path (the repo warns about this).
+  Kill by PID. I also switched branches while a bench was mid-flight once and had to
+  redo the run - do the A/B arm on its branch, wait for `rc=0`, then switch.

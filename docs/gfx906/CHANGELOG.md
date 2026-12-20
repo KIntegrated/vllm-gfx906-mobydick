@@ -52,6 +52,15 @@ index, and closing an item means recording it here and deleting its roadmap line
   carries a real fork patch to port before upstream's deletion can be accepted; and
   the TP=4 verification (Flash-Next TP=4 is explicitly deferred — the intended model
   needs a base beyond 0.35.0, so TP=4 waits until after that merge).
+- **Perf bands: the merged line is at parity with `main`; the recorded bands no longer
+  reproduce on either**, filed as **#95**. Dense-27B prefill 16 384 tok: main 237.0 vs
+  merged 233.8 t/s (recorded 277.7); MoE-35B decode (`nreqs=1`): main 56.6-57.9 vs
+  merged 58.2-58.8 t/s (recorded 65.9-67.0); dense decode in band at 25.0-25.3. Ruled
+  out one variable per run: block size (`BENCH_BLOCK_SIZE=16` identical - refutes #82's
+  hypothesis for this gap), chunking (`max_num_batched_tokens=16384`: +1 %), CPU
+  governor (`schedutil`→`performance`: nil), CPU cores (6 of 12 cores: *faster*, so not
+  host-bound). The box has fewer cores than the October records assume (12 vs the
+  16 named in `running.md`), so the bands need re-baselining with their host config.
 - **One upstream test adapted to a fork contract, tracked as #94.**
   `test_rocm_unquantized_gemm_gfx1x_n_gt_5_falls_back` asserts `n > 5` falls back to
   `torch.nn.functional.linear`; the fork's `n <= 16` arm routes low batch to

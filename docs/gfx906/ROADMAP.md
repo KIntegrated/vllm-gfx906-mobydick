@@ -145,6 +145,15 @@ hipBLAS), so re-measure the real low-batch shapes on gfx906 *and* a non-906 targ
 before keeping, restricting to gfx906, or generalising. Surfaced by the v0.35.0 merge
 failing upstream's test.
 
+### V35-4 — re-baseline the perf bands on the current box · [#95](../../issues/95)
+
+The recorded dense-prefill (277.7 t/s) and MoE-decode (65.9-67.0) bands do not reproduce
+on `main` *or* the merged line any more - both are 12-16 % under - so they are currently
+a trap for merge-vs-record comparisons. Re-measure and record the host config next to
+each number (logical CPUs, RAM, CPU governor, DPM/mclk state, request count), and
+annotate the `~278 tok/s everywhere` line in the docs. Merge-vs-merge on the same boot
+stays valid meanwhile.
+
 ### V35-3 — TP=4 serving bring-up on the merged line · [#15](../../issues/15)
 
 Post-merge TP=4 verification is deliberately deferred: Flash-Next TP=4 is fragile on
