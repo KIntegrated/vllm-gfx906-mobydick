@@ -176,6 +176,7 @@ def _make_attn(*, use_fused: bool) -> SimpleNamespace:
     return SimpleNamespace(
         use_fused_qsa_prepare=use_fused,
         kv_cache=torch.zeros(1, 2, 16, 8),
+        kv_cache_dtype="bf16",
         q_norm=GemmaRMSNorm(4, eps=1e-6),
         k_norm=GemmaRMSNorm(4, eps=1e-6),
         _k_scale_float=1.0,
@@ -197,6 +198,7 @@ def _make_indexer(*, use_fused: bool, num_tokens: int = 2) -> QSAIndexer:
     indexer.index_head_dim = head_dim
     indexer.compress_ratio = 2
     indexer.use_fused_pre_indexer = use_fused
+    indexer.indexer_dtype = torch.bfloat16
     indexer.skip_topk = True
     indexer.index_qk_proj = lambda hidden_states: (
         torch.zeros(hidden_states.shape[0], (heads + 1) * head_dim),
@@ -940,7 +942,7 @@ def test_qsa_mqa_paged_matches_reference(
     # Logits at or past visible_blocks are undefined.
     columns = torch.arange(logits.shape[1], device="cuda")
     logits = logits.masked_fill(columns >= expected_visible[:, None], -torch.inf)
-    expected = _qsa_mqa_paged_reference(
+    expected = _qsa_mqa_paged_reference_upstream(
         q, k_cache, page_table, token_to_req, expected_visible
     )
     torch.testing.assert_close(logits, expected, rtol=1e-4, atol=1e-5)
@@ -1034,7 +1036,7 @@ def test_qsa_flydsl_layout_scores_match_reference(
     torch.testing.assert_close(visible_blocks, expected_visible, rtol=0, atol=0)
     columns = torch.arange(logits.shape[1], device="cuda")
     logits = logits.masked_fill(columns >= expected_visible[:, None], -torch.inf)
-    expected = _qsa_mqa_paged_reference(
+    expected = _qsa_mqa_paged_reference_upstream(
         q, k_cache, reference_table, token_to_req, expected_visible
     )[:, : logits.shape[1]]
     torch.testing.assert_close(logits, expected, rtol=1e-4, atol=1e-5)
