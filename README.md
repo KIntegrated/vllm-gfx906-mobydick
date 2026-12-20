@@ -122,6 +122,19 @@ See [`docs/gfx906/`](docs/gfx906/) for the full optimization record.
   silently missed (`docs/gfx906/CAT1-corpus-build.md`). Still **not enabled by default**
   (per-workload list).
 
+- **gfx906 pull-model custom all-reduce** (`csrc/custom_all_reduce.{cu,cuh}`,
+  `csrc/custom_collective_common.cuh`, `vllm/distributed/device_communicators/custom_all_reduce.py`;
+  **default OFF**, `VLLM_GFX906_CUSTOM_AR=1`): ported from
+  [**DodoidOfficial/project-906**](https://github.com/DodoidOfficial/project-906) (Apache-2.0). A
+  *pull* all-reduce that never stores into a peer, so it is the one custom kernel that is correct on a
+  non-fully-connected PCIe mesh: the generic kernel declines there **silently** (the low-level
+  `all_reduce()` discards its status) and returns zeros, which reads as a spectacular speedup.
+  `VLLM_GFX906_CUSTOM_AR=1` selects the pull kernel (`2stage_pull_fused` by default, `1stage_pull`
+  wins only below ~32 KiB) and clears the connectivity gates; with it unset every collective stays on
+  RCCL, exactly as before. Their 8×MI50 box measured **8.7× over RCCL** at the decode payload; our
+  2-card measurement is pending, which is why the default here is **OFF** rather than their ON.
+  Recon: [`docs/gfx906/RECON-project-906.md`](docs/gfx906/RECON-project-906.md), issue #96.
+
 ## Custom FlashAttention backend (gfx906 FA, `CUSTOM`)
 
 This fork vendors a custom Q8 FlashAttention attention backend for gfx906

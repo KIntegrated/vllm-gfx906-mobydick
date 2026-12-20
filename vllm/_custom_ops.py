@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 # SPDX-FileCopyrightText: Copyright Kevin Read <me@kevin-read.com>
+# Ported from DodoidOfficial/project-906 (Apache-2.0),
+# https://github.com/DodoidOfficial/project-906
 
 from typing import TYPE_CHECKING
 
@@ -3843,8 +3845,43 @@ def register_graph_buffers(
     torch.ops._C_custom_ar.register_graph_buffers(fa, handles, offsets)
 
 
-def allocate_shared_buffer_and_handle(size: int) -> tuple[int, torch.Tensor]:
-    return torch.ops._C_custom_ar.allocate_shared_buffer_and_handle(size)
+def allocate_shared_buffer_and_handle(
+    size: int, uncached: bool = True
+) -> tuple[int, torch.Tensor]:
+    """IPC-shareable device allocation.
+
+    `uncached` maps to hipDeviceMallocUncached on ROCm, which upstream needs for
+    *signals* on MI200 but which costs ~3x on cross-link READ bandwidth -- see
+    the comment at the allocation in csrc/custom_all_reduce.cu.
+    """
+    return torch.ops._C_custom_ar.allocate_shared_buffer_and_handle(size, uncached)
+
+
+def set_pull_buffers(fa: int, pull_ptrs: list[int]) -> None:
+    """Hand the gfx906 pull all-reduce its payload slots (one per rank).
+
+    These must come from a CACHED allocation: the payload is streamed once and reads
+    ~3x faster from cached memory, unlike the sequence numbers, which are polled
+    across the link and must stay uncached.
+    """
+    return torch.ops._C_custom_ar.set_pull_buffers(fa, pull_ptrs)
+
+
+def set_pull_stats(fa: int, stats: int) -> None:
+    """Install the device pointer of the gfx906 AR spin counter (ns, per phase).
+
+    Must be called before any CUDA-graph capture: the pointer is baked into the captured
+    launch, so enabling it afterwards silently measures nothing in the replays.
+    """
+    return torch.ops._C_custom_ar.set_pull_stats(fa, stats)
+
+
+def pull_stats_fields(fa: int) -> int:
+    """Number of counter fields the extension was built with.
+
+    Python mirrors the field ORDER in an enum that lives in C++; this is the one piece it
+    can verify, so a mismatch is refused rather than guessed at."""
+    return torch.ops._C_custom_ar.pull_stats_fields(fa)
 
 
 def open_mem_handle(mem_handle: torch.Tensor):

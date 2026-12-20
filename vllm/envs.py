@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright Kevin Read <me@kevin-read.com>
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# Ported from DodoidOfficial/project-906 (Apache-2.0),
+# https://github.com/DodoidOfficial/project-906
 
 import functools
 import json
@@ -1686,6 +1688,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # var only adds it to the hash -- the read site keeps its own default.
     # MoE align-M1 tile
     "VLLM_GFX906_ALIGN_M1": lambda: os.environ.get("VLLM_GFX906_ALIGN_M1", "0") == "1",
+    # gfx906 pull-model custom all-reduce (ported from project-906). Opt-in: only the
+    # pull kernels are correct on a non-fully-connected PCIe mesh - the generic kernel
+    # declines silently there and the status is discarded, so it returns zeros - and
+    # enabling this also clears the connectivity gates. Measure before defaulting it on.
+    "VLLM_GFX906_CUSTOM_AR": lambda: os.environ.get("VLLM_GFX906_CUSTOM_AR", "0") == "1",
     # dense GEMV kernels
     "VLLM_GFX906_DENSE_GEMV": lambda: os.environ.get("VLLM_GFX906_DENSE_GEMV", "1") != "0",
     # down-projection GEMV

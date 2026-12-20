@@ -1,3 +1,5 @@
+// Ported from DodoidOfficial/project-906 (Apache-2.0),
+// https://github.com/DodoidOfficial/project-906
 #pragma once
 
 #include <cuda.h>
@@ -59,7 +61,78 @@ struct Signal {
   alignas(128) FlagType start[kMaxBlocks][kMaxCustomCollectiveRanks];
   alignas(128) FlagType end[kMaxBlocks][kMaxCustomCollectiveRanks];
   alignas(128) FlagType _flag[kMaxBlocks];  // incremental flags for each rank
+
+  // ---- gfx906 pull-model one-shot all-reduce ------------------------------
+  // See docs/gfx906/glm53-flash.md and
+  // docs/gfx906/glm53-flash.md before changing either of these.
+  //
+  // They live in Signal because Signal and the payload staging area are one IPC
+  // allocation and a peer derives our slot as (Signal + 1); there is no other
+  // pointer exchange on this path. Adding fields here moves meta_size(), which
+  // every rank agrees on because they share a build -- but it invalidates any
+  // saved buffer layout, so bump nothing else at the same time.
+  //
+  // pull_seq[b] is published by THIS rank for block b and read across the link
+  // by peers. Nothing in this struct is ever written by a peer on the pull
+  // path: a peer writing into my memory measured 61 ordering violations in
+  // 24000 checks on this 2-hop PCIe mesh, while pull measured none. The
+  // upstream barriers above do exactly that banned thing, which is why the
+  // generic 1-stage kernel cannot be used here as-is.
+  alignas(128) uint32_t pull_seq[kMaxBlocks];
+  // Private per-block call counter, advanced inside the kernel. It cannot come
+  // from the host: kernel arguments are frozen at CUDA-graph capture, so a
+  // host-supplied sequence number would replay as a constant and every rank
+  // would wait on a value that never advances.
+  alignas(128) uint32_t pull_ctr[kMaxBlocks];
+  // Two-shot (reduce-scatter + all-gather) publishes twice per call: A is each
+  // rank's raw slice of ITS chunk, B is that chunk after reduction. Split per
+  // block, like pull_seq, because a block's slice is the same index set on every
+  // rank -- that is what keeps every phase block-independent and spares us a
+  // grid-wide barrier (which would have to survive a changing grid size across
+  // calls, and a changing grid size is exactly what capture-free eager calls do).
+  alignas(128) uint32_t pull2_a_seq[kMaxBlocks];
+  alignas(128) uint32_t pull2_b_seq[kMaxBlocks];
 };
+
+// Payload capacity of one pull-model slot, in bytes. Two slots alternate by
+// sequence parity inside the staging area that follows Signal, so this must
+// stay <= max_size / 2 (Python's max_size default is 8 MiB). 1 MiB is 128
+// decode tokens at hidden_size 4096 in fp16, which is far past this model's
+// decode batch; bigger payloads fall back to RCCL rather than spill.
+constexpr size_t kPullSlotBytes = 1 << 20;
+
+// Regions inside the payload allocation, each kPullSlotBytes wide:
+//   A0 A1  raw input slices, parity double-buffered (two-shot phase 1)
+//   B0 B1  reduced chunk,        parity double-buffered (two-shot phase 2)
+// The one-shot kernel uses A0/A1 only, so it is unaffected by the extra room.
+// Python must allocate kPullRegions * kPullSlotBytes and the two must agree --
+// see PULL_REGIONS in custom_all_reduce.py.
+constexpr int kPullRegions = 4;
+
+// System-scope release for a published sequence number, and the matching
+// acquire a consumer needs before reading the data the sequence stands for.
+//
+// Two measured reasons these are not just __atomic_* or a volatile read:
+// volatile spin-reads of peer memory never became visible on this fabric
+// (13922/16000 and 2602/3000 timeouts), and the scoped atomics the existing
+// barriers use LOAD with __MEMORY_SCOPE_DEVICE, which does not acquire writes
+// made by another GPU.
+__device__ __forceinline__ void pull_publish(uint32_t* p, uint32_t v) {
+#if defined(USE_ROCM)
+  __scoped_atomic_store_n(p, v, __ATOMIC_RELEASE, __MEMORY_SCOPE_SYSTEM);
+#else
+  __atomic_store_n(p, v, __ATOMIC_RELEASE);
+#endif
+}
+
+__device__ __forceinline__ uint32_t pull_poll(const uint32_t* p) {
+#if defined(USE_ROCM)
+  return __scoped_atomic_load_n(const_cast<uint32_t*>(p), __ATOMIC_ACQUIRE,
+                                __MEMORY_SCOPE_SYSTEM);
+#else
+  return __atomic_load_n(p, __ATOMIC_ACQUIRE);
+#endif
+}
 
 struct __align__(16) RankData {
   const void* ptrs[kMaxCustomCollectiveRanks];
@@ -67,6 +140,19 @@ struct __align__(16) RankData {
 
 struct __align__(16) RankSignals {
   Signal* signals[kMaxCustomCollectiveRanks];
+};
+
+/*
+ * Per-rank base addresses of the PULL-model payload slots. Separate from
+ * RankSignals on purpose: the sequence numbers are polled across the link and must
+ * live in uncached memory (a peer's spin on a cached peer line is served from local
+ * L2 and never observes the write -- measured as a deadlock, see
+ * docs/gfx906/glm53-flash.md), while the payload is only ever
+ * streamed once and reads ~3x faster out of cached memory. One allocation cannot
+ * satisfy both, so the kernel gets two: signals via RankSignals, payload via this.
+ */
+struct __align__(16) PullData {
+  void* ptrs[kMaxCustomCollectiveRanks];
 };
 
 // like std::array, but aligned
@@ -119,6 +205,9 @@ DINLINE nv_bfloat16& assign_add(nv_bfloat16& a, nv_bfloat16 b) {
   return a;
 }
 #endif
+
+// Pull-model helpers live next to the kernels that use them, in
+// custom_all_reduce.cuh, because they need RankData/Signal/packed_t together.
 
 template <typename T, int N>
 DINLINE array_t<T, N>& packed_assign_add(array_t<T, N>& a, array_t<T, N> b) {

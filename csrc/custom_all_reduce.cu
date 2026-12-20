@@ -1,3 +1,5 @@
+// Ported from DodoidOfficial/project-906 (Apache-2.0),
+// https://github.com/DodoidOfficial/project-906
 #include "torch_utils.h"
 
 #include <torch/csrc/stable/macros.h>
@@ -131,6 +133,36 @@ void register_buffer(fptr_t _fa, const std::vector<fptr_t>& fake_ipc_ptrs) {
   fa->register_buffer(ipc_ptrs);
 }
 
+// Payload slots for the gfx906 pull all-reduce. Kept out of register_buffer on
+// purpose: those are graph-capture scratch buffers, these are a fixed pair of
+// staging slots whose addresses are baked into captured kernels.
+void set_pull_buffers(fptr_t _fa, const std::vector<fptr_t>& pull_ptrs) {
+  auto fa = reinterpret_cast<vllm::CustomAllreduce*>(_fa);
+  STD_TORCH_CHECK(pull_ptrs.size() == fa->world_size_,
+                  "set_pull_buffers: expected ", fa->world_size_,
+                  " payload pointers");
+  void* ptrs[vllm::kMaxCustomCollectiveRanks];
+  for (int i = 0; i < pull_ptrs.size(); i++) {
+    ptrs[i] = reinterpret_cast<void*>(pull_ptrs[i]);
+  }
+  fa->set_pull_buffers(ptrs);
+}
+
+// Spin counter for the gfx906 pull all-reduce (VLLM_GFX906_AR_SPIN_STATS). Python owns the
+// buffer as an int64 tensor so it can read and zero it without a round trip through here;
+// this only installs the pointer, and must run BEFORE any graph capture because the
+// pointer is baked into the captured launch -- enabling it later silently changes nothing
+// about the replays, which is why the Python side enables it in __init__ and says so.
+void set_pull_stats(fptr_t _fa, fptr_t stats) {
+  auto fa = reinterpret_cast<vllm::CustomAllreduce*>(_fa);
+  fa->set_pull_stats(reinterpret_cast<void*>(stats));
+}
+
+int64_t pull_stats_fields(fptr_t _fa) {
+  auto fa = reinterpret_cast<vllm::CustomAllreduce*>(_fa);
+  return (int64_t) fa->pull_stats_fields();
+}
+
 // Use vector<int64_t> to represent byte data for python binding compatibility.
 std::tuple<std::vector<int64_t>, std::vector<int64_t>>
 get_graph_buffer_ipc_meta(fptr_t _fa) {
@@ -155,7 +187,7 @@ void register_graph_buffers(fptr_t _fa,
 }
 
 std::tuple<fptr_t, torch::stable::Tensor> allocate_shared_buffer_and_handle(
-    int64_t size) {
+    int64_t size, bool uncached) {
   int device_index;
   STD_CUDA_CHECK(cudaGetDevice(&device_index));
   const torch::stable::accelerator::DeviceGuard device_guard(device_index);
@@ -167,8 +199,23 @@ std::tuple<fptr_t, torch::stable::Tensor> allocate_shared_buffer_and_handle(
   // Allocate buffer
 #if defined(USE_ROCM)
   // data buffers need to be "uncached" for signal on MI200
-  STD_CUDA_CHECK(
-      hipExtMallocWithFlags((void**)&buffer, size, hipDeviceMallocUncached));
+  //
+  // ...but uncached is expensive in the other direction: reading *payload*
+  // across the link out of uncached VRAM measured ~3x slower than reading the
+  // same bytes from ordinary cached memory on 8xMI50 (24 kB of 7-peer reads:
+  // 75.7 us cached vs 223.1 us uncached). So the flag is a caller decision now.
+  // The gfx906 pull-model all-reduce asks for cached, because it publishes with
+  // system-scope release/acquire atomics rather than relying on an uncached
+  // signal line, and that protocol was measured on plain hipMalloc (cached)
+  // buffers with zero ordering violations:
+  // docs/gfx906/glm53-flash.md and
+  // docs/gfx906/glm53-flash.md.
+  if (uncached) {
+    STD_CUDA_CHECK(
+        hipExtMallocWithFlags((void**)&buffer, size, hipDeviceMallocUncached));
+  } else {
+    STD_CUDA_CHECK(hipMalloc((void**)&buffer, size));
+  }
 #else
   STD_CUDA_CHECK(cudaMalloc((void**)&buffer, size));
 #endif

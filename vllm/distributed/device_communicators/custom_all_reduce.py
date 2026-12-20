@@ -1,6 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# SPDX-FileCopyrightText: Copyright Kevin Read <me@kevin-read.com>
+# Ported from DodoidOfficial/project-906 (Apache-2.0),
+# https://github.com/DodoidOfficial/project-906
 
+import atexit
+import os
 from contextlib import contextmanager
 from typing import Literal, cast
 
@@ -32,6 +37,209 @@ try:
     import torch.distributed._symmetric_memory as torch_symm_mem
 except ImportError:
     torch_symm_mem = None
+
+# Mirror of kPullSlotBytes in csrc/custom_collective_common.cuh. If the two
+# disagree, C++ throws mid-step; keep them together when either changes.
+PULL_SLOT_BYTES = 1 << 20
+
+# Mirror of kPullRegions in csrc/custom_collective_common.cuh: A0 A1 B0 B1, i.e.
+# the one-shot's double-buffered payload plus the two-shot's reduced-chunk regions.
+# The one-shot uses A0/A1 only, so the extra room costs it nothing -- but both paths
+# share one allocation, because the algo is chosen by env at init time while the
+# buffers must outlive that choice: kernel arguments freeze at graph capture.
+# Field order mirrors enum PullStatField in csrc/custom_all_reduce.cuh. The count is
+# checked against the extension at construction and a mismatch is a hard error: reading a
+# layout that cannot be verified would silently mislabel every field, which is worse than
+# not measuring.
+# *_launches are BLOCK launches (thread 0 of each block); *_collectives count one per
+# all-reduce. Blocks/collectives is measured, never assumed -- at decode payloads it is ~4, and
+# dividing a per-step figure by the wrong factor was exactly what made the counter and the ATT
+# census disagree in window 20261127-2109.
+_PSTAT_NAMES = (
+    "a_launches", "a_prep", "a_peerwait", "a_reduce",
+    "b_launches", "b_peerwait", "b_gather",
+    "c_launches", "c_prep", "c_peerwait", "c_reduce",
+    "blocks", "payload_bytes",
+    "a_collectives", "b_collectives", "c_collectives",
+)
+# gap_sum_ns / gap_max_ns / gap_count / last_exit were added to this layout and then REMOVED, on
+# both sides of the binding: the intervals overlapped (a stale exit stamp paired with a later
+# entry), gap_count came back ~20 against ~380 collectives, and the idle sum EXCEEDED the pass
+# wall time -- which is exactly what the gate's bound check proved. Inter-collective idle inside a
+# decode step is a real open question (~50 ms of a ~73 ms step has neither kernel work nor measured
+# spin in it), but any replacement must be checkable against wall time before it reports anything.
+# Read docs/gfx906/glm53-flash.md before re-adding an idle field.
+
+_PSTAT_FIELDS = len(_PSTAT_NAMES)
+
+
+def _spin_stats_enabled() -> bool:
+    """Opt-in device-side spin counter (VLLM_GFX906_AR_SPIN_STATS=1).
+
+    Why a counter inside the kernel instead of trusting the ATT census: a spin is
+    CU-resident, so it IS kernel time and a covered census would have to count it -- but
+    the census we ran covered 4 SEs of an unknown total, dropped records at 99% buffer
+    fill, and aggregates by code object (module) rather than kernel. This counter is
+    immune to all three: it times inside the all-reduce kernel itself, on whichever SE ran
+    it, with no trace buffer to fill and no symbol table to resolve.
+    """
+    return os.environ.get("VLLM_GFX906_AR_SPIN_STATS", "0").strip().lower() not in (
+        "",
+        "0",
+        "false",
+        "no",
+    )
+
+
+PULL_REGIONS = 4
+
+# Largest payload the pull kernel is allowed to take, measured on this box
+# (tests/gfx906_custom_ar_pull.py --bench 4000, 8 ranks, steady state, us/call):
+#
+#   payload    rccl    pull
+#      8kB     271.9    77.4   3.5x faster   <- M=1, hidden 4096, fp16
+#     16kB     344.0   143.0   2.4x faster   <- M=2 (MTP)
+#     24kB     344.0   222.5   1.5x faster
+#     64kB     344.9   677.7   2.0x SLOWER
+#    256kB     407.9  2454.7   6.0x SLOWER
+#
+# One-shot costs (W-1) x payload in cross-link reads, so it is latency-bound and
+# winning below ~30 kB, then strictly bandwidth-bound and losing above it. RCCL's
+# ring moves the same total bytes in (W-1)/W x 2 passes. The cap is therefore not
+# a safety detail: without it this path is a large regression for any batch above
+# ~4 decode tokens, and prefill collectives are 256 kB+.
+PULL_MAX_PAYLOAD_BYTES = 32 * 1024
+
+# The two-shot moves (W-1)/W of the payload per phase instead of (W-1), so it is
+# still winning where the one-shot has long since lost and needs its own ceiling.
+# Measured on this box (8 ranks, llama.cpp co-tenant on all eight GPUs, us/call;
+# 'graph' is a captured collective, 'eager' is not -- above the one-shot's ceiling
+# the one-shot declines so there is nothing to capture):
+#
+#   payload    rccl    1stage_pull   2stage_pull   two-shot vs rccl
+#      8kB      279        82.3          27.1         10.3x
+#     16kB      346       147.0          32.8         10.5x
+#     24kB      347       227.1          39.6          8.8x  <- conc 1 + MTP
+#     64kB      354       declines       75.5 eager     4.7x
+#    128kB      370       declines      128.0 eager     2.9x
+#
+# 128 kB is the largest payload MEASURED to win, so it is the ceiling. Beyond it we
+# have no measurement, and RCCL keeps the payload: prefill collectives (256 kB+) are
+# untouched rather than handed a kernel that is correct and slower. Raising this
+# number requires a number, not an extrapolation.
+PULL_2SHOT_MAX_PAYLOAD_BYTES = 128 * 1024
+
+# Mirror of the C++ branch: which pull kernel the env selects.
+PULL_2SHOT_ALGOS = ("2stage_pull", "2stage_pull_fused")
+# ---------------------------------------------------------------------------
+# The two-shot ceiling as an arm, not a constant.
+#
+# `PULL_2SHOT_MAX_PAYLOAD_BYTES = 128 KiB` was set because 128 KiB was the largest payload ever
+# MEASURED to win -- a measurement boundary worn as a policy limit. The routing census then found that
+# the two most frequent payloads declined by that limit are 144 KiB and 192 KiB, i.e. the commonest
+# large collectives sit just past the edge of the old data; and bench_ar_ceiling.py measured the crossing
+# point that the constant was standing in for: on TP8 with the serving model resident, the two-shot is
+# 2.75x at 144 KiB, 2.44x at 192 KiB, 2.12x at 256 KiB, 1.71x at 384 KiB and still 1.39x at 512 KiB,
+# numerically exact (maxdiff 0.000) at every size. No loss found below the staging slot.
+#
+# So the cap is env-tunable to let a served A/B test it. The staging slot remains the hard bound --
+# that is where the kernel would corrupt memory rather than merely run slow -- and the resolved value is
+# PRINTED, because a ceiling that silently stays at its default makes the arm inert and the window
+# worthless. An earlier default-ordering bug on this path cost a whole window for exactly that reason.
+# ---------------------------------------------------------------------------
+PULL_2SHOT_MAX_BYTES_ENV = "VLLM_CUSTOM_ALLREDUCE_2SHOT_MAX_BYTES"
+_GFX906_CEILING_RESOLVED: int | None = None
+
+
+def gfx906_2shot_ceiling_bytes() -> int:
+    """Resolve the two-shot payload ceiling: default 128 KiB, env may raise it, slot always caps it."""
+    global _GFX906_CEILING_RESOLVED
+    if _GFX906_CEILING_RESOLVED is not None:
+        return _GFX906_CEILING_RESOLVED
+    raw = os.environ.get(PULL_2SHOT_MAX_BYTES_ENV, "")
+    cap = PULL_2SHOT_MAX_PAYLOAD_BYTES
+    note = "default"
+    if raw:
+        try:
+            cap = int(raw)
+            note = f"env {PULL_2SHOT_MAX_BYTES_ENV}={raw}"
+        except ValueError:
+            print(f"[gfx906-ar] {PULL_2SHOT_MAX_BYTES_ENV}={raw!r} is not an integer; keeping the "
+                  f"default ceiling {PULL_2SHOT_MAX_PAYLOAD_BYTES // 1024} KiB -- the arm is INERT",
+                  flush=True)
+            note = "env unparseable -> DEFAULT, ARM INERT"
+    clamped = min(cap, PULL_SLOT_BYTES)
+    if clamped != cap:
+        print(f"[gfx906-ar] requested ceiling {cap // 1024} KiB exceeds the staging slot "
+              f"{PULL_SLOT_BYTES // 1024} KiB: clamped. Above the slot the kernel writes out of its "
+              f"buffer -- this is a memory bound, not a performance opinion.", flush=True)
+        note += f" -> clamped to slot {PULL_SLOT_BYTES // 1024} KiB"
+    _GFX906_CEILING_RESOLVED = clamped
+    print(f"[gfx906-ar] two-shot ceiling = {clamped // 1024} KiB ({note}; slot "
+          f"{PULL_SLOT_BYTES // 1024} KiB; default {PULL_2SHOT_MAX_PAYLOAD_BYTES // 1024} KiB)",
+          flush=True)
+    return clamped
+
+
+
+# The pull family: nothing is ever pushed into a peer, so no cross-link store
+# ordering is required -- the reason the generic kernels fail here, see
+# docs/gfx906/glm53-flash.md. 1stage_pull reads every peer's full
+# payload; 2stage_pull reduces each rank's own chunk and then gathers, trading one
+# extra launch for (W-1)/W of the payload per phase instead of (W-1).
+PULL_ALGOS = ("1stage_pull", "pull", "2stage_pull", "2stage_pull_fused")
+
+
+DEFAULT_PULL_ALGO = "2stage_pull_fused"
+
+
+def apply_gfx906_pull_default(enabled: bool) -> str | None:
+    """Name the pull algo for a gfx906 box that did not name one. Returns what was set.
+
+    Split out as a pure function because the alternative -- doing this inline in the
+    platform hook -- is untestable without a TP8 boot, and the thing it gets wrong if
+    it is wrong is the default behaviour of every collective on every future run. Three
+    cases matter and all three are gated in tests/gfx906_ar_default.py:
+
+      * unset  -> the two-shot, the kernel that won the served gate;
+      * set    -> never overwritten, so `VLLM_CUSTOM_ALLREDUCE_ALGO=1stage_pull` still
+        selects the one-shot and `1stage` still selects the generic kernel;
+      * flag off -> nothing is set, because enabling the custom path is the caller's
+        decision and VLLM_GFX906_CUSTOM_AR=0 must mean RCCL.
+
+    Note what this does NOT do: it does not enable the generic kernels. On a 2-hop PCIe
+    mesh those decline silently and the low-level all_reduce() discards the status, so a
+    default that landed on one would report a huge speedup while returning zeros.
+    """
+    if not enabled:
+        return None
+    if os.environ.get("VLLM_CUSTOM_ALLREDUCE_ALGO", ""):
+        return None
+    os.environ["VLLM_CUSTOM_ALLREDUCE_ALGO"] = DEFAULT_PULL_ALGO
+    return DEFAULT_PULL_ALGO
+
+
+def gfx906_pull_ar_selected() -> bool:
+    """True when a gfx906 pull-model kernel, one-shot or two-shot, is selected.
+
+    Both switches are required, deliberately. VLLM_GFX906_CUSTOM_AR says this box
+    may use the custom all-reduce path at all; VLLM_CUSTOM_ALLREDUCE_ALGO must name
+    the pull kernel, because that is the only custom kernel that is correct on a
+    2-hop PCIe mesh (csrc/custom_all_reduce.cuh, and
+    docs/gfx906/glm53-flash.md for the measurements).
+
+    Clearing the connectivity gates below without the kernel selected is the
+    mistake this function exists to prevent: the generic kernel silently declines
+    on a non-fully-connected mesh and the low-level all_reduce() discards its
+    status, so a microbench that did exactly that here reported 4.8 us per
+    collective -- 79x faster than RCCL -- while returning all-zero sums.
+
+    Batch-invariant mode pins VLLM_CUSTOM_ALLREDUCE_ALGO=1stage for a
+    size-independent reduction order, so it never lands on this path.
+    """
+    return envs.VLLM_GFX906_CUSTOM_AR and os.environ.get(
+        "VLLM_CUSTOM_ALLREDUCE_ALGO", ""
+    ) in PULL_ALGOS
 
 logger = init_logger(__name__)
 
@@ -276,7 +484,26 @@ class CustomAllreduce:
             physical_device_ids = [t.item() for t in gather_list]
             assert current_platform.is_cuda_alike()
             fully_connected = current_platform.is_fully_connected(physical_device_ids)
-        if same_node and world_size > 2 and not fully_connected:
+        if (
+            same_node
+            and world_size > 2
+            and not fully_connected
+            and not gfx906_pull_ar_selected()
+        ):
+            # Do NOT bypass this with a flag. Measured on 8xMI50 (2-hop PCIe,
+            # can_device_access_peer() == True): clearing this check makes
+            # self.disabled False, but should_custom_ar() still returns False
+            # (it has the same fully_connected condition) and the C++ kernel
+            # declines too -- and the low-level all_reduce() IGNORES the C++
+            # status, so calling it directly returns an untouched buffer. A
+            # microbench that did exactly that reported 4.8 us per collective
+            # (79x faster than RCCL!) while producing all-zero sums. A silent
+            # zero is the worst possible failure mode for a reduction.
+            #
+            # Consequence: enabling custom all-reduce on this box is kernel
+            # work, not configuration. See docs/gfx906/glm53-flash.md
+            # for the measurements that size the prize (RCCL 353 us per 24 kB vs
+            # a 28.7 us peer copy, ~92 collectives per decode step).
             logger.warning(
                 "Custom allreduce is disabled because it's not supported on"
                 " more than two PCIe-only GPUs. To silence this warning, "
@@ -304,11 +531,34 @@ class CustomAllreduce:
         # Metadata composes of two parts: metadata for synchronization and a
         # temporary buffer for storing intermediate allreduce results.
         if same_node:
+            # MUST stay uncached, including for the pull kernel. Measured
+            # 2026-11-24: with uncached=False the gate deadlocked inside the first
+            # collective -- a peer's spin on pull_seq[b] never observed the update.
+            # Consistent with two independent records: upstream's comment that
+            # buffers must be uncached "for signal on MI200", and the fence probe's
+            # volatile peer spin-reads that never became visible
+            # (docs/gfx906/glm53-flash.md). Leading explanation: with a cached
+            # allocation the cross-link read is satisfied from local L2, which
+            # nothing invalidates when the peer writes -- so the poll spins on a
+            # stale line forever. Not bisected further (an L2-bypass load variant
+            # was not tried), so treat it as the rule, not the mechanism.
+            #
+            # The payload side of that trade is real though, and it is the reason
+            # for the split below: reading 24 kB x 7 peers costs 75.7 us from cached
+            # registered memory (the generic 1-stage path) and 223.1 us from this
+            # uncached staging -- see docs/gfx906/glm53-flash.md. The fix
+            # is therefore NOT to flip this flag: keep the polled flags uncached and
+            # give the pull kernel a SEPARATE cached payload allocation
+            # (peer bases handed to the kernel alongside RankSignals). Until that
+            # split exists, one-shot costs 1.5x rather than the ~4x the fabric
+            # actually supports.
             self.meta_ptrs = self.create_shared_buffer(
                 ops.meta_size() + max_size, group=group, uncached=True
             )
         else:
-            meta_ptr, _ = ops.allocate_shared_buffer_and_handle(ops.meta_size())
+            meta_ptr, _ = ops.allocate_shared_buffer_and_handle(
+                ops.meta_size(), True
+            )
             self.meta_ptrs = [meta_ptr] * world_size
         # This is a pre-registered IPC buffer. In eager mode, input tensors
         # are first copied into this buffer before the operation is performed
@@ -319,7 +569,9 @@ class CustomAllreduce:
                 group=group,
             )
         else:
-            buffer_ptr, _ = ops.allocate_shared_buffer_and_handle(legacy_buffer_size)
+            buffer_ptr, _ = ops.allocate_shared_buffer_and_handle(
+                legacy_buffer_size, True
+            )
             self.buffer_ptrs = [buffer_ptr] * world_size
         # This stores tuples of pointers to IPC buffers from all ranks.
         # Each registered tuple contains at most 16 addresses.
@@ -347,6 +599,61 @@ class CustomAllreduce:
             self.meta_ptrs, self.rank_data, rank, self.fully_connected
         )
         ops.register_buffer(self._ptr, self.buffer_ptrs)
+        if gfx906_pull_ar_selected():
+            # Payload slots for the pull kernel: a SEPARATE allocation from
+            # meta_ptrs, and deliberately cached.
+            #
+            # meta_ptrs stays uncached because it carries the words peers poll -- a
+            # cross-link spin read on a cached line is served from local L2 and never
+            # observes the peer's write, which measured as a deadlock
+            # (docs/gfx906/glm53-flash.md). Payload has the opposite profile:
+            # read once, across the link, by seven peers, and cached reads measured 3x
+            # cheaper (24 kB: 75.7 us cached vs 223.1 us uncached). No single
+            # allocation serves both.
+            #
+            # Allocated once, never freed, never reallocated: kernel arguments are
+            # snapshotted at CUDA-graph capture, so these addresses must outlive the
+            # communicator's graphs.
+            # Both blocks are UNCACHED, and that is not an oversight. Measured on
+            # this box: with this allocation cached, the collective returns the
+            # input unchanged -- every peer slot read back as the zeros this buffer
+            # was memset with, i.e. the read never observed the peer's write. Same
+            # fabric rule that made cached *signals* deadlock (see above). The
+            # apparent reward for caching was an artefact: "3x faster cached reads"
+            # is what not crossing the link costs, which is nothing. See
+            # docs/gfx906/glm53-flash.md.
+            self.pull_buffer_ptrs = self.create_shared_buffer(
+                PULL_REGIONS * PULL_SLOT_BYTES, group=group, uncached=True
+            )
+            ops.set_pull_buffers(self._ptr, self.pull_buffer_ptrs)
+            self.pull_stats = None
+            if _spin_stats_enabled():
+                # Must happen HERE, before any graph capture: the stats pointer is baked
+                # into the captured launch exactly like the payload slots, so enabling it
+                # after capture silently changes nothing about the replays and the counter
+                # reports zero forever -- a null that looks like a clean run.
+                self.pull_stats = torch.zeros(
+                    _PSTAT_FIELDS, dtype=torch.int64, device=self.device
+                )
+                ops.set_pull_stats(self._ptr, self.pull_stats.data_ptr())
+                n = int(ops.pull_stats_fields(self._ptr))
+                if n != _PSTAT_FIELDS:
+                    raise RuntimeError(
+                        f"gfx906 AR spin counter: extension reports {n} fields but "
+                        f"Python mirrors {_PSTAT_FIELDS} ({_PSTAT_NAMES}). Reading a layout "
+                        "that cannot be verified would mislabel every field, so this is a "
+                        "hard error rather than a warning."
+                    )
+                logger.info(
+                    "[ar-spin] rank=%d spin counter ENABLED (%d device-side fields, ns "
+                    "from the system-wide global timer; frozen at capture, so it covers "
+                    "every graph this process captures)",
+                    self.rank,
+                    n,
+                )
+                atexit.register(self._report_pull_stats)
+        else:
+            self.pull_buffer_ptrs = None
         self._init_mnnvl_buffer(
             max(
                 max_mnnvl_all_gather_size * world_size,
@@ -472,6 +779,76 @@ class CustomAllreduce:
         self.mnnvl_multimem_rs_local_ptr = buffer.data_ptr() + signal_size
         self.mnnvl_multimem_rs_multicast_ptr = handle.multicast_ptr + signal_size
 
+    def pull_spin_stats(self, *, reset: bool = False) -> dict[str, int] | None:
+        """Device-side timing inside the pull all-reduce, accumulated since the last reset,
+        in nanoseconds. None when the counter was not enabled.
+
+        Read straight off the device tensor the kernel atomically updates -- no C++ round
+        trip, so a measuring run can zero it between arms and price one arm at a time. The
+        stamps are the BLOCK's view (thread 0 across publish -> __syncthreads release),
+        which includes this block's own rendezvous latency on purpose: that latency is part
+        of what a barrier costs.
+        """
+        if getattr(self, "pull_stats", None) is None:
+            return None
+        raw = [int(v) for v in self.pull_stats.cpu().tolist()]
+        out = dict(zip(_PSTAT_NAMES, raw))
+        if reset:
+            self.pull_stats.zero_()
+            torch.cuda.synchronize()
+        return out
+
+    def _report_pull_stats(self) -> None:
+        """Exit report, per rank. A counter that recorded nothing says so explicitly:
+        'no collectives observed' and 'zero wait' are different claims and only one of
+        them is a measurement."""
+        try:
+            st = self.pull_spin_stats()
+        except Exception as e:  # noqa: BLE001 -- an exit hook must not mask a real error
+            print(
+                f"[ar-spin] rank={self.rank} pid={os.getpid()} stats unreadable: "
+                f"{type(e).__name__}: {e}",
+                flush=True,
+            )
+            return
+        if st is None:
+            return
+        a, b, c = st["a_launches"], st["b_launches"], st["c_launches"]
+        if a == 0 and b == 0 and c == 0:
+            print(
+                f"[ar-spin] rank={self.rank} pid={os.getpid()} NO COLLECTIVES RECORDED "
+                "-- enabled but nothing counted. Do NOT read this as zero wait: it means "
+                "the pull path never ran with the counter attached.",
+                flush=True,
+            )
+            return
+        # Per-collective means divide by COLLECTIVES (one per all-reduce), not *_launches
+        # (one per block). The two differ by blocks-per-collective, ~4 at decode payloads.
+        na = max(1, st["a_collectives"])
+        nb = max(1, st["b_collectives"])
+        nc = max(1, st["c_collectives"])
+        per = lambda f, n: (st[f] / 1e3 / n) if n else float("nan")  # ns -> us
+        total = (
+            st["a_prep"] + st["a_peerwait"] + st["a_reduce"]
+            + st["b_peerwait"] + st["b_gather"]
+            + st["c_prep"] + st["c_peerwait"] + st["c_reduce"]
+        )
+        spin = st["a_peerwait"] + st["b_peerwait"] + st["c_peerwait"]
+        line = (
+            f"[ar-spin] rank={self.rank} pid={os.getpid()} "
+            f"twoshot={a} phaseB={b} oneshot={c} "
+            f"collectives_A={st['a_collectives']} blocks_per_collective="
+            f"{(st['blocks'] / max(1, st['a_collectives'])):.2f} "
+            f"bytes_per_collective={st['payload_bytes'] / max(1, a + b + c):.0f} | "
+            f"phaseA us/c prep={per('a_prep', na):.1f} PEERWAIT={per('a_peerwait', na):.1f} "
+            f"reduce={per('a_reduce', na):.1f} | "
+            f"phaseB us/c PEERWAIT={per('b_peerwait', nb):.1f} "
+            f"gather={per('b_gather', nb):.1f} | "
+            f"oneshot us/c PEERWAIT={per('c_peerwait', nc):.1f}"
+        )
+        line += f" | spin_share={spin / total:.3f}" if total else " | total time zero"
+        print(line, flush=True)
+
     @contextmanager
     def capture(self):
         """The main responsibility of this context manager is the
@@ -523,6 +900,18 @@ class CustomAllreduce:
         # little performance improvement over NCCL.
         if self.world_size == 2 or self.fully_connected:
             return self.batch_invariant or inp_size < self.max_size
+        if gfx906_pull_ar_selected():
+            # Two independent ceilings: PULL_SLOT_BYTES is where the kernel would
+            # corrupt memory, PULL_MAX_PAYLOAD_BYTES is where it stops being
+            # faster. Both must send the payload to RCCL rather than run a correct
+            # but slower kernel, so the comparison is <= not <.
+            limit = (
+                gfx906_2shot_ceiling_bytes()
+                if os.environ.get("VLLM_CUSTOM_ALLREDUCE_ALGO", "")
+                in PULL_2SHOT_ALGOS
+                else PULL_MAX_PAYLOAD_BYTES
+            )
+            return inp_size <= min(PULL_SLOT_BYTES, limit)
         return False
 
     def all_reduce(
@@ -749,7 +1138,9 @@ class CustomAllreduce:
         group: ProcessGroup | None = None,
         uncached: bool | None = False,
     ) -> list[int]:
-        pointer, handle = ops.allocate_shared_buffer_and_handle(size_in_bytes)
+        pointer, handle = ops.allocate_shared_buffer_and_handle(
+            size_in_bytes, bool(uncached)
+        )
 
         world_size = dist.get_world_size(group=group)
         rank = dist.get_rank(group=group)

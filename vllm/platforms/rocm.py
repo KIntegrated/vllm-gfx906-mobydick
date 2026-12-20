@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 # SPDX-FileCopyrightText: Copyright Kevin Read <me@kevin-read.com>
+# Ported from DodoidOfficial/project-906 (Apache-2.0),
+# https://github.com/DodoidOfficial/project-906
 
 import importlib.metadata
 import os
@@ -1275,7 +1277,14 @@ class RocmPlatform(Platform):
     @with_amdsmi_context
     def is_fully_connected(cls, physical_device_ids: list[int]) -> bool:
         """Query if the set of gpus are fully connected by xgmi (1 hop)."""
-        handles = [amdsmi_get_processor_handles()[i] for i in physical_device_ids]
+        all_handles = amdsmi_get_processor_handles()
+        if len(all_handles) <= max(physical_device_ids, default=-1):
+            # amdsmi can come up NOT_INIT on a degraded boot, and this is the first
+            # thing the custom all-reduce queries. Without the topology there is no
+            # proof of a 1-hop mesh, so decline: returning False just leaves every
+            # collective on RCCL, while an IndexError kills the engine.
+            return False
+        handles = [all_handles[i] for i in physical_device_ids]
         for i, handle in enumerate(handles):
             for j, peer_handle in enumerate(handles):
                 if i < j:
@@ -1685,8 +1694,59 @@ class RocmPlatform(Platform):
         else:
             return torch.float8_e4m3fn
 
+    _gfx906_ar_logged = False
+
     @classmethod
     def use_custom_allreduce(cls) -> bool:
+        # The pull-model kernels were written for exactly this topology - PCIe-only,
+        # not fully connected - so a gfx906 box may take the custom path only with one
+        # of them selected. Both switches are required: see gfx906_pull_ar_selected()
+        # for why a half gate is worse than none.
+        from vllm.distributed.device_communicators.custom_all_reduce import (
+            apply_gfx906_pull_default,
+            gfx906_pull_ar_selected,
+        )
+
+        # Resolve the algorithm HERE, not in check_and_update_config: ParallelConfig's
+        # validator calls this method and, if it returns False, sets
+        # disable_custom_all_reduce for the run - and that fires before
+        # VllmConfig.__post_init__ reaches check_and_update_config. Doing it here makes
+        # "is the custom path allowed" and "which kernel" one decision, whatever order
+        # the callers come in. Idempotent.
+        if apply_gfx906_pull_default(envs.VLLM_GFX906_CUSTOM_AR):
+            logger.info_once(
+                "gfx906: defaulting custom all-reduce to %s. Override with "
+                "VLLM_CUSTOM_ALLREDUCE_ALGO, or put every collective back on RCCL "
+                "with VLLM_GFX906_CUSTOM_AR=0.",
+                os.environ.get("VLLM_CUSTOM_ALLREDUCE_ALGO", ""),
+            )
+
+        if gfx906_pull_ar_selected():
+            logger.info_once(
+                "gfx906: custom all-reduce enabled with the pull-model kernel "
+                "(VLLM_CUSTOM_ALLREDUCE_ALGO=%s).",
+                os.environ.get("VLLM_CUSTOM_ALLREDUCE_ALGO", ""),
+            )
+            return True
+
+        if envs.VLLM_GFX906_CUSTOM_AR and "gfx906" in _GCN_ARCH:
+            # Clearing this gate alone is not enough. CustomAllreduce.__init__ and
+            # should_custom_ar() apply the same fully_connected condition, and the C++
+            # kernel declines as well - silently, because the low-level all_reduce()
+            # discards its status. So say so rather than implying success.
+            if not RocmPlatform._gfx906_ar_logged:
+                RocmPlatform._gfx906_ar_logged = True
+                logger.warning(
+                    "gfx906: VLLM_GFX906_CUSTOM_AR=1 alone does not enable the "
+                    "custom all-reduce: arch=%s is not fully connected, so "
+                    "CustomAllreduce declines and every collective stays on RCCL. "
+                    "The pull-model kernel it needs is selected by "
+                    "VLLM_CUSTOM_ALLREDUCE_ALGO (2stage_pull = default, "
+                    "1stage_pull = one-shot).",
+                    _GCN_ARCH,
+                )
+            return False
+
         # We only enable custom allreduce for MI300 series
         return any(gfx in _GCN_ARCH for gfx in ["gfx94", "gfx95"])
 
