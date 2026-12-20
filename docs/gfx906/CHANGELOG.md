@@ -8,6 +8,52 @@ the date an investigation began. Since 2026-09-27 open work is tracked as
 GitHub issues on `KIntegrated/vllm-gfx906-mobydick`; `ROADMAP.md` is the ordered
 index, and closing an item means recording it here and deleting its roadmap line.
 
+## 2026-12-20 (v0.33.0 promoted to `main`; v0.34.0/v0.35.0 release-note triage filed as #81-#92)
+
+- **`main` is now the 0.33.0 line** (`e17cebc3c9`, pushed). Promotion needed a
+  reconcile first: `main` carried 27 commits the validated `gfx906/v0.33.0` tip
+  lacked (the PR #53 harvest, the PLE residual fix + guard, the ROCclr pin fix,
+  MADV_RANDOM, both `VLLM_GFX906_DETERMINISTIC` halves, the wedge/README/CHANGELOG
+  records, the PLE latency benchmark), so a fast-forward was impossible. Merged
+  `main` into the branch and promoted by fast-forward **after** resolving the
+  conflicts on the branch, keeping `main` valid throughout. Two conflicts:
+  `ple_layer.py` **to main's side** (the fork's mmap PLE — the recorded
+  "option A" decision; it is the only implementation that fits this 16 GB host),
+  and `CHANGELOG.md` as a union. The mandatory rebuild was **0 steps** (the build
+  dir already matched the merged tree).
+- **PPL gate PASS**: dense `Qwen3.5-27B-AWQ` **14.3750** — its *exact* recorded
+  baseline, 0 top-20 misses. A first read of this as a regression was a
+  baseline-selection error: the `10.5472` figure belongs to a **different
+  checkpoint** (`Qwen3.8-27B-AWQ-INT4`). Both are recorded, so always name the
+  checkpoint next to a PPL number. Semantic-conflict watch item:
+  `vllm/config/vllm.py` auto-merged cleanly but differs by +123/--266 (the PLE
+  cudagraph-mode guard).
+- **Upstream release-note triage (v0.34.0, v0.35.0) filed as issues #81-#92**,
+  each annotated with its version. Classification, not a port list:
+  - **Retirement candidates for our custom code** — Mamba1 models/kernels removed
+    (#68177, v0.35.0; #86) touches the fork's `mamba_mixer2.py`/`ssd_*` merge
+    surface; Triton attention is now the AMD default direction (#60418, #52970;
+    #85) raises whether a Triton path could retire `GFX906_FA`.
+  - **Adaptations we are forced into** — default `--block-size` 64 (#63231, #82)
+    hands the *custom* FA a block size upstream's "ROCm keeps 16" does not cover;
+    Model Runner V1 removed (#63373, #90) makes `VLLM_USE_V2_MODEL_RUNNER` a
+    no-op-to-fatal in our serve recipes; the unified
+    `process_weights_after_loading` signature and `compute_hash()` ->
+    `compile_factors()` (#57678, #91) are classic silent-break merge conflicts
+    over the fork's quant and compile-cache code.
+  - **Port candidates** — extensible KV cache on by default (#56492, #81, the
+    highest-impact item: it re-bases every `gpu_memory_utilization` number we
+    tuned and the packed-KV capacity gate); W4A16 dense prefill cache, TTFT
+    -22..26% on ROCm (#60710, #83); HIP GDN prefill + GDN prefill-state fusion,
+    1.16-1.50x (#56307, #84); Mamba/hybrid upstream wins incl. fused GDN MTP
+    verify and mid-block Mamba resume (#66938, #87); spec-decode plugin API /
+    DSpine / anchor-first DFlash (#92, the fork carries a dflash patch).
+  - **Reads/mirrors, not ports** — int64 pointer widening in CUDA kernels
+    (#53131, #88) is an audit template for our custom kernels at 147k context /
+    248k vocab; ROCm 10.1 pins `torch==2.13.0+rocm10.1.0` (#89), the same minor
+    we keep, so **the kept-torch gap costs materially less on the 0.35 line than
+    on 0.33/0.34** — this feeds the 0.35 merge's build-stack decision.
+
 ## 2026-12-12 (PR #53 triaged and harvested; the amd PLE residual, the load-pin wedge, and the determinism flags)
 
 - **The amd PLE residual was dropped by a merge, and every Qwen4Exp checkpoint was
