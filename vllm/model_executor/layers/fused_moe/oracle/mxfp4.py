@@ -161,7 +161,9 @@ class Mxfp4MoeBackend(Enum):
     # FlashInfer CUTLASS backends
     FLASHINFER_CUTLASS_MXFP4_MXFP8 = "FLASHINFER_CUTLASS_MXFP4_MXFP8"
     FLASHINFER_CUTLASS_MXFP4_BF16 = "FLASHINFER_CUTLASS_MXFP4_BF16"
-    # vLLM CUTLASS backend
+    # FlashInfer CuTe-DSL backend
+    FLASHINFER_CUTEDSL_MXFP4_MXFP8 = "FLASHINFER_CUTEDSL_MXFP4_MXFP8"
+    # vLLM's own CUTLASS W4A4 kernel (not the FlashInfer CUTLASS ones above)
     CUTLASS_MXFP4_MXFP4 = "CUTLASS_MXFP4_MXFP4"
     # Marlin
     BATCHED_MARLIN = "BATCHED_MARLIN"
@@ -180,6 +182,7 @@ class Mxfp4MoeBackend(Enum):
     # Triton
     TRITON = "TRITON"
     TRITON_UNFUSED = "TRITON_UNFUSED"
+    ROCM_TRITON_MXFP4_MXFP8 = "ROCM_TRITON_MXFP4_MXFP8"
     # XPU
     XPU = "XPU"
     # CPU
@@ -261,12 +264,26 @@ def backend_to_kernel_cls(
 
         return [FlashInferExperts]
 
+    elif backend == Mxfp4MoeBackend.FLASHINFER_CUTEDSL_MXFP4_MXFP8:
+        from vllm.model_executor.layers.fused_moe.experts.flashinfer_cutedsl_mxfp4_moe import (  # noqa: E501
+            FlashInferCuteDSLMxfp4Experts,
+        )
+
+        return [FlashInferCuteDSLMxfp4Experts]
+
     elif backend == Mxfp4MoeBackend.CUTLASS_MXFP4_MXFP4:
         from vllm.model_executor.layers.fused_moe.experts.cutlass_moe import (
             CutlassExpertsMxfp4,
         )
 
         return [CutlassExpertsMxfp4]
+
+    elif backend == Mxfp4MoeBackend.ROCM_TRITON_MXFP4_MXFP8:
+        from vllm.model_executor.layers.fused_moe.experts.rocm_triton_mxfp4_moe import (  # noqa: E501
+            RocmTritonMxfp4Mxfp8Experts,
+        )
+
+        return [RocmTritonMxfp4Mxfp8Experts]
 
     elif backend == Mxfp4MoeBackend.TRITON:
         from vllm.model_executor.layers.fused_moe.experts.gpt_oss_triton_kernels_moe import (  # noqa: E501
@@ -393,11 +410,15 @@ def map_mxfp4_backend(runner_backend: MoEBackend) -> list[Mxfp4MoeBackend]:
             Mxfp4MoeBackend.FLASHINFER_CUTLASS_MXFP4_MXFP8,
         ],
         "flashinfer_cutlass_afp8": [Mxfp4MoeBackend.FLASHINFER_CUTLASS_MXFP4_MXFP8],
+        "flashinfer_cutedsl": [Mxfp4MoeBackend.FLASHINFER_CUTEDSL_MXFP4_MXFP8],
         "flashinfer_moe_ep_cutedsl": [Mxfp4MoeBackend.FLASHINFER_MOE_EP_CUTEDSL],
         "flashinfer_moe_ep_mega_deep_gemm": [
             Mxfp4MoeBackend.FLASHINFER_MOE_EP_DEEP_GEMM
         ],
-        "triton": [Mxfp4MoeBackend.TRITON],
+        "triton": [
+            Mxfp4MoeBackend.ROCM_TRITON_MXFP4_MXFP8,
+            Mxfp4MoeBackend.TRITON,
+        ],
         "triton_unfused": [Mxfp4MoeBackend.TRITON_UNFUSED],
         "humming": [Mxfp4MoeBackend.HUMMING],
         "marlin": [Mxfp4MoeBackend.MARLIN],
@@ -480,6 +501,7 @@ def _get_priority_backends() -> list[Mxfp4MoeBackend]:
         return [Mxfp4MoeBackend.CPU]
     _AVAILABLE_BACKENDS = [
         Mxfp4MoeBackend.FLASHINFER_TRTLLM_MXFP4_MXFP8,
+        Mxfp4MoeBackend.FLASHINFER_CUTEDSL_MXFP4_MXFP8,
         Mxfp4MoeBackend.DEEPGEMM_MXFP4,
         # TRITON_UNFUSED has bug with MTP support
         # TODO re-enable after kernel is fixed
@@ -498,8 +520,10 @@ def _backend_activation_key(backend: Mxfp4MoeBackend) -> QuantKey | None:
     if backend == Mxfp4MoeBackend.B12X_MXFP4_MXFP8:
         return kMxfp8Dynamic
     if backend in (
+        Mxfp4MoeBackend.ROCM_TRITON_MXFP4_MXFP8,
         Mxfp4MoeBackend.FLASHINFER_TRTLLM_MXFP4_MXFP8,
         Mxfp4MoeBackend.FLASHINFER_CUTLASS_MXFP4_MXFP8,
+        Mxfp4MoeBackend.FLASHINFER_CUTEDSL_MXFP4_MXFP8,
     ):
         return kMxfp8Dynamic
     if backend == Mxfp4MoeBackend.AITER_MXFP4_FP8:
@@ -704,11 +728,24 @@ def select_mxfp4_moe_backend(
     requested_activation_key = _resolve_activation_key(activation_key)
 
     activation_format = config.activation_format
+    rocm_clamped_relu2 = (
+        current_platform.is_rocm()
+        and config.activation == MoEActivation.CLAMPED_RELU2_NO_MUL
+    )
+    rocm_packed_backend = Mxfp4MoeBackend.ROCM_TRITON_MXFP4_MXFP8
 
     if runner_backend != "auto":
         requested_backends = _get_requested_backends(
             runner_backend, requested_activation_key
         )
+        if rocm_clamped_relu2:
+            requested_backends = [
+                b for b in requested_backends if b == rocm_packed_backend
+            ]
+        else:
+            requested_backends = [
+                b for b in requested_backends if b != rocm_packed_backend
+            ]
         if activation_format.is_batched:
             requested_backends = [
                 Mxfp4MoeBackend.BATCHED_MARLIN if b == Mxfp4MoeBackend.MARLIN else b
@@ -747,9 +784,25 @@ def select_mxfp4_moe_backend(
         raise last_error
 
     # Select kernels in order of backend.
-    AVAILABLE_BACKENDS = _filter_by_activation(
-        _get_priority_backends_for_gpt_oss(), requested_activation_key
-    )
+    if rocm_clamped_relu2:
+        # This path supports only native MXFP8; do not silently substitute
+        # another activation format for an explicit user override.
+        AVAILABLE_BACKENDS = (
+            [rocm_packed_backend] if requested_activation_key == kMxfp8Dynamic else []
+        )
+    else:
+        AVAILABLE_BACKENDS = _filter_by_activation(
+            _get_priority_backends_for_gpt_oss(), requested_activation_key
+        )
+    if (
+        prefer_native_bf16
+        and requested_activation_key == kMxfp4Dynamic
+        and not envs.VLLM_STRICT_QUANT_SCHEME
+        and not _user_moe_activation_override_is_set()
+    ):
+        AVAILABLE_BACKENDS.sort(
+            key=lambda backend: backend == Mxfp4MoeBackend.EMULATION
+        )
 
     unsupported_reasons: list[tuple[Mxfp4MoeBackend, str | None]] = []
     oracle = Mxfp4MoEKernelOracle(config, kMxfp4Static, requested_activation_key)
@@ -870,6 +923,9 @@ def mxfp4_round_up_hidden_size_and_intermediate_size(
     activation: MoEActivation | None = None,
 ) -> tuple[int, int]:
     """Round up hidden_size and intermediate_size based on backend requirements."""
+    if backend == Mxfp4MoeBackend.ROCM_TRITON_MXFP4_MXFP8:
+        # The kernel consumes checkpoint rows and masks its GEMM tile tails.
+        return hidden_size, intermediate_size
     if backend in FLASHINFER_MOE_EP_MXFP4_BACKENDS:
         # The megakernel takes the model's dimensions and validates them itself.
         return hidden_size, intermediate_size
@@ -903,6 +959,7 @@ def mxfp4_round_up_hidden_size_and_intermediate_size(
     elif backend in (
         Mxfp4MoeBackend.FLASHINFER_CUTLASS_MXFP4_BF16,
         Mxfp4MoeBackend.FLASHINFER_CUTLASS_MXFP4_MXFP8,
+        Mxfp4MoeBackend.FLASHINFER_CUTEDSL_MXFP4_MXFP8,
     ):
         intermediate_size = round_up(intermediate_size, 128)
         hidden_size = round_up(hidden_size, 128)
@@ -2137,6 +2194,12 @@ def make_mxfp4_moe_quant_config(
     if mxfp4_backend in FLASHINFER_MOE_EP_MXFP4_BACKENDS:
         # The megakernel quantizes activations itself and owns its scales.
         return FusedMoEQuantConfig.make("nvfp4", weight_dtype="mxfp4")
+    if mxfp4_backend == Mxfp4MoeBackend.ROCM_TRITON_MXFP4_MXFP8:
+        return mxfp4_mxfp8_moe_quant_config(
+            w1_scale=w1_scale,
+            w2_scale=w2_scale,
+            is_scale_swizzled=False,
+        )
     if mxfp4_backend == Mxfp4MoeBackend.B12X_MXFP4_MXFP8:
         return mxfp4_mxfp8_moe_quant_config(
             w1_bias=w1_bias,
@@ -2165,8 +2228,12 @@ def make_mxfp4_moe_quant_config(
             gemm1_beta=gemm1_beta,
             gemm1_clamp_limit=swiglu_limit,
         )
-    elif mxfp4_backend == Mxfp4MoeBackend.FLASHINFER_TRTLLM_MXFP4_MXFP8:
-        # TRTLLM kernel expects non-swizzled mxfp8 activation scales.
+    elif mxfp4_backend in (
+        Mxfp4MoeBackend.FLASHINFER_TRTLLM_MXFP4_MXFP8,
+        Mxfp4MoeBackend.FLASHINFER_CUTEDSL_MXFP4_MXFP8,
+    ):
+        # These kernels expect non-swizzled mxfp8 activation scales.
+        is_trtllm = mxfp4_backend == Mxfp4MoeBackend.FLASHINFER_TRTLLM_MXFP4_MXFP8
         return mxfp4_mxfp8_moe_quant_config(
             w1_bias=w1_bias,
             w2_bias=w2_bias,
@@ -2175,7 +2242,7 @@ def make_mxfp4_moe_quant_config(
             gemm1_alpha=gemm1_alpha,
             gemm1_beta=gemm1_beta,
             gemm1_clamp_limit=swiglu_limit,
-            mx_alignment=256,
+            mx_alignment=256 if is_trtllm else 128,
             is_scale_swizzled=False,
         )
     elif mxfp4_backend == Mxfp4MoeBackend.FLASHINFER_CUTLASS_MXFP4_MXFP8:

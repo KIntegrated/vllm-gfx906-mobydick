@@ -1,0 +1,222 @@
+# yaml-language-server: $schema=https://recipes.vllm.ai/recipe.schema.json
+meta:
+  title: "Mistral 5 Nano NemoChonk 95B-A7B (Preview)"
+  slug: "nemochonk-nano-95b-a7b-preview"
+  provider: "Mistral AI"
+  description: "Mistral 5 Nano Preview: a 95B-total / 6.7B-active multimodal reasoning MoE with linear and sparse attention, a 1M-token context window and built-in MTP, in MXFP4 on a single GPU."
+  date_added: 2026-12-17
+  date_updated: 2026-12-19
+  tasks:
+    - multimodal
+  related_recipes:
+    - mistralai/NemoChonk-Flash-422B-A24B-Preview
+    - mistralai/Mistral-Large-4-1T-A52B
+  default_hardware: b300
+  hardware:
+    h200: verified
+    b300: verified
+    mi355x: supported
+    dgx_spark_gb10: verified
+    rtx_pro_6000: supported
+    mi300x: supported
+
+
+model:
+  model_id: "mistralai/NemoChonk-Nano-95B-A7B-Preview"
+  min_vllm_version: "0.37.0"
+  nightly_required: true
+  docker_image:
+    nvidia: "vllm/vllm-openai:nightly"
+    amd: "vllm/vllm-openai-rocm:nightly"
+  install:
+    docker: {}
+    pip: {}
+  architecture: moe
+  parameter_count: "95.2B"
+  active_parameters: "6.7B"
+  context_length: 1048576
+  base_args:
+    - "--tokenizer-mode"
+    - "mistral"
+    - "--config-format"
+    - "mistral"
+  base_env: {}
+
+features:
+  tool_calling:
+    description: "Automatic tool choice with the Mistral tool-call parser."
+    args:
+      - "--enable-auto-tool-choice"
+      - "--tool-call-parser"
+      - "mistral"
+  reasoning:
+    description: "Return thinking in the `reasoning` field instead of `content`, with the Mistral reasoning parser."
+    args:
+      - "--reasoning-parser"
+      - "mistral"
+  spec_decoding:
+    description: "Draft 3 tokens per step with the MTP layer built into the checkpoint."
+    args:
+      - "--speculative-config"
+      - '{"method":"mtp","num_speculative_tokens":3}'
+  text_only:
+    description: "Skip the vision encoder for text-only workloads."
+    args:
+      - "--language-model-only"
+
+opt_in_features:
+  - text_only
+hardware_opt_in_features:
+  mi355x: [tool_calling]
+
+variants:
+  default:
+    precision: mxfp4
+    # 63.3 GB of safetensors x 1.2.
+    vram_minimum_gb: 76
+    supported_hardware:
+      - arch:sm90
+      - arch:sm100
+      - arch:sm103
+      - mi355x
+      - arch:sm120
+      - dgx_spark_gb10
+      - mi300x
+
+    description: "Official checkpoint: MXFP4 routed experts, MXFP8 dense layers and BF16 linear attention."
+    hardware_overrides:
+      mi355x:
+        extra_args:
+          - "--load-format"
+          - "mistral"
+          - "--safetensors-load-strategy"
+          - "eager"
+        extra_env:
+          VLLM_ROCM_USE_AITER: "1"
+
+compatible_strategies:
+  - single_node_tp
+
+# Long prefills grow torch's cache by about 15 GiB, which on DGX Spark comes out
+# of the memory the CPU shares with the GPU.
+hardware_overrides:
+  dgx_spark_gb10:
+    extra_args:
+      - "--gpu-memory-utilization"
+      - "0.65"
+      - "--max-model-len"
+      - "262144"
+  # The default --max-num-seqs leaves no room for a 1M-token KV cache in 96 GB.
+  rtx_pro_6000:
+    extra_args:
+      - "--max-num-seqs"
+      - "32"
+  # gfx942: AITER has no fp8_mqa_logits variant for Nano's 4 indexer heads
+  # (variants need multiples of 16), so the indexer runs the Triton fallback.
+  # Args match the validated MI300X run: TP=1, 131072 ctx, decode-only
+  # CUDA graphs over the compiled backbone.
+  mi300x:
+    extra_args:
+      - "--load-format"
+      - "mistral"
+      - "--max-model-len"
+      - "131072"
+      - "--compilation-config"
+      - '{"mode":3,"cudagraph_mode":"FULL_DECODE_ONLY","cudagraph_capture_sizes":[1,2,4]}'
+    extra_env:
+      VLLM_ROCM_USE_AITER: "0"
+
+# One 80 GB GPU leaves too little room for the 1M-token context.
+strategy_overrides:
+  single_node_tp:
+    tp:
+      default: 1
+      h100: 2
+      mi355x: 2
+
+guide: |
+  ## Overview
+
+  [Mistral 5 Nano Preview](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview)
+  is a 95.2B Mixture-of-Experts model with 6.7B active parameters that runs on one H200 or
+  Blackwell GPU.
+  It interleaves Gated DeltaProduct linear attention with sparse multi-query
+  attention, and routes to 10 of 512 MXFP4 experts per token. It takes text and
+  images and has a 1,048,576-token context window.
+
+  The weights use the Mistral 5 Ecosystem Open-Weight License, which requires a
+  separate agreement for model-as-a-service businesses and for organizations with
+  annual revenue above $1B.
+
+  ## Prerequisites
+
+  - NVIDIA: vLLM with [PR #75326](https://github.com/vllm-project/vllm/pull/75326)
+    (nightly until it is in a release).
+  - One H200, B200 or B300, or two H100s.
+  - MI355X: two GPUs and a ROCm nightly containing
+    [PR #75400](https://github.com/vllm-project/vllm/pull/75400).
+  - One H200, B200, B300 or RTX PRO 6000, two H100s, or a DGX Spark.
+  - MI300X: one GPU and a ROCm nightly with Mistral 5 gfx942 support.
+
+
+  ## Tested configurations
+
+  Checked at PR commit `34e8e1e41c` with the generated commands on one B300 and
+  one H200: text, images, `low`/`high`/`max` reasoning, streaming, automatic and
+  required tool calls, JSON-schema output, and finding a fact placed in prompts of
+  95K to 880K tokens (on B300 also with `--language-model-only`). GSM8K (5-shot,
+  1,319 questions, `high` effort) scored 97.0% on B300 and 97.3% on H200. With the
+  default 1M-token context, the KV cache holds about 32M tokens on a B300 and 7.0M
+  on an H200.
+
+  The H100 command uses TP2, which was checked the same way on two B300s: all checks
+  passed, GSM8K scored 97.5%, and each GPU holds 31.3 GiB of weights, which leaves an
+  80 GB GPU room for the full context.
+
+  MI355X validation has covered text serving only, without filling the 1M-token
+  context.
+
+  On one MI300X (single GPU, TP1), text serving was validated end to end:
+  GSM8K (5-shot, 1,319 questions, `high` effort) scored 97.1%, needle facts
+  were recalled exactly in prompts of up to 115K tokens (depths 0.05 / 0.5 /
+  0.75), `low`/`high`/`max` reasoning and tool calls passed, and MTP drafts
+  accepted 2.58–2.9 tokens. Image input was not exercised. MI300X requires
+  `VLLM_ROCM_USE_AITER=0`: AITER's `fp8_mqa_logits` has no gfx942 variant for
+  Nano's 4 indexer heads (variants need multiples of 16), so the indexer runs
+  the Triton fallback, and MoE runs the OCP-MX emulation Triton experts
+  through vLLM's existing ROCm priority list.
+
+  ## Client usage
+
+  - **Sampling:** use `temperature=1.0`, `top_p=1.0` and `min_p=0.005`. The
+    server doesn't apply `min_p` by default, so send it with each request.
+  - **Reasoning effort:** `low`, `high` (default) or `max`. Other values are
+    rejected, and thinking can't be turned off.
+
+  ```python
+  from openai import OpenAI
+
+  client = OpenAI(base_url="http://localhost:8000/v1", api_key="EMPTY")
+  resp = client.chat.completions.create(
+      model="mistralai/NemoChonk-Nano-95B-A7B-Preview",
+      messages=[{
+          "role": "user",
+          "content": [
+              {"type": "image_url", "image_url": {"url": "https://example.com/chart.png"}},
+              {"type": "text", "text": "Summarize this chart."},
+          ],
+      }],
+      temperature=1.0,
+      top_p=1.0,
+      reasoning_effort="high",
+      extra_body={"min_p": 0.005},
+  )
+  print("reasoning:", resp.choices[0].message.reasoning)
+  print("answer:", resp.choices[0].message.content)
+  ```
+
+  ## References
+
+  - [Model card](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview)
+  - [vLLM support PR](https://github.com/vllm-project/vllm/pull/75326)
+  - [Mistral's vLLM fork](https://github.com/mistral/Mistral5-NemoChonk-Preview)

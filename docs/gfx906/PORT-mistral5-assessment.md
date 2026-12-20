@@ -145,3 +145,46 @@ The two real options for the experts:
 
 Either way the port of the *model code* (the three PRs) is unchanged and still the cheap
 first step; this checkpoint only changes what the weights do once they load.
+
+
+# Port branch — applied state (2026-12-20)
+
+Branch **`gfx906/v0.35.0-mistral5`** from the promoted `main` (`1ae9fcc2db`). The PR
+chain landed, and **the chain is not the one the file lists suggest**.
+
+## Applied, in this order
+
+| # | PR | what | conflicts |
+| - | -- | ---- | --------- |
+| 1 | #75326 | base model (creates `mistral_large5/` + `common/`) | 3 |
+| 2 | #75400 | ROCm gfx950 (patches `mistral_large5/*`) | 4 |
+| 3 | **#75716** | **"[Model] Rename Mistral Large 5 to Mistral 5"** — a dependency none of the three named PRs mentions | 2 |
+| 4 | #75856 | gfx942 (targets the renamed `mistral5/*`) | 2 |
+
+11 conflicts, all resolved; markers clean; sweep PASS; import smoke ok.
+
+**The trap this exposed.** #75716 merged 2026-12-19, *after* the base model, and renames
+`mistral_large5/` → `mistral5/`. The two ROCm PRs were authored before it, so #75400
+patches `mistral_large5/*` while #75856 patches `mistral5/*` — they cannot both be applied
+in their own order. Resolution: `git mv` the tree after #75400 (preserving its edits),
+apply the rename's non-tree parts, then apply the mechanical in-tree identifier rename
+(`mistral_large5`→`mistral5`, `MistralLarge5`→`Mistral5`, `mistral_large_5`, `MISTRAL_LARGE5`).
+
+**And blind `--theirs` would have silently dropped code.** Upstream's rename patch is
+based on a pre-#75400 tree, so for `vllm/config/compilation.py` it offers
+`vllm::mistral5_gdp_attention` where ours holds *two* entries — including
+`vllm::mistral5_amd_gdp_attention`, which #75400 added. Same pattern in the recipe
+(`mi355x: supported`) and the test file (`rocm` parametrisation + `monkeypatch`). Those
+were resolved as **unions**, not theirs. This is the #93 lesson one level up: a
+later-authored patch is not a newer state.
+
+## What remains
+
+1. **`mistral_common` 1.11.7 → 2.0** (#75658) — hard requirement. The checkpoint is native
+   Mistral format (`params.json` + `tekken.json`, no `config.json`).
+2. **Five absent modules**, only one ROCm-relevant: `...experts.rocm_triton_mxfp4_moe`
+   (open #75880); the rest are CUDA-only FlashMLA/FlashInfer, guarded.
+3. **The gfx906 bring-up** — unchanged by this port and still the dominant effort (the
+   MXFP4 experts + FP8 indexer; see the checkpoint addendum above).
+4. **Runtime validation** — nothing here has been loaded yet: no weights are on disk
+   (60.4 GB) and the model code needs (1) before it can even parse a config.
