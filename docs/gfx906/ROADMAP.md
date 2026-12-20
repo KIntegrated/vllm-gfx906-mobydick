@@ -243,11 +243,23 @@ copy is pre-0.34.
 Umbrella. Recon done: inventory, method, risks and the NemoChonk open question are
 in the recon doc.
 
-### D906-2 — port the custom all-reduce (one-shot / two-shot pull) · [#96](../../issues/96)
+### D906-2 — port the custom all-reduce (one-shot / two-shot pull) · [#96](../../issues/96) — **DONE 2026-12-20**
 
-`VLLM_GFX906_CUSTOM_AR=1`; they measure the two-shot at **8.7× over RCCL** at the
-decode payload. Gate: interleaved decode ms/step at the decode payload vs RCCL, at
-TP=2 and TP=4. It is also the transport their DCP uses.
+Ported on `gfx906/v0.36.0-custom-ar` and **validated on this box**: with
+`VLLM_GFX906_CUSTOM_AR=1` the engine logs `Using ['CUSTOM', 'PYNCCL'] all-reduce backends
+… for group 'tp:0'`, the output is **byte-identical** to the RCCL arm (`out_sha1`
+`41b7f6cfae46`, 3/3 reps — so no silent-zero path), and decode is **45.5 vs 40.75 t/s =
+1.118×** (TP=2, dense 27B AWQ, 256 tokens). Their 8.7× is an 8-rank figure at a larger
+payload. Default stays **OFF** here until it is measured at more shapes; their tree
+defaults it on.
+
+The port exposed and fixed a latent crash: `RocmPlatform.is_fully_connected` indexed
+`amdsmi_get_processor_handles()` unchecked, so on a broken-amdsmi boot the first
+custom-AR query killed the engine with `IndexError` (amdsmi was `NOT_INIT` on this
+boot); it now fails closed, leaving collectives on RCCL.
+
+Still open: TP=4 measurement, and a wider payload sweep to pick between `2stage_pull_fused`
+and `1stage_pull` (theirs cross over at ~32 KiB).
 
 ### D906-3 — evaluate the W4A8 kernels + load-time requant hook · [#96](../../issues/96)
 

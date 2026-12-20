@@ -8,6 +8,40 @@ the date an investigation began. Since 2026-09-27 open work is tracked as
 GitHub issues on `KIntegrated/vllm-gfx906-mobydick`; `ROADMAP.md` is the ordered
 index, and closing an item means recording it here and deleting its roadmap line.
 
+## 2026-12-20 (Mistral 5 ported onto 0.36; project-906 pull all-reduce ported and measured)
+
+- **Mistral 5 / NemoChonk ported onto the 0.36 line** (`a23aa2c26b`, `993eb97f2f`,
+  `4ff600ccb1`, `ece9c17777`): upstream **#75326 → #75400 → #75716 → #75856** applied on
+  `gfx906/v0.36.0`. Unlike the 0.35 line, no `create_conv_temporal_state_spec` shim is
+  needed — 0.36 ships `MultiComponentSpec`. Result: the package **imports 28/29 modules**
+  (the miss is the CUDA-only CuTeDSL all-reduce) and `tests/models/mistral` collects
+  **244 tests, 0 errors**. Three port lessons, each of which cost real time:
+  - `git apply -3` **cannot perform a rename whose source is only staged** — it created
+    the `mistral5` paths and left all 12 `mistral_large5` ones behind. Commit the base
+    first, then apply the rename.
+  - **#75716 predates #75400**, so the rename only knows the files #75716 saw: the 12
+    `amd/` modules #75400 added stayed in the old directory (a split package).
+  - The rename has a **third namespace family**, `ml5` (`get_ml5_layer_specs` →
+    `get_mistral5_layer_specs`, `_ml5_flash_params`, …), invisible to a
+    `mistral_large5`/`MistralLarge5` rewrite. An import sweep of a new package is the
+    cheap gate for this whole class.
+- **project-906 pull-model custom all-reduce ported** (`2f63c79008`; issue #96, D906-2):
+  `VLLM_GFX906_CUSTOM_AR`, default **OFF** here (theirs defaults on). Ported from
+  `DodoidOfficial/project-906` (Apache-2.0) — every file carrying the port names the
+  fork and its licence, matching the `mi50-vllm-lab` ports, and README.md's "Ported
+  optimizations" section describes it. Validated on 2×MI50 / TP=2 / dense 27B AWQ: the
+  engine logs `Using ['CUSTOM', 'PYNCCL'] all-reduce backends … for group 'tp:0'`, the
+  output is **byte-identical** to the RCCL arm (`out_sha1` `41b7f6cfae46`, 3/3 reps —
+  which is what rules out the silent-zero failure mode their own comments warn about),
+  and decode is **45.5 vs 40.75 t/s = 1.118×**. Their 8.7× is an 8-rank figure at a
+  larger payload. Their `VLLM_GFX906_ABLATE` seam is **not** ported: it needs
+  `gfx906_ablate.py`, a 338-line diagnostic unrelated to the all-reduce — and that
+  import is what broke the first build.
+- **Latent crash the port exposed, fixed**: `RocmPlatform.is_fully_connected` indexed
+  `amdsmi_get_processor_handles()` unchecked, so on a broken-amdsmi boot (amdsmi was
+  `NOT_INIT` here) the first custom-AR query killed the engine with `IndexError`. It now
+  fails closed — returns `False`, leaving every collective on RCCL.
+
 ## 2026-12-20 (v0.36.0rc1 merge resolved; and a "2x-slow MTP" alarm that was the client's fault)
 
 - **v0.36.0rc1 merge is resolved and gated** on `gfx906/v0.36.0` (`850cfdf489`, merged
