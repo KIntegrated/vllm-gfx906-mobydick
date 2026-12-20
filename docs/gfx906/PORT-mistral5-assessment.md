@@ -375,3 +375,39 @@ rejects it for the symmetric key is `_backend_incompatibility_reason`:
 Triton emulation backend. That means the model can be brought up **today** on this box via
 `{"moe": {"weight": "int4_per_group_32", "activation": null}}`, running the slow fallback,
 which makes a correctness/AQ first-light possible before any new code lands.
+
+
+# The mamba-spec blocker, solved with a shim (2026-12-20)
+
+`amd/gdp.py` imports `create_conv_temporal_state_spec` (upstream: name a conv state's
+Q/K/V parts as components so each can be sharded across TP). Its types
+(`ComponentSpec`/`MultiComponentSpec`/`ConvComponentSpec`) live in trunk's
+`v1/kv_cache_interface.py`, which is **+437/−93** against this fork's base — a core
+KV-component-spec refactor, not a copyable block. The fork does have `MambaSpec` (with
+`tp_replicated`) and `MambaStateDtypeCalculator`/`is_conv_state_dim_first`, so the shim
+needs **no** component types.
+
+Upstream's first statement returns `spec` unchanged when the page is TP-replicated, and on
+one rank there is nothing to shard. So the shim returns `spec` at TP=1 and raises
+`NotImplementedError` otherwise — fail-closed, because a wrong component layout would be
+silent corruption. (The fork's GDN layers do not override `is_kv_cache_tp_replicated`, so
+`tp_replicated` is False here and cannot be the test; TP size is.)
+
+**Result: the ported model tree now imports 29/30 modules**, the sole failure being
+`_all_reduce_wide_residual_cutedsl` (`No module named 'cuda'` — a CUDA-only CuTeDSL file,
+irrelevant on ROCm). The mistral suite collects 174 tests with zero errors, and
+`test_mistral5_component_spec_shim.py` pins the TP=1 behaviour and the refusal.
+
+This is a **TP=1-only** enabler for first-light. TP>1 needs the real
+`kv_cache_interface.py` component-spec machinery backported, which is the same
+infrastructure the rc merge would bring — the honest cost of the port, and the main input
+to the base decision.
+
+## Checkpoint storage (2026-12-20)
+
+`/biglocal` was 95% full holding a 176 GB `models--cyankiwi--Qwen3.8-Flash-Next-AWQ-INT4`
+cache entry (the only copy; removed on request, re-downloadable). That took `/biglocal`
+to **189 GB free**. The NemoChonk base (`mistralai/NemoChonk-Nano-95B-A7B-Preview`,
+63.3 GB, native Mistral format) downloads to
+`/biglocal/models/NemoChonk-Nano-95B-A7B-Preview` — local storage, because loading is
+mmap/random-access heavy and `~/.cache/huggingface` resolves to NFS.

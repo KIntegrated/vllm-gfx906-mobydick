@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# SPDX-FileCopyrightText: Copyright Kevin Read <me@kevin-read.com>
 
 import functools
 from collections.abc import Callable
@@ -12,7 +13,7 @@ import vllm.envs as envs
 from vllm.config.cache import MambaDType
 from vllm.config.mamba import MambaBackendEnum
 from vllm.config.model import ModelDType
-from vllm.distributed import divide
+from vllm.distributed import divide, get_tensor_model_parallel_world_size
 from vllm.logger import init_logger
 from vllm.utils.torch_utils import (
     STR_DTYPE_TO_TORCH_DTYPE,
@@ -22,6 +23,7 @@ from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
+    from vllm.v1.kv_cache_interface import MambaSpec
 
 logger = init_logger(__name__)
 
@@ -416,3 +418,31 @@ class MambaStateCopyFuncCalculator:
     @classmethod
     def kda_state_copy_func(cls):
         return (get_conv_copy_spec, get_temporal_copy_spec)
+
+
+def create_conv_temporal_state_spec(
+    spec: "MambaSpec",
+    conv_parts: dict[str, int],
+    dim_first: bool | None = None,
+    conv_part_max_tp_shards: dict[str, int] | None = None,
+) -> "MambaSpec":
+    """TP=1 backport shim for upstream's component-sharded Mamba state.
+
+    Upstream names the conv state's parts (Q, K, V) as separate components so
+    each can be sharded across TP. That layout needs the component-spec
+    machinery in `v1/kv_cache_interface.py` (ComponentSpec / MultiComponentSpec /
+    ConvComponentSpec), which this fork's 0.35 base does not have.
+
+    On a single rank there is nothing to shard, so the unsharded spec describes
+    the same state and is returned unchanged. Anything else fails loudly rather
+    than silently laying the state out wrongly.
+    """
+    if get_tensor_model_parallel_world_size() == 1:
+        return spec
+    raise NotImplementedError(
+        "upstream's component-sharded Mamba state layout "
+        "(create_conv_temporal_state_spec) is not ported to this fork; it is only "
+        f"valid at TP=1. Got conv_parts={conv_parts}, "
+        f"conv_part_max_tp_shards={conv_part_max_tp_shards}, "
+        f"tp={get_tensor_model_parallel_world_size()}."
+    )
