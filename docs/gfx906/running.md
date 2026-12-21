@@ -239,6 +239,32 @@ The custom ViT path quantises K to q8_0 (~0.9-2.6e-2 absolute error vs an fp32
 reference, 20-25x the fp16 backends), which is the trade being opted out of here;
 see FA-VIT-ACC (#72) and `DEVLOG-vit-window.md`.
 
+
+### An fp32 output head bypasses the custom gfx906 kernel — check `head_dtype`
+
+A checkpoint can ask for an fp32 lm_head (`unemb_logits_in_fp32: true`, which becomes
+`head_dtype: float32`). `LogitsProcessor` then projects with a raw `torch.mm`, which
+**bypasses `rocm_unquantized_gemm_impl` entirely** — and fp16 is the only dtype the custom
+gfx906 kernel accepts. Measured on this box: the head costs **4114 us in fp32 vs 945 us in
+fp16** at the shape that runs every decode step (N=65536, M=4, per rank at TP=4), and the
+head runs once per step plus once per draft token, so it is a throughput-relevant choice.
+
+On NemoChonk-Nano-95B-A7B-Preview an interleaved A/B/A (control arms reproduce to 0.4 %)
+measured **+13.2 % decode** from running the head in the model dtype:
+
+```bash
+vllm serve <mistral5-ckpt> --hf-overrides '{"head_dtype": "model"}' ...
+```
+
+QA battery stays 12/12, and with greedy sampling most reps produce byte-identical output
+across the two settings. The checkpoint's fp32 request is about long-tail accuracy on an
+untied head, so gate adoption on a PPL comparison, not on a short factual battery. Note this
+is configuration, not fork code — no rebuild is involved.
+
+Separately, the fp32 M=4 path is itself poor: 4115 us where a plain `torch.mv` on the same
+operands is 1318 us. Fixing that helps even when fp32 *is* required (see
+`DEVLOG-mistral5-nemochonk.md`).
+
 ### Gemma-4 (VL): per-layer attention backends, and which KV layout to use
 
 Gemma-4's 30 layers split into 25 `sliding_attention` (hd 256) and 5
