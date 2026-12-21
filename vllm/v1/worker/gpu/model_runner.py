@@ -32,7 +32,7 @@ import torch
 import torch.nn as nn
 
 import vllm.envs as envs
-from vllm import gfx906_step_timer
+from vllm import gfx906_ablate, gfx906_step_timer
 from vllm.compilation.breakable_cudagraph import (
     BreakableCUDAGraphWrapper,
     is_breakable_cudagraph_enabled,
@@ -1387,6 +1387,10 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             return 0
 
         compilation_counter.num_gpu_runner_capture_triggers += 1
+
+        # Audit trail for the ablation seams: whether a kernel runs is decided here, so
+        # the boot must say which arms are live (see vllm/gfx906_ablate.py).
+        logger.info(gfx906_ablate.banner())
 
         start_time = time.perf_counter()
         with freeze_gc_for_cudagraph_capture():

@@ -6,11 +6,21 @@ from typing import Any
 import torch
 import torch.distributed
 
+from vllm import gfx906_ablate as ablate
+
 from .parallel_state import get_tp_group
 
 
 def tensor_model_parallel_all_reduce(input_: torch.Tensor) -> torch.Tensor:
     """All-reduce the input tensor across model parallel group."""
+    if ablate.on("ar"):
+        # Marginal-cost seam (VLLM_GFX906_ABLATE=ar): the collective never happens, so
+        # whatever the step pays for it -- kernel, transfer and the inter-rank rendezvous
+        # stall -- is gone. A clone, deliberately: returning `input_` itself would let the
+        # caller's in-place bias add scribble on a producer buffer that is graph-static
+        # under FULL capture. The clone's cost is inside the measurement, so this arm
+        # understates the collective cost slightly. See vllm/gfx906_ablate.py.
+        return input_.clone()
     return get_tp_group().all_reduce(input_)
 
 
