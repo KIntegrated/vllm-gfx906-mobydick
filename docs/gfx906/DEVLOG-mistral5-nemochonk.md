@@ -412,6 +412,46 @@ host *was* near the bottleneck. **Do not quote a step-timer wall as ms/step when
 capture is on**; the module's own docstring says it measures host dispatch around a
 region, which this is.
 
+### Per-family attribution: the dense linears are ~9.4 ms of a 77 ms step, and rocprofv3 cannot profile this process (2026-12-21)
+
+Attempted the per-kernel attribution the arithmetic said was needed. The sanctioned tool
+does not work here: per the `gfx906-rocprofv3-kernel-trace` skill, rocprofv3 collects
+**zero records** for the whole `vllm serve` process (TP=1 in-process included) -- a
+documented open failure -- and the torch profiler is **banned on this box** (three host
+freezes). The skill's prescribed workaround is the focused single-process microbench, so
+that is what the numbers below are: real kernel timings at production shapes, weighted by
+the checkpoint's actual weight bytes.
+
+**Dense fp16 linears: ~9.4 ms of the ~77 ms step (12 %).** 12.56 GiB of 2-D fp16 dense
+weights over 27 shapes; benching `rocm_unquantized_gemm_impl` at M=4 for the top 13
+shapes (96 % of the bytes) and weighting by bytes/4 ranks:
+
+```
+     N       K    GiB   agg%   us/call   per-call GB/s   ms/step
+262144    3072   3.00  23.9     3547.1        454.1          1.77
+  9216    3072   1.69  13.4      130.4        434.1          1.04
+  6144    2048   1.41  11.2       62.9        400.3          0.94
+  2048    2048   0.94   7.5       50.2        167.0          1.51   <- small-K cliff
+  3072    4096   0.89   7.1       65.9        381.6          0.63
+  ...                                                total   9.4
+```
+
+**This settles the W4A8 question quantitatively, and the answer is no.** A perfect 4x
+requant of those linears takes 9.4 ms to ~2.4 ms: a **~7 ms saving, ~9 %**, against a 
+~3x gap to the fork's 110-150 tok/s. Weight traffic is not the gap.
+
+The one real inefficiency found is the **small-K cliff**: shapes at K=1536/2048 reach
+only 157-167 GB/s against 400-460 GB/s for the big-K shapes. It is real and worth fixing
+(2.5x on those), but those shapes are 2-10 % of the bytes, so it is worth <2 ms.
+
+**What is still unattributed: ~68 ms of the step.** Candidates, each needing its own
+microbench: the MoE (29 layers x 10 experts, MXFP4 W4A16 kernel), the sparse MQA
+attention plus the new Triton logits and the radix top-k, the per-layer all-reduce at
+TP=4 (72 layers x 2+), and the norms/activations. First-order arithmetic bounds each of
+them to single-digit ms, which is exactly the contradiction left to resolve -- so the
+next step is to microbench each family in isolation at production shapes, as above,
+rather than to keep bounding them.
+
 ### Still to do
 
 - **D906-6: CLOSED** — see "Root cause" above. The model produces coherent text;
