@@ -13,6 +13,7 @@ from vllm.config.model import ModelDType
 from vllm.forward_context import get_forward_context
 from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivation
 from vllm.model_executor.layers.layernorm import RMSNormGated
+from vllm.models.mistral.mistral5.amd._dbg import dbg
 from vllm.model_executor.layers.linear import (
     MergedColumnParallelLinear,
     RowParallelLinear,
@@ -520,6 +521,9 @@ class MistralGDPAttention(GatedDeltaNetAttention):
             [(self.q_dim + self.k_dim + self.v_dim) // self.tp_size, output_dim], dim=-1
         )
         gate_logits, _ = self.w_decay_beta(hidden_states)
+        dbg("gdp_mixed_qkv", mixed_qkv, self.prefix)
+        dbg("gdp_gate", gate, self.prefix)
+        dbg("gdp_gate_logits", gate_logits, self.prefix)
         output = hidden_states.new_empty(hidden_states.size(0), output_dim)
         torch.ops.vllm.mistral5_amd_gdp_attention(
             mixed_qkv,
@@ -527,7 +531,11 @@ class MistralGDPAttention(GatedDeltaNetAttention):
             output,
             layer_name=_encode_layer_name(self.prefix),
         )
-        output, _ = self.o_proj(self.o_norm(output, gate))
+        dbg("gdp_core_out", output, self.prefix)
+        normed = self.o_norm(output, gate)
+        dbg("gdp_o_norm", normed, self.prefix)
+        output, _ = self.o_proj(normed)
+        dbg("gdp_o_proj", output, self.prefix)
         return output
 
 

@@ -272,8 +272,41 @@ and mis-attributed the cause to the norm (its own math is fp32; see
 token, so short prompts behave normally. Our NaN is at a 27-token prompt, so it is a
 different fault; that layout fix is still worth porting before long-context work.
 
-Next: instrument inside the GDP/DSA attention path (indexer logits, fp8 KV cache
-write/read, the sparse MQA call) to find which stage injects the NaN.
+**Progress 2026-12-21 (c): the NaN is inside the sparse (DSA) attention call.**
+
+The stage probe now labels each layer, and the trace is unambiguous:
+
+```
+[STAGE] Mistral5DecoderLayer#0  attn_residual_write  amax=1077  nan=0
+[STAGE] Mistral5DecoderLayer#1  attn_residual_write  amax=1014  nan=0
+[STAGE] Mistral5DecoderLayer#2  moe_update           amax=3970  nan=0
+[STAGE] MistralSparseMQAAttention#3  dsa_attn_out    amax=nan   nan=3   <- first NaN
+[STAGE] MistralSparseMQAAttention#3  dsa_o_proj      amax=nan   nan=3072
+```
+
+Layers 0–2 (GDP) are clean and finite. The first NaN is in layer 3 — the first
+**sparse** layer — at `self.attn(q, k, v)`, and only **3 elements** of it. `dsa_q`,
+`dsa_k`, `dsa_v` and the indexer's top-k buffer never trip, so the projections, the
+norm, the MoE and the indexer are all exonerated; `dsa_o_proj` and every later stage
+are propagation. So the fault is in `SparseMQAImpl.forward` →
+`triton_sparse_mqa_fp8_fwd` over the fp8 DS MLA KV cache.
+
+Three elements is a small, specific corruption, not a systemic one — the shape of a
+wrong or uninitialised read rather than an arithmetic overflow (in fp16 the ceiling
+is 65504 and the clean layers sit at 1014–3970). Prime suspect: an E4M3 byte that
+decodes to NaN — `e4m3fn` reserves exp=1111/mant=111 for NaN, and the read path
+(`_read_half` in `sparse_mqa_triton.py`) does a bitcast-and-multiply, so a
+never-written byte gives NaN rather than garbage-but-finite.
+
+Next: probe inside `SparseMQAImpl.forward` — dump the dequantised KV rows and the
+`indices`/`counts` the call receives, and check the fp8 scale tail for
+uninitialised bytes. Note `--kv-cache-dtype` cannot be used to sidestep this: the
+backend accepts only `auto`/`bfloat16`/`fp8_ds_mla`, and `bfloat16` is rejected
+because it conflicts with `--dtype float16`.
+
+**Instrumentation:** `vllm/models/mistral/mistral5/amd/_dbg.py` plus `dbg(...)` calls
+in `amd/model.py`, `amd/gdp.py` and `amd/sparse_mqa.py`, all gated by
+`VLLM_GFX906_NAN_PROBE=1`. Temporary bring-up tooling — remove it when D906-6 closes.
 
 ### D906-2 — port the custom all-reduce (one-shot / two-shot pull) · [#96](../../issues/96) — **DONE 2026-12-20**
 

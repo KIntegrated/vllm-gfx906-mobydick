@@ -14,6 +14,7 @@ from vllm.config.cache import CacheDType
 from vllm.model_executor.layers.attention import Attention
 from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivation
 from vllm.model_executor.layers.linear import QKVParallelLinear, RowParallelLinear
+from vllm.models.mistral.mistral5.amd._dbg import dbg
 from vllm.models.mistral.mistral5.amd.indexer import Mistral5Indexer
 from vllm.models.mistral.mistral5.amd.sparse_mqa_fp8_cache import (
     FP8_ROW_BYTES,
@@ -362,11 +363,20 @@ class MistralSparseMQAAttention(nn.Module):
     ) -> torch.Tensor:
         qkv, _ = self.qkv_proj(hidden_states)
         q, k, v = qkv.split([self.q_size, self.kv_size, self.v_size], dim=-1)
+        dbg("dsa_q", q, self)
+        dbg("dsa_k", k, self)
+        dbg("dsa_v", v, self)
         if self.indexer is not None:
             indexer_input = (
                 hidden_states if normed_hidden_states is None else normed_hidden_states
             )
             assert isinstance(indexer_input, torch.Tensor)
             self.indexer(indexer_input)
-        output, _ = self.o_proj(self.attn(q, k, v))
+            buf = getattr(self.attn, "topk_indices_buffer", None)
+            if buf is not None:
+                dbg("dsa_topk_idx", buf.to(torch.float32), self)
+        attn_out = self.attn(q, k, v)
+        dbg("dsa_attn_out", attn_out, self)
+        output, _ = self.o_proj(attn_out)
+        dbg("dsa_o_proj", output, self)
         return output

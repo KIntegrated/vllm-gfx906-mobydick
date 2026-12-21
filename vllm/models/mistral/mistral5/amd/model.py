@@ -238,18 +238,9 @@ _NAN_PROBE = bool(os.environ.get("VLLM_GFX906_NAN_PROBE"))
 
 def _dbg(tag: str, layer: object, t: object) -> None:
     """TEMPORARY diagnostic: report non-finite values and fp16-ceiling outliers."""
-    if not _NAN_PROBE or not isinstance(t, torch.Tensor) or not t.numel():
-        return
-    with torch.no_grad():
-        amax = t.abs().amax().item()
-        nan = int(torch.isnan(t).sum())
-        inf = int(torch.isinf(t).sum())
-    if nan or inf or amax > 1000.0:
-        print(
-            f"[STAGE] {getattr(layer, 'prefix', '?')} {tag} amax={amax:.4g} "
-            f"nan={nan} inf={inf}",
-            flush=True,
-        )
+    from vllm.models.mistral.mistral5.amd._dbg import dbg
+
+    dbg(tag, t, layer)
 
 
 class Mistral5DecoderLayer(nn.Module):
