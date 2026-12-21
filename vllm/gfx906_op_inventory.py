@@ -35,6 +35,9 @@ class OpInventory(TorchDispatchMode):
     def __init__(self) -> None:
         self.counts: collections.Counter[str] = collections.Counter()
         self.shapes: collections.Counter[tuple] = collections.Counter()
+        # (op, shape) -> [count, numel, itemsize]; lets elementwise cost be
+        # ranked in bytes rather than assumed.
+        self.aten: dict[tuple, list] = {}
 
     def __torch_dispatch__(self, func, types, args=(), kwargs=None):
         name = str(func)
@@ -43,6 +46,12 @@ class OpInventory(TorchDispatchMode):
             sig = _shape_sig(name, args)
             if sig is not None:
                 self.shapes[(name, sig)] += 1
+        elif name.startswith("aten."):
+            t = next((a for a in args if hasattr(a, "shape") and a.numel()), None)
+            if t is not None:
+                key = (name, tuple(t.shape))
+                rec = self.aten.setdefault(key, [0, t.numel(), t.element_size()])
+                rec[0] += 1
         return func(*args, **(kwargs or {}))
 
 
@@ -113,6 +122,28 @@ def op_inventory_scope(label: str):
         for (name, sig), c in inv.shapes.most_common():
             if name != _GEMM:
                 logger.info("GFX906-OPINV %s  %6d calls  %s %s", label, c, name, sig)
+
+        # ATen population ranked by bytes moved per trace -- the elementwise cost.
+        aten = sorted(
+            inv.aten.items(),
+            key=lambda kv: kv[1][0] * kv[1][1] * kv[1][2],
+            reverse=True,
+        )
+        logger.info(
+            "GFX906-OPINV %s ATen: %d distinct (op, shape), %.0f MiB moved per trace",
+            label,
+            len(aten),
+            sum(r[0] * r[1] * r[2] for _, r in aten) / 2**20,
+        )
+        for (name, shape), (c, numel, esz) in aten[:35]:
+            logger.info(
+                "GFX906-OPINV %s  %6d calls  %-28s %-20s %8.1f MiB/trace",
+                label,
+                c,
+                name,
+                str(shape),
+                c * numel * esz / 2**20,
+            )
 
 
 def capture_with_inventory(manager, *args, **kwargs):

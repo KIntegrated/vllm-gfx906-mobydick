@@ -1080,6 +1080,73 @@ population in the model**, and it is the next thing to size.
 The next measurement is therefore: record **shapes** (not just counts) for the ATen population
 and run it in the mode that exposes it unfused, then convert with measured per-size costs.
 
+### ATen population measured, and two hypotheses falsified (2026-12-21)
+
+**The elementwise population is not the gap.** Recorded `(op, shape)` for the ATen side and
+ranked by bytes moved: **298 MiB/trace, ~150 MiB/step**, with the largest entries
+`aten.unflatten (8,9216)` 48.7 MiB, `aten.slice (2048,3072)` 48.0 MiB,
+`aten.mul (8,3,3072)` 20.2 MiB, `aten.to.dtype (8,3072)` 19.6 MiB over 418 calls. At any
+plausible efficiency that is 1-2 ms. Big *count*, small *bytes* -- so ranking the population by
+launch count was misleading, and ranking it by bytes is what settled it.
+
+**Falsified: "the eager graph breaks are the fork's difference."** This looked excellent: our
+`mistral5/amd/gdp.py:535` is `@eager_break_during_capture`, so the GDP core is excluded from the
+CUDA graph and relaunched eagerly every step -- 32 blocks x 2 calls -- and ours also eager-breaks
+the sparse-MLA path (`rocm_aiter_mla_sparse.py:1549`) and the MXFP4 indexer
+(`rocm_paged_mxfp4_indexer.py:853,918`). It would have explained a launch-bound remainder that no
+byte accounting could find. **But the fork does the same thing**:
+`mistral_large5/nvidia/gdp.py:1634` carries the identical decorator on their GDP attention, and
+38 files across their tree use the mechanism. Both sides pay it, so it is not the difference --
+and it was worth the one grep to avoid asserting it.
+
+**Falsified: "552 small GEMMs is the 45 ms."** Measured per-shape at the real dispatch, weighted
+by the inventory's counts: **11.8 ms**, with the 44 %-of-traffic shape running at 438 GB/s.
+
+### Where this leaves the accounting, and why microbenching has run out
+
+```
+  GEMM family (552 calls, per-shape measured)   11.8 ms
+  MoE expert kernel (29 x 370us)                10.7 ms
+  sparse MQA (8 x 241-683us)                     1.9-5.5 ms
+  GDP recurrent (32 x 48.4us)                    1.6 ms
+  output head (fp16)                            ~1 ms
+  all-reduce (200 calls, 3.8 MB/step)            3-8 ms  (estimated)
+  ATen elementwise (~150 MiB/step)              ~1-2 ms
+  ----------------------------------------------------------
+  accounted                                    ~31-41 ms of ~66 ms
+```
+
+**~25-35 ms is still unattributed, and the remaining candidates all require in-situ
+measurement.** The two strongest, neither ever measured here:
+
+1. **The MoE non-expert scaffolding.** `moe_forward` is 56 calls/step. I measured the *expert
+   kernel* (10.7 ms) but never the router, top-k, align/permute, shared expert or epilogue
+   around it. The fork's own split is the warning: of their 5.5 ms MoE, only **2.07 ms is the
+   routed expert kernels** -- the rest is that scaffolding. Ours is unmeasured and could be
+   comparable to the expert kernel itself.
+2. **The DSA indexer** -- `fused_indexer_k_norm_rope` plus the `rocm_fp8_paged_mqa_logits`
+   top-k path, in all 8 DSA layers and in the draft. Never measured in situ.
+
+Also unmeasured: the conv1d update (32 GDP layers; my bench still faults on the conv-state
+layout), the DSA top-k/metadata prep, and the MTP draft path (`gen_draft` measured 20 ms of a
+65.7 ms step at PIECEWISE, the largest single *measured* region, still undecomposed).
+
+**The methodological conclusion is the important part.** The fork's 19.39 ms split -- DSA 7.4,
+MoE 5.5, GDP 5.5, dense MLP 0.4, summing to 97 % of the step -- came from a **served ablation**,
+not from microbenches. I have now run the microbench + inventory route to exhaustion: it
+accounts for ~35 of ~66 ms and every remaining candidate needs to be switched off *inside the
+served step* to be measured. Their seam for exactly this is `VLLM_GFX906_ABLATE`, which the
+recon recorded as **not ported**. Porting it is the enabling work, and it is now justified
+precisely because the offline methods have run out.
+
+### Instrument note
+
+`vllm/gfx906_op_inventory.py` plus a 3-line env-gated hook in `capture_model`
+(`vllm/v1/worker/gpu/model_runner.py`) is the tool that produced the per-step op inventory,
+GEMM histogram and ATen ranking. It is a no-op unless `VLLM_GFX906_OP_INVENTORY=1`. Flagging it
+because it touches a core file: happy to drop it, but it earned its keep and both hypotheses
+falsified above came from it.
+
 ### Still to do
 
 - **D906-6: CLOSED** — see "Root cause" above. The model produces coherent text;
