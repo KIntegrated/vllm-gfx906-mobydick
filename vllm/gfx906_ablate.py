@@ -44,6 +44,18 @@ production run)
             this arm measures "collectives minus a ~24 KB copy", i.e. it slightly
             UNDERSTATES the collective cost.
 
+    moe_experts
+            the routed MXFP4 expert kernels alone, in MistralLatentMoE.forward. The
+            gate, latent down-projection, latent norm, up-projection, shared expert and
+            the MoE's own all-reduce all still run -- so ``moe`` minus this prices the
+            non-expert scaffolding, which the reference fork found to be the *larger*
+            half of its MoE cost (3.4 of 5.5 ms).
+
+    moe     the whole MistralLatentMoE: gate, down-projection, routed experts, its
+            all-reduce, latent norm, up-projection and shared expert, replaced by the
+            zeros it would have written. The MoE's own all-reduce goes with it, which is
+            intended; the step shape is unchanged.
+
     Only wired seams are listed. A name that is not here is reported by ``unknown()``
     rather than silently doing nothing, so a typo can never masquerade as a measurement.
 
@@ -68,7 +80,7 @@ import sys
 
 #: Arms that are actually wired to a seam. Add a name only when its seam lands: an arm
 #: listed but inert would make a typo indistinguishable from a measurement.
-ARMS: tuple[str, ...] = ("ar",)
+ARMS: tuple[str, ...] = ("ar", "moe", "moe_experts")
 
 _RAW = os.environ.get("VLLM_GFX906_ABLATE", "") or ""
 

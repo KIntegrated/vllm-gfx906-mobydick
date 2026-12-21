@@ -9,6 +9,7 @@ import torch
 from torch import nn
 from transformers import PreTrainedConfig
 
+from vllm import gfx906_ablate as ablate
 from vllm.config import VllmConfig
 from vllm.model_executor.layers.fused_moe import FusedMoEFactory, GateLinear
 from vllm.model_executor.layers.fused_moe.activation import MoEActivation
@@ -217,9 +218,24 @@ class MistralLatentMoE(nn.Module):
         router_input: torch.Tensor,
         down_proj_input: torch.Tensor | QuantizedActivation,
     ) -> tuple[torch.Tensor, torch.Tensor]:
+        if ablate.on("moe"):
+            # Marginal-cost seam (VLLM_GFX906_ABLATE=moe): the whole latent MoE -- gate,
+            # down-proj, routed experts, its own all-reduce, latent norm, up-proj and
+            # the shared expert -- is replaced by the zeros it would have written. Its
+            # all-reduce therefore goes with it, which is intended; the step *shape* is
+            # unchanged.
+            routed_zeros = torch.zeros_like(ffn_input)
+            return routed_zeros, torch.zeros_like(routed_zeros)
         router_logits, _ = self.gate(router_input)
         routed_input, _ = self.routed_expert_down_proj(down_proj_input)
-        routed = self.experts(routed_input, router_logits)
+        if ablate.on("moe_experts"):
+            # Marginal-cost seam (VLLM_GFX906_ABLATE=moe_experts): the routed MXFP4
+            # expert kernels alone. Gate, down-proj, latent norm, up-proj, shared expert
+            # and the MoE all-reduce all still run, so `moe` minus this prices the
+            # scaffolding.
+            routed = torch.zeros_like(routed_input)
+        else:
+            routed = self.experts(routed_input, router_logits)
         up_proj_input = self.routed_expert_norm(routed)
         if self.up_proj_k_pad:
             up_proj_input = torch.nn.functional.pad(

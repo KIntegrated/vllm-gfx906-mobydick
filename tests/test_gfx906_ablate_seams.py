@@ -33,6 +33,11 @@ REPO = Path(__file__).resolve().parents[1]
 #: commit that wires a seam; ``test_every_arm_has_a_registered_site`` fails otherwise.
 SEAM_SITES: dict[str, tuple[str, str]] = {
     "ar": ("vllm/distributed/communication_op.py", 'ablate.on("ar")'),
+    "moe": ("vllm/models/mistral/mistral5/amd/moe.py", 'ablate.on("moe")'),
+    "moe_experts": (
+        "vllm/models/mistral/mistral5/amd/moe.py",
+        'ablate.on("moe_experts")',
+    ),
 }
 
 
