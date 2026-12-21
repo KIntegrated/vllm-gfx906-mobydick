@@ -596,6 +596,46 @@ decode graph are exactly the shape of bug we would not see by benching families 
 isolation -- **check our dispatch for triton_matmul/rocBLAS fallbacks before porting more
 kernels**, since it is cheaper and they have already shown it pays.
 
+### The dense-dispatch check: clean for every major shape, plus ~3.1 GiB of the dense weights are vision-only (2026-12-21)
+
+Ran the fork's lead ("no triton_matmul or rocBLAS nodes") against our real dispatch. Method:
+`rocm_unquantized_gemm_impl` with `triton_matmul` and `torch.nn.functional.linear` replaced
+by raisers, for every text-path dense shape at M=4 (MTP verify) and M=1 (draft). A second
+pass labelled the branch by patching `_gfx906_spec_gemv_m4` too, but that variant reports
+"the gate was consulted", not "the gate succeeded" -- the first pass is authoritative.
+
+**Result: every major shape takes the custom gfx906 kernel at M=4.** No triton_matmul, no
+rocBLAS, no wvSplitK on the main path. (`on_gfx9()` returns **False** on gfx906, so the
+`wvSplitK` branch is correctly skipped -- a comment nearby warns it is unsupported on this
+arch, and it is.)
+
+Exactly **two** real fallbacks, both explained by the gate rather than a bug in the
+mainline path:
+
+| shape | copies | falls back at | why |
+|---|---|---|---|
+| `routed_expert_up_proj` 3072x768 | 29 | **M=4** | K=768 is not a multiple of 512 (`k % 1024 != 0 and k % 512 != 0` -> None) |
+| `ffn.w2` 3072x12288 | 4 | **M=1** | K=12288 not in the long-K whitelist `(10240, 17408)`, and the m4 gate needs n>=2 |
+
+At M=1 everything else takes `llmm1` (fine). Both fallbacks are worth ~1-2 ms of the step
+combined and the second is a one-line fix (add 12288 to that whitelist); K=768 is not
+fixable by whitelisting and is also rejected by the fork's own W4A8 kernels.
+
+**So the dense-dispatch lead is a NEGATIVE result, and an important one:** the 4-5x gap is
+not explained by shapes falling through to slow GEMMs. The fork's "dense-dispatch fixes"
+are already essentially present in our tree. That removes the cheapest explanation and
+points the remaining effort where the user already aimed it: the Triton-vs-HIP attention
+kernels.
+
+**Correction to my own dense estimate.** The shape inventory, now read *with tensor names*,
+shows ~3.09 GiB of the 12.56 GiB I called "dense linears" is the **vision encoder**
+(`vision_encoder.transformer.*`, plus `patch_merger`, plus `vision_language_adapter`),
+which a text-only request never reads; and a further 3.00 GiB is `tok_embeddings` (a gather,
+not a GEMM). So the *per-step* text dense traffic is ~6.5 GiB of per-layer projections plus
+the lm_head, not 12.56 GiB. The earlier "dense linears are ~9.4 ms of the step" was
+therefore inflated; the honest figure is nearer 5-6 ms, and the W4A8 win scales down with
+it. Recorded because the earlier number is already in this log and someone will quote it.
+
 ### Still to do
 
 - **D906-6: CLOSED** — see "Root cause" above. The model produces coherent text;
