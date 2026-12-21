@@ -37,6 +37,7 @@ from vllm.v1.worker.workspace import current_workspace_manager
 
 if current_platform.is_rocm():
     from vllm.platforms.rocm import (
+        _ON_GFX906,
         _ON_GFX942,
         _ON_GFX950,
         _ON_GFX1151,
@@ -45,6 +46,7 @@ if current_platform.is_rocm():
         get_cdna_version,
     )
 else:
+    _ON_GFX906 = False
     _ON_GFX942 = False
     _ON_GFX950 = False
     _ON_GFX1151 = False
@@ -885,8 +887,12 @@ def rocm_fp8_paged_mqa_logits(
 
     # Block-flat (NORMAL) caches take the Triton path: C4A by ratio, others
     # by explicit cache_layout. Flash/DSv3.2 also skip insert but write SHUFFLE.
+    # gfx906 takes it too: it has no fp8 matrix cores, so `tl.dot` on fp8 lowers
+    # to the f32 path there (verified against the torch ref, max|diff| 5e-7), and
+    # the torch fallback below is a per-page Python loop calling `.item()` -- a
+    # host sync that is both slow and impossible to capture in a CUDA graph.
     if (
-        (_ON_GFX950 or _ON_GFX942)
+        (_ON_GFX950 or _ON_GFX942 or _ON_GFX906)
         and block_size > 1
         and (cache_layout == "NORMAL" or _indexer_k_is_c4a_block_flat(compress_ratio))
     ):
