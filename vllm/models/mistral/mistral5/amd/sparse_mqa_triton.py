@@ -186,7 +186,9 @@ def _run_sparse_mqa(
     if topk_length is not None:
         assert topk_length.shape == (tokens,) and topk_length.is_contiguous()
     if out is None:
-        out = torch.empty(q.shape, dtype=q.dtype, device=q.device)
+        # In the caller's dtype, not q's: q has already been staged to bf16, and
+        # writing an fp16 result through it would round twice.
+        out = torch.empty(q.shape, dtype=out_dtype or q.dtype, device=q.device)
     assert out.shape == q.shape and out.stride(-1) == 1
     max_logits = torch.empty((tokens, heads), dtype=torch.float32, device=q.device)
     lse = torch.empty_like(max_logits)
