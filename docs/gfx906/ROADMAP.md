@@ -247,34 +247,33 @@ the remaining work is `D906-6`.
 
 ### D906-6 — make NemoChonk produce coherent text · [#96](../../issues/96)
 
-**Localised 2026-12-21: the NaN is created in `RMSNormGated`.**
+**Progress 2026-12-21 (b): the non-expert linears were the first defect.**
 
-The logits are NaN — the logprobs endpoint refuses to serialise them ("Out of range
-float values are not JSON compliant: nan"), which is why every generated token
-detokenizes to nothing while `usage` counts them. A forward-hook probe (injected via a
-venv `.pth`, no source edits) narrowed the first non-finite output to `RMSNormGated`:
-384/384 elements NaN, with every later module — GDP attention, `GateLinear`,
-`ReplicatedLinear` — inheriting it.
+The checkpoint publishes routed experts as real OCP MXFP4 (U8 + U8 E8M0 per 32) and
+**everything else as BF16 + FP32 `qscale_weight`**. Our config sent those BF16
+projections down modelopt's MXFP8 path (fp8 weights + an fp8 GEMM gfx906 does not have)
+merely because `params.json` carries a `quantization` block. Serving them in fp16 — as
+the fork's doc describes ("the rest of the model is served in FP16") — is `3f3b39c18d`.
 
-This is an **fp16-precision** failure, not a kernel or loader bug: the model is
-bf16-native, but **bf16 is unusable on gfx906** — `torch.layer_norm` rejects it with
-"expected scalar type Float but found BFloat16" — so fp16 is forced, and the gated norm
-NaNs at fp16 precision. Fix shape: make the norm (and the gate/silu branch) accumulate
-in fp32, the same pattern the fork already uses for other fp16 paths.
+**Effect: the model emits real tokens now** instead of empty strings, and the NaN is no
+longer immediate. Early layers are clean and finite (amax 1020–3786, i.e. fp16 outliers
+but not overflow). The first non-finite value has moved to **`attn_out`** — the GDP
+attention output — so the remaining defect is in the attention path.
 
-Ruled out, each with a measurement:
+**Instrument:** the decoder layer now has an env-gated stage probe
+(`VLLM_GFX906_NAN_PROBE=1`) reporting amax/nan/inf after each stage. This was necessary
+because module-level forward hooks are blind to the model's fused kernels — they are
+plain functions, not Modules — which is why the first probe stopped at `RMSNormGated`
+and mis-attributed the cause to the norm (its own math is fp32; see
+`_fla_rms_norm_gated` / `layernorm_guard.py`, which loads as `.to(tl.float32)`).
 
-| suspect | verdict |
-|---|---|
-| ported MXFP4 MoE kernels | **correct** — parity vs the dequant reference: W4A16 cos=1.000000, W4A8 cos=0.99997, HIP-graph replay exact, edge cases (padding rows, zero scales) clean |
-| config adaptation + layer pattern | **correct** — their stage-1 test passes on our tree once the `mistral_large5`→`mistral5` rename is accounted for |
-| bf16 itself | matmul is finite and matches fp16; it is `torch.layer_norm` that refuses bf16 |
-| Triton fp8 | `tl.float8e4nv` on gfx906 is the correct 448-max format (torch's `e4m3fnuz` is the 240-max one, and would NaN above it) |
-| MXFP8 `e4m3fn`→`e4m3fnuz` weight reinterpretation | correct — it compensates the 2x via the E8M0 exponent by design |
-| the packed-layout weight loader | **was missing** and is now fixed (`70779d9565`): the generic loader does not re-view the e8m0 scale dtype and shards w2 on the wrong axis |
+**Not our bug, but worth knowing:** the fork's `dd18712e01` (flat indexer K cache read as
+16x16 preshuffled) is a *long-context* defect — below 2048 tokens the top-k keeps every
+token, so short prompts behave normally. Our NaN is at a 27-token prompt, so it is a
+different fault; that layout fix is still worth porting before long-context work.
 
-Next: patch the fp16 norm path to accumulate in fp32, then re-run the NaN probe to
-confirm the trail is clean before looking at output quality.
+Next: instrument inside the GDP/DSA attention path (indexer logits, fp8 KV cache
+write/read, the sparse MQA call) to find which stage injects the NaN.
 
 ### D906-2 — port the custom all-reduce (one-shot / two-shot pull) · [#96](../../issues/96) — **DONE 2026-12-20**
 
