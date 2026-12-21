@@ -1,4 +1,4 @@
-# Mistral 5 / NemoChonk-Nano-95B-A7B on gfx906 — boots and emits tokens; one NaN left in the sparse-MQA kernel
+# Mistral 5 / NemoChonk-Nano-95B-A7B on gfx906 — coherent output; the decode step is dominated by the GDP mixer's eager break (PIECEWISE)
 
 > Branch `gfx906/v0.36.0-custom-ar` off `main` (1ae9fcc2db) · model
 > `/biglocal/models/NemoChonk-Nano-95B-A7B-Preview` (identical to
@@ -225,6 +225,50 @@ inside a capture. This is the **next perf lever** -- and the 4.8 tok/s above sho
 read as the eager baseline, not the model's ceiling. The engine log suggests
 `CUDA_LOG_FILE=stderr` to name the offending op.
 
+## 2026-12-21 — performance: attributing the decode step
+
+**VERDICT:** `OPEN` — the GDP mixer is ~40-46 ms of a ~57-64 ms step under PIECEWISE, but
+whether that survives production FULL capture is UNRESOLVED (see the `gdp_mixer` entry).
+**GATE:** interleaved serve A/B/A, `_ablate_measure.py --min-steps 60` (the drift floor is
+7-10 ms, so A/B alone cannot decide). Standalone microbenches are **launch-regime evidence**
+only and were wrong in *both* directions here (MoE over-reported 4-10x, GDP under-reported
+~30x) — see the `gfx906-op-inventory` skill.
+
+**HYPOTHESIS:** if each family is priced by a graph-replay microbench, the sum will identify
+the decode bottleneck. **FALSIFIED** — three arms removing measured GPU work moved the step by
+less than the drift floor, one family was under-reported by ~30x, and the step turned out to
+be set by an eager graph break rather than by captured kernel throughput.
+
+**Verdict index for this session's sub-entries** (the contract wants one `VERDICT:` per entry;
+this log has ~30 sub-findings, so the index is the single-grep target and inline verdicts sit on
+the load-bearing ones). `grep -A40 'Verdict index'` is "what did and didn't work here".
+
+| sub-entry | verdict |
+|---|---|
+| Performance: eager baseline and the ladder | `SHIPPED` — ladder is the kept result (4.82 -> 16.61 -> 32.39 -> ~38) |
+| Where the step time goes (step timer) | `SUPERSEDED` by the ablation arms |
+| Indexer-logits fallback: upstream had the kernel | `SHIPPED` — widened the gate to `_ON_GFX906`; numerics 4.8e-07, graph-capture OK |
+| Is the fork's speed a W4A8 effect? | `NEUTRAL` — as a byte/bandwidth effect it is <10 % |
+| Step timer is host-only under FULL | `SHIPPED` — caveat kept, and it is why arms run at PIECEWISE |
+| Per-family attribution (dense ~9.4 ms) | `SUPERSEDED` — vision weights + `tok_embeddings`; real GEMM family 11.8 ms |
+| MoE family measured | `SUPERSEDED` — served MoE is ~0-2.6 ms, not 10.7 |
+| Benched the fork's W4A8 kernels | `NEUTRAL` — 2.5-4.2x standalone, not wired, does not close the gap |
+| Same checkpoint as the fork? | `SHIPPED` — confirmed identical |
+| Dense-dispatch check | `SHIPPED` — no rocBLAS/triton on major shapes; the audit is the artifact |
+| Both dispatch fixes landed | `NEUTRAL` — routing verified, effect below the noise floor |
+| Sparse-MQA: count is 8, HIP port not justified | `NEUTRAL` — closed question; theirs is slower |
+| Graph-replay method / "GDP is not the gap" | method `SHIPPED`; GDP claim `SUPERSEDED` (~30x low) |
+| fp32 output head bypasses the dispatch | `OPEN` — +13.2 % gate-passed, adoption owes the PPL gate |
+| Per-step op inventory (552 GEMMs, 200 AR) | `SHIPPED` — the tool and the finding |
+| Fork owner's invocation | `SHIPPED` — resolves their topology and env surface |
+| Their cudagraph config (mode:0) | `NEUTRAL` — tested, ~10 % slower here |
+| Per-shape GEMM histogram | `SHIPPED` — 11.8 ms; the 44 % shape runs at 438 GB/s |
+| ATen population | `NEUTRAL` — ~150 MiB/step, not the gap (in either direction) |
+| Ablation seams ported | `SHIPPED` — 11 tests, runtime banner verified |
+| MoE arms wired; timer-reading flaw | `SHIPPED` — the flaw is now a rule in `DEVLOG-step-timer.md` |
+| The MoE arm inverts the model | `NEUTRAL` — MoE is not the bottleneck (PIECEWISE-qualified) |
+| **It is the GDP mixer** | **`OPEN`** — ~40-46 ms at PIECEWISE; production-FULL unresolved |
+
 ### Performance: the eager baseline, and the ladder off it (2026-12-21)
 
 `DodoidOfficial/project-906` reports **110-150 tok/s** decode on 4x MI50 TP=4 for this
@@ -413,6 +457,11 @@ capture is on**; the module's own docstring says it measures host dispatch aroun
 region, which this is.
 
 ### Per-family attribution: the dense linears are ~9.4 ms of a 77 ms step, and rocprofv3 cannot profile this process (2026-12-21)
+
+> **SUPERSEDED** — the 9.4 ms figure counted the vision encoder and `tok_embeddings` as
+text-side dense linears (corrected below: ~3.1 GiB of the weight bytes are vision-only and
+`tok_embeddings` is a gather, not a GEMM), and the per-shape GEMM histogram later put the
+whole text GEMM family at **11.8 ms**. The rocprofv3 finding stands.
 
 Attempted the per-kernel attribution the arithmetic said was needed. The sanctioned tool
 does not work here: per the `gfx906-rocprofv3-kernel-trace` skill, rocprofv3 collects
@@ -752,6 +801,11 @@ sparse MQA.
 
 ### Graph-replay measurement: the right timing mode, and GDP is not the gap (2026-12-21)
 
+> **SUPERSEDED on GDP — do not quote the heading.** The 1.55 ms figure was the FLA *recurrent
+> kernel alone* (48.4 us x 32). The `gdp_mixer` arm below prices the whole mixer at
+> **~40-46 ms**, i.e. ~30x larger, because a microbench prices only what it is handed. The
+graph-replay method itself stands and is still the right timing mode for a single op.
+
 **Method that works.** A wall loop measures host dispatch; graph replay measures what
 production FULL capture actually runs. Capturing N calls inside one graph and replaying it
 amortizes the single replay launch over N. Validated against the wall loop on the two ops
@@ -801,6 +855,11 @@ the conv-state layout), **norms/activations** (many small ops per layer), and th
 router/top-k** (the fork's split shows router+top-k+epilogue as most of its MoE time).
 
 ### FOUND: the fp32 output head bypasses the gfx906 dispatch (2026-12-21)
+
+**VERDICT:** `OPEN` — measured and recipe-documented, but not adopted. **GATE:** interleaved
+serve A/B/A (baseline arms reproduced to 0.4 %), **+13.2 % decode**, QA 12/12. Adoption still
+owes the PPL gate, because the checkpoint asked for fp32 logits on an untied head and a
+12-question battery cannot resolve long-tail accuracy.
 
 **This is where a large part of the unattributed time goes, and it is a dispatch/dtype
 choice, not a kernel.**
@@ -1149,6 +1208,10 @@ falsified above came from it.
 
 ### Ablation seams ported; the first arm kills the all-reduce suspect (2026-12-21)
 
+**VERDICT:** `SHIPPED` (the seams and their tests) · **GATE:** `tests/test_gfx906_ablate_seams.py`
+(11 passed, including the call-site gate) plus a runtime banner check. The arm's *result* is
+`NEUTRAL`: 200 collectives removed, no effect.
+
 **The port.** `vllm/gfx906_ablate.py` (attributed to DodoidOfficial/project-906), the `ar` seam in
 `vllm/distributed/communication_op.py`, the boot banner in `capture_model`, and
 `tests/test_gfx906_ablate_seams.py` (**8 passed**). Design points carried over because each is
@@ -1253,6 +1316,12 @@ Consequences, which are the point of this entry:
 
 ### The MoE arm inverts the model: the step is NOT GPU-throughput-bound (2026-12-21)
 
+> **QUALIFIED.** True as measured, under PIECEWISE: removing captured GPU work (200
+> collectives; up to 10.7 ms of MoE expert work) moved the step by less than the drift floor.
+> It does **not** generalise to the production config — the GDP mixer's eager break
+> short-circuits under FULL, so under FULL the step may well be dispatch-bound rather than
+> slack-bound. The MoE conclusion (served cost ~0-2.6 ms, not 10.7) stands either way.
+
 **Measurement fixed first.** `docs/gfx906/_ablate_measure.py` drives one long request and reads
 only windows past its prefill (``steps`` in the report is cumulative, so filtering on it is
 exactly that), and the arm boots now set ``VLLM_GFX906_STEP_TIMER_EVERY=20`` so a 512-token
@@ -1307,7 +1376,37 @@ GDP mixer's whole per-layer cost, eager path included) or a direct measurement o
 region's dispatch cost -- and it should be run interleaved, A,B,A, because the drift floor is now
 known to be 4.8 ms. Until then no arm's delta is claimable.
 
-### It is the GDP mixer -- ~40-46 ms of a ~57-64 ms step (2026-12-21)
+### It is the GDP mixer -- ~40-46 ms of a ~57-64 ms step under PIECEWISE (2026-12-21)
+
+**VERDICT:** `OPEN`. **GATE:** interleaved serve A/B/A at PIECEWISE (borderline: see the
+caveat below, which is why it is not `SHIPPED`).
+
+**CAVEAT ADDED AFTER THIS MEASUREMENT — read it before quoting the number.**
+`eager_break_during_capture` (`vllm/compilation/breakable_cudagraph.py`) **short-circuits
+under FULL**:
+
+```python
+if get_forward_context().cudagraph_runtime_mode == CUDAGraphMode.FULL:
+    return fn(*args, **kwargs)   # no break -- the region is captured normally
+```
+
+Mechanism, for why PIECEWISE pays it: the module docstring says the captured artifact is *"a
+list of zero-arg callables -- the bound `CUDAGraph.replay` for graph segments, or **the user fn
+for eager segments** -- replayed in order at inference time."* So in a breakable capture the
+mixer's Python function is re-invoked every step and each of its ~25 inner ops is re-dispatched
+(~64 calls x ~25 ops ~= 1600 launches/step). That matches the `aten.to.dtype` 1569,
+`sigmoid` 490, `mul` 496 population the op inventory found, and 1600 x ~25 us ~= the ~40 ms
+measured. The break exists because `_forward_core` branches on **host-side metadata values**
+(`num_spec_decodes`, `num_prefills`, `num_decodes`), so the op set is not statically capturable.
+
+Our production config is `FULL_AND_PIECEWISE`, so **decode runs FULL and the GDP mixer is
+captured normally**; the break (and therefore the per-op dispatch cost) is a **PIECEWISE**
+property. This arm necessarily ran at PIECEWISE, because that is where the step timer is
+wall-true. So the ~40-46 ms is **70 % of the PIECEWISE step**, and it is **UNKNOWN** how much
+survives under FULL. Corroborating evidence that some does not: FULL measured *faster* than
+PIECEWISE on this model (38 vs 22-28 tok/s), which is what removing per-op dispatch looks like.
+The deciding measurement is one `gdp_mixer` run under FULL with **spec decode off** (spec-off
+fixes tokens/step at 1, so `ms/token = 1000/tps` with no acceptance confound).
 
 The `gdp_mixer` arm replaces the whole GDP mixer inner work (conv, decay/beta/gate preps, the
 FLA recurrent kernel, norms, o_proj) with the zeros that path already writes when it has no
@@ -1349,20 +1448,24 @@ per-op dispatch. Narrowing the eager break is the next experiment, and it has a 
 
 - **D906-6: CLOSED** — see "Root cause" above. The model produces coherent text;
   the stage probe reports no NaN anywhere.
-- **NemoChonk performance (active work).** Ladder measured: eager 4.82 -> PIECEWISE
-  graphs 16.61 -> +MTP k=3 32.39 -> +FULL_AND_PIECEWISE ~36-42 tok/s (short context);
-  target from the other fork is 110-150. Step budget at PIECEWISE: 65.7 ms/step =
-  20.1 draft + 43.7 target + 2.0 metadata. **Owed: an interleaved ms/step A/B** across
-  the logits-path change and the graph mode, since t/s across boots is confounded by
-  per-process acceptance. Then, in order: (1) explain `gen_draft`'s 6.7 ms per draft
-  token for one MoE layer, (2) long-context decode numbers, (3) the per-layer
-  all-reduce count and whether the MoE is launched per expert.
+- **NemoChonk performance (active).** The step is attributed, not yet fixed. PIECEWISE
+  57-64 ms/step, of which the **GDP mixer's eager break is ~40-46 ms** (A,B,A confirmed,
+  drift floor 7-10 ms). **Next, and it comes before any code: one `gdp_mixer` run under FULL
+  with spec decode off** — `eager_break_during_capture` short-circuits under FULL, so it is
+  unresolved whether that 40 ms is production or a PIECEWISE artifact. If it holds, split it
+  with a `gdp_kernel`-style sub-arm (recurrent kernel vs preps/projections) before choosing
+  between shrinking the break and fusing the mixer's ops. The 4-GPU comparison target is the
+  fork's **73-81 tok/s** (TP4), not the 110-150 I first quoted — that is their 8-GPU TP4xPP2.
+  Ladder: eager 4.82 -> PIECEWISE 16.61 -> +MTP k=3 32.39 -> +FULL_AND_PIECEWISE ~38
+  (fp16 head), against a ~1.9x remaining gap.
 - **Worth hardening while it is fresh:** `_run_sparse_mqa` still guards `-inf` but
   not `+inf` in `safe_max`. No input observed here trips it (all inf counts zero),
   but it is a real `0/0` path and the fix is one `tl.where`.
-- **D906-3 dense half:** the W4A8 dense GEMM (`w4a8_single_gemm_gfx906`,
-  `gfx906_quant_w4a8.py` requant hook) and the sparse-MQA HIP kernels
-  (`sparse_mqa_fp8_gfx906.cu`) are not ported.
+- **D906-3 dense half:** the W4A8 kernels are **ported and benched** (`w4a8_single_gemm_gfx906`,
+  2.5-4.2x standalone) but **not wired** into the model; the `gfx906_quant_w4a8.py` requant
+  hook is the enabling work. Their sparse-MQA HIP kernel is deliberately **NOT** ported --
+  ours is already faster per layer (<=242 us against their ~596). Neither touches the GDP
+  mixer, which is where the time actually is.
 - The fork's **HIP libdevice fixes** (`div_rn` -> `/`, `maxnreg`/`launch_pdl`
   are CUDA-only) for any of their kernels we end up running, and their
   **fp32-island pattern** where fp16 overflows.
