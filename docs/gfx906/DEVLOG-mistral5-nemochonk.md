@@ -1010,6 +1010,76 @@ kernels are launched directly and never reach the ATen dispatcher, so the piecew
 is **552/step in both arms**, which both validates the normalisation and confirms the GEMM
 population as the real target.
 
+### Per-shape GEMM histogram: 11.8 ms/step, so GEMM is not the 45 ms either (2026-12-21)
+
+Extended the inventory to record `(M, K, N)` per GEMM dispatch and rank by **total weight
+bytes per step** (every one of these re-reads its weight). Per step at M=4, 552 calls,
+**3897 MiB** of weights across just **20 distinct shapes**:
+
+| K | N | calls/step | MiB/step | share |
+|---|---|---|---|---|
+| 3072 | **4608** | 64 | 1728.0 | **44 %** |
+| 1024 | 3072 | 128 | 768.0 | 20 % |
+| 3072 | 1024 | 56 | 336.0 | 9 % |
+| 3072 | 3072 | 16 | 288.0 | 7 % |
+| 3072 | 768 | 56 | 252.0 | 6 % |
+| 3072 | 512 | 72 | 216.0 | 6 % |
+| 384 | 3072 | 64 | 144.0 | 4 % |
+| 3072 | 1536 | 16 | 144.0 | 4 % |
+
+Then measured each shape through the real dispatcher (graph replay) and weighted by its
+per-step count:
+
+```
+  K=3072 N=4608   64 calls   64.6 us   438 GB/s   -> 4.13 ms
+  K=1024 N=3072  128 calls   15.0 us   420 GB/s   -> 1.92 ms
+  K=3072 N=1024   56 calls   20.4 us   309 GB/s   -> 1.14 ms
+  ... the rest of the tail                                  -> 4.6 ms
+  ----------------------------------------------------------------
+  GEMM family total: 11.8 ms/step
+```
+
+**Two useful negatives.** The 44 % shape is *efficient* (438 GB/s) -- the dominant traffic is
+not the problem, and being big-K it sits exactly where the GEMV family is strongest. And the
+**K=768 padding is harmless**: the padded shape runs at 420 GB/s, so the earlier "25 % wasted
+traffic" worry did not materialise. The inefficiencies are all small odd shapes
+(K=3072 N=24 at 20 GB/s, K=384 N=3072 at 158, K=3072 N=132 at 91) and together they are
+~1.6 ms -- there is no large win in the GEMM tail.
+
+**All-reduce, the other unmeasured op, is 200 calls/step but tiny payloads:** 144 x (4,3072)
+= 24 KB and 56 x (4,768) = 6 KB, i.e. **3.8 MB/step**. That is latency-bound, not
+bandwidth-bound, so even at a pessimistic 40 us/call it is ~8 ms. Not the gap either.
+
+### The accounting, and the instrument's blind spot
+
+```
+  GEMM family (552 calls, measured)      11.8 ms
+  MoE expert kernel (29 x 370us)         10.7 ms
+  sparse MQA (8 x 242-683us)              1.9-5.5 ms
+  GDP recurrent (32 x 48.4us)             1.6 ms
+  output head (fp16)                     ~1 ms
+  all-reduce (200 calls, 3.8 MB)          3-8 ms (estimated)
+  small ATen ops                          ~1-2 ms
+  ------------------------------------------------
+  accounted                              ~31-41 ms of ~71 ms
+```
+
+**~30-40 ms is still unattributed, and I can now say precisely why: the instrument cannot see
+it.** A TorchDispatchMode sees ATen-level dispatches; **inductor-generated Triton kernels are
+launched directly and never reach the dispatcher**. So the piecewise arm's 1516 dispatches/step
+is an *undercount* of real work, and the method is blind exactly where the remaining time is.
+
+The mode:0 arm exposes it. With no fusion the same step shows **7056 dispatches**, including
+`aten.to.dtype` 1569/step, `aten.mul` 496, `aten.sigmoid` 490, `aten.view` 384,
+`aten.unflatten` 348, `aten.detach` 261 -- the model's per-layer gate/decay/norm/dtype math,
+which inductor turns into Triton kernels that my counter never sees. Those are also the ops
+the gfx906 port has to police: bf16 is unusable here, so fp32<->fp16 conversions appear
+throughout the gates and norms. **`aten.to.dtype` at ~1569 calls/step is the single largest op
+population in the model**, and it is the next thing to size.
+
+The next measurement is therefore: record **shapes** (not just counts) for the ATen population
+and run it in the mode that exposes it unfused, then convert with measured per-size costs.
+
 ### Still to do
 
 - **D906-6: CLOSED** — see "Root cause" above. The model produces coherent text;

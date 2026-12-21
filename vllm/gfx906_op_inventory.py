@@ -20,14 +20,41 @@ from contextlib import contextmanager
 
 from torch.utils._python_dispatch import TorchDispatchMode
 
+_GEMM = "vllm.rocm_unquantized_gemm.default"
+_SHAPE_OPS = frozenset(
+    {
+        _GEMM,
+        "vllm.moe_forward.default",
+        "vllm.all_reduce.default",
+        "vllm.mistral5_amd_gdp_attention.default",
+    }
+)
+
 
 class OpInventory(TorchDispatchMode):
     def __init__(self) -> None:
         self.counts: collections.Counter[str] = collections.Counter()
+        self.shapes: collections.Counter[tuple] = collections.Counter()
 
     def __torch_dispatch__(self, func, types, args=(), kwargs=None):
-        self.counts[str(func)] += 1
+        name = str(func)
+        self.counts[name] += 1
+        if name in _SHAPE_OPS:
+            sig = _shape_sig(name, args)
+            if sig is not None:
+                self.shapes[(name, sig)] += 1
         return func(*args, **(kwargs or {}))
+
+
+def _shape_sig(name: str, args) -> tuple | None:
+    """Shape key for an interesting op: (M, K, N) for the GEMM, per-arg shapes else."""
+    try:
+        if name == _GEMM:
+            x, weight = args[0], args[1]
+            return (x.numel() // x.shape[-1], weight.shape[1], weight.shape[0])
+        return tuple(tuple(t.shape) for t in args if hasattr(t, "shape"))
+    except Exception:
+        return None
 
 
 @contextmanager
@@ -58,6 +85,34 @@ def op_inventory_scope(label: str):
         )
         for name, c in counts.most_common(80):
             logger.info("GFX906-OPINV %s %7d  %s", label, c, name)
+
+        # Weight-bound GEMMs: rank shapes by total weight bytes per captured trace,
+        # which is the cost driver (every one of them re-reads its weight).
+        rows = []
+        for (name, sig), c in inv.shapes.items():
+            if name == _GEMM:
+                m, k, n = sig
+                rows.append((c * n * k * 2, c, m, k, n))
+        rows.sort(reverse=True)
+        logger.info(
+            "GFX906-OPINV %s GEMM: %d distinct shapes, %.0f MiB of weights per trace",
+            label,
+            len(rows),
+            sum(r[0] for r in rows) / 2**20,
+        )
+        for total, c, m, k, n in rows[:30]:
+            logger.info(
+                "GFX906-OPINV %s  %6d calls  M=%-3d K=%-6d N=%-6d  %8.1f MiB/trace",
+                label,
+                c,
+                m,
+                k,
+                n,
+                total / 2**20,
+            )
+        for (name, sig), c in inv.shapes.most_common():
+            if name != _GEMM:
+                logger.info("GFX906-OPINV %s  %6d calls  %s %s", label, c, name, sig)
 
 
 def capture_with_inventory(manager, *args, **kwargs):
