@@ -1307,6 +1307,44 @@ GDP mixer's whole per-layer cost, eager path included) or a direct measurement o
 region's dispatch cost -- and it should be run interleaved, A,B,A, because the drift floor is now
 known to be 4.8 ms. Until then no arm's delta is claimable.
 
+### It is the GDP mixer -- ~40-46 ms of a ~57-64 ms step (2026-12-21)
+
+The `gdp_mixer` arm replaces the whole GDP mixer inner work (conv, decay/beta/gate preps, the
+FLA recurrent kernel, norms, o_proj) with the zeros that path already writes when it has no
+attention metadata. Interleaved A,B,A, measured with `_ablate_measure.py --min-steps 60`:
+
+| arm | ms/step | unaccounted |
+|---|---|---|
+| A3 baseline | **64.38** | 42.89 |
+| **B `gdp_mixer`** | **17.89** | **-0.65** |
+| A4 baseline | **57.04** | 38.51 |
+
+The two baselines differ by 7.3 ms; the arm sits **39-46 ms below either of them**, i.e. 5-6x the
+drift. `unaccounted` collapsing from ~43 ms to ~0 is what makes the mechanism legible: the cost
+was model-forward compute, not one of the hooked regions.
+
+**So the GDP mixer is ~70 % of the decode step.** Every earlier conclusion about GDP was wrong,
+and wrong by ~30x: I had measured the *recurrent kernel alone* at 48.4 us/layer x 32 = 1.55 ms
+and written "GDP is not the gap", because a microbench prices what you hand it. The mixer also
+contains the `wqkv_gate` projection (the shape carrying 44 % of all GEMM traffic, measured at
+438 GB/s = 4.13 ms), the decay/beta/gate preps, the conv, the `RMSNormGated` and o_proj -- and,
+critically, **all of it runs `@eager_break_during_capture`**, so 32 blocks x 2 calls execute
+eagerly every step with host dispatch per op, rather than being replayed out of a graph.
+
+That reconciles the whole session. Three arms that removed *captured* GPU work moved nothing
+(`ar`, `moe_experts`, `moe`) precisely because the step is set by the eager path, not by captured
+kernel throughput -- which is also exactly what a fully-captured graph (the reference fork's 1198
+nodes) would remove.
+
+**The fix direction is therefore graph capture, not kernels.** The mixer's ~40 ms is the largest
+single lever found in this work, and the ratio matters: the microbench over-reports the MoE
+(10.7 ms bench vs ~0-2.6 ms served) and under-reports GDP (1.55 ms bench vs ~43 ms served), so
+neither direction of a bench may be trusted without an ablation.
+
+**What this arm does not price:** the enclosing `mistral5_amd_gdp_attention` still runs (layer
+lookup, context access), so the eager *shell* remains; the ~40 ms is the inner work and its
+per-op dispatch. Narrowing the eager break is the next experiment, and it has a large ceiling.
+
 ### Still to do
 
 - **D906-6: CLOSED** — see "Root cause" above. The model produces coherent text;

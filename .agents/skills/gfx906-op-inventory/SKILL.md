@@ -79,23 +79,33 @@ the launch and gives per-call GPU time. See the `kernel-microbenchmark` and
 ## A bench prices a kernel, not its marginal step cost
 
 The inventory tells you *what* to bench. A bench tells you what a kernel costs **in
-isolation**, which is not what it costs inside the step: a step can have slack, so
-removing GPU work saves far less wall time than the kernel times imply. Measured
-2026-12-21 -- deleting all 28-29 latent-MoE layers, against a graph-replay microbench of
-**10.7 ms** for the expert kernel alone, moved the served step by **~0-2.6 ms** and left
-`unaccounted` unchanged. Three arms in a row (200 collectives, the MoE experts, the whole
-MoE) came back the same way.
+isolation**, and that can miss the in-situ cost by an order of magnitude **in either
+direction** -- both measured here on 2026-12-21, same model, same day:
 
-So a microbench **ranks suspects**; only a served ablation confirms one -- and the ablation
-must be interleaved, because the boot-to-boot drift floor on this box is ~4.8 ms (two
-baseline boots with identical code: 53.89 and 58.70 ms/step). If the ablation does not
-reproduce the bench's prediction, the step is not throughput-bound and that family is not
-the bottleneck. **That is a result, not a broken measurement** -- and it means a
-family-by-family GPU accounting cannot close, however carefully each family is measured.
+| family | microbench | served ablation | error |
+|---|---|---|---|
+| latent MoE (28-29 layers) | 10.7 ms (expert kernel alone) | ~0-2.6 ms | **over** |
+| GDP mixer (32 blocks) | 1.55 ms (recurrent kernel alone) | **~40-46 ms** | **under, ~30x** |
 
-One gotcha when benching the ops you find: `torch.ops._rocm_C` is **empty** unless the
-process did `import vllm._custom_ops`. A bench that omits it reports every custom op as
-missing, which reads exactly like a dispatch bug.
+Why each goes wrong:
+
+* **Over**: a step can have slack, so deleting GPU work inside a captured graph saves less wall
+  time than the kernel times imply. Three arms in a row (`ar`, 200 collectives; `moe_experts`;
+  `moe`) removed work and moved the step by less than the drift floor.
+* **Under**: a bench prices only what you handed it, and it cannot see *how the surrounding ops
+  are dispatched*. GDP's recurrent kernel is 1.55 ms, but the mixer runs
+  `@eager_break_during_capture`, so its projections, gates, conv and norms are host-dispatched
+  every step instead of replayed from a graph -- and the family as served is ~40 ms.
+
+So a microbench **ranks** suspects; only an interleaved served ablation prices one. Because the
+boot-to-boot drift floor here is ~7-10 ms (baseline boots measured at 53.89, 57.04, 58.70 and
+64.38 ms/step within one session), a single-boot A/B cannot resolve anything smaller -- run
+A,B,A. If the ablation does not reproduce the bench's prediction, **that disagreement is the
+result**: it tells you the bottleneck is submission/dispatch or slack, not kernel throughput.
+
+One gotcha when benching the ops you find: `torch.ops._rocm_C` is **empty** unless the process
+did `import vllm._custom_ops`. A bench that omits it reports every custom op as missing, which
+reads exactly like a dispatch bug.
 
 ## Worked example (NemoChonk-Nano-95B-A7B, TP=4, 2026-12-21)
 
