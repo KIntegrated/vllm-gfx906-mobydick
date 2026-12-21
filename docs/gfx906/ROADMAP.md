@@ -247,20 +247,34 @@ the remaining work is `D906-6`.
 
 ### D906-6 — make NemoChonk produce coherent text · [#96](../../issues/96)
 
-It boots and generates, but every generated token detokenizes to nothing, on **both**
-`/v1/chat/completions` and raw `/v1/completions` (400-token request, empty `content`
-and `reasoning`). That is degenerate logits, not a template or tokenizer problem
-(`tekken.json` is present and `--tokenizer-mode mistral` loads it). Order of attack:
+**Localised 2026-12-21: the NaN is created in `RMSNormGated`.**
 
-1. `VLLM_GFX906_MXFP4_MOE_MODE=ref` — pure-PyTorch dequant reference. Separates the
-   ported dot2/dot4 kernels from everything else in one boot.
-2. The **MXFP8 dense/shared linears**: the checkpoint quantizes them fp8_e4m3 block-32
-   with ue8m0 scales. `Mistral5QuantConfig` routes them through modelopt's MXFP8
-   builder, which may be another gfx950 assumption (`read on gfx906` pending).
-3. The bf16 cast in `sparse_mqa_triton` (accepted for gfx906) — check its numerics
-   against the reference before trusting it.
-4. `--dtype bfloat16` on gfx906 is not an option (no usable bf16), so a working path
-   has to be fp16 end to end.
+The logits are NaN — the logprobs endpoint refuses to serialise them ("Out of range
+float values are not JSON compliant: nan"), which is why every generated token
+detokenizes to nothing while `usage` counts them. A forward-hook probe (injected via a
+venv `.pth`, no source edits) narrowed the first non-finite output to `RMSNormGated`:
+384/384 elements NaN, with every later module — GDP attention, `GateLinear`,
+`ReplicatedLinear` — inheriting it.
+
+This is an **fp16-precision** failure, not a kernel or loader bug: the model is
+bf16-native, but **bf16 is unusable on gfx906** — `torch.layer_norm` rejects it with
+"expected scalar type Float but found BFloat16" — so fp16 is forced, and the gated norm
+NaNs at fp16 precision. Fix shape: make the norm (and the gate/silu branch) accumulate
+in fp32, the same pattern the fork already uses for other fp16 paths.
+
+Ruled out, each with a measurement:
+
+| suspect | verdict |
+|---|---|
+| ported MXFP4 MoE kernels | **correct** — parity vs the dequant reference: W4A16 cos=1.000000, W4A8 cos=0.99997, HIP-graph replay exact, edge cases (padding rows, zero scales) clean |
+| config adaptation + layer pattern | **correct** — their stage-1 test passes on our tree once the `mistral_large5`→`mistral5` rename is accounted for |
+| bf16 itself | matmul is finite and matches fp16; it is `torch.layer_norm` that refuses bf16 |
+| Triton fp8 | `tl.float8e4nv` on gfx906 is the correct 448-max format (torch's `e4m3fnuz` is the 240-max one, and would NaN above it) |
+| MXFP8 `e4m3fn`→`e4m3fnuz` weight reinterpretation | correct — it compensates the 2x via the E8M0 exponent by design |
+| the packed-layout weight loader | **was missing** and is now fixed (`70779d9565`): the generic loader does not re-view the e8m0 scale dtype and shards w2 on the wrong axis |
+
+Next: patch the fp16 norm path to accumulate in fp32, then re-run the NaN probe to
+confirm the trail is clean before looking at output quality.
 
 ### D906-2 — port the custom all-reduce (one-shot / two-shot pull) · [#96](../../issues/96) — **DONE 2026-12-20**
 
