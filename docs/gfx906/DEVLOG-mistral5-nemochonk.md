@@ -979,6 +979,37 @@ measured 4.82 t/s against 16.61 -- but that compared eager *decode* to piecewise
 prefill goes eager. The cost is prefill/TTFT, which is why the A/B must measure a long-prompt
 TTFT as well as decode t/s, not decode alone.
 
+### Their cudagraph config tested: no, we do not want it (~10 % slower) (2026-12-21)
+
+Ran the fork owner's compilation choice -- `--compilation-config '{"mode":0,
+"cudagraph_mode":"FULL_DECODE_ONLY"}'`, i.e. **no torch.compile at all** -- against our
+`FULL_AND_PIECEWISE` + default mode, same everything else (TP4, fp16 head, MTP k=3):
+
+| arm | agg tok/s (3 reps) | mean | median | decode mean |
+|---|---|---|---|---|
+| ours: `FULL_AND_PIECEWISE`, inductor on | 37.96, 41.07, 35.73 | **38.25** | 37.96 | 40.92 |
+| theirs: `mode:0`, `FULL_DECODE_ONLY` | 28.91, 42.20, 32.46 | **34.52** | 32.46 | 37.74 |
+
+It boots fine (only FULL graphs are captured, as intended). It is **~10 % slower**, and the
+inventory explains the mechanism rather than leaving it a coin flip: without inductor the
+gate and elementwise math is **not fused**, and thousands of tiny ATen ops appear that are
+absent from the piecewise arm entirely -- `aten.to.dtype` 3138, `aten.mul` 992,
+`aten.sigmoid` 980, `aten.view` 768, `aten.unflatten` 696, `aten.detach` 522. Per step (half
+the traces; see below) that is **7056 dispatches against 1516**. **Inductor was doing real
+work for us on this model**, which is the opposite of the usual gfx906 advice.
+
+**Honest limitation of this A/B:** single boot per arm, and mode0's own reps span 28.9-42.2 --
+so "~10 % slower" is the central tendency, not a precise figure, and an interleave would be
+needed to pin it. The direction is supported independently by the dispatch counts above.
+
+**And a real caveat on the instrument itself**, found by running it on both arms: the
+dispatch counts are **not comparable across compilation modes**. Inductor-generated Triton
+kernels are launched directly and never reach the ATen dispatcher, so the piecewise arm's
+1516/step is an *undercount* of real work while mode0's 7056/step counts everything. What
+*is* comparable is an op called from Python rather than generated -- `rocm_unquantized_gemm`
+is **552/step in both arms**, which both validates the normalisation and confirms the GEMM
+population as the real target.
+
 ### Still to do
 
 - **D906-6: CLOSED** — see "Root cause" above. The model produces coherent text;
