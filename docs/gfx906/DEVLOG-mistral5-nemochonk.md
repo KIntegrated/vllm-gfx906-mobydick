@@ -675,6 +675,39 @@ same-config reading was ~36-42 with a +/-10 % spread. The expected gain is ~2-3 
 this boot). So: **functionally verified, not measurably faster by this method.** Claiming a
 win here would be exactly the error this log has already made once.
 
+### Next experiment, scoped: the sparse-MQA attention is measurable and the HIP port is cheap to try (2026-12-21)
+
+**Their HIP replacement is a drop-in for our Triton kernel.**
+`csrc/rocm/sparse_mqa_fp8_gfx906.cu` (1061 lines) registers
+`sparse_mqa_fp8_decode_gfx906(q, kv, indices, sm_scale, topk_length=None, out=None) ->
+(out, max_logits, lse)` -- **the same signature as our `triton_sparse_mqa_fp8_fwd`**, so a
+bench can feed both identical inputs and compare time and output. Includes are all
+standard (torch/hip); no fork-local headers. Two kernels, fp8 decode and fp16 decode, plus
+a merge. So the port is: one file, two op registrations, one CMake line, a build.
+
+**Measured our Triton kernel first, at production shapes** (q `[tokens, 4, 256]`, fp8
+528-byte KV rows, topk 2048):
+
+```
+  tokens  counts   us/call   ms/step if 8 DSA layers
+       4      32     282.6     2.26
+       4     512     687.6     5.50
+       4    2048     686.3     5.49
+       1     512     387.6     3.10
+```
+
+**283 us for 32 keys is ~50x the actual work** (4 tokens x 32 keys x 4 heads x 256 = 131k
+MACs). It is almost all overhead: the auto split count lands near 8-12 for these shapes, so
+every call pays a multi-split launch plus a separate merge kernel.
+
+**The multiplier is therefore decisive and is not yet established.** The model has 32 `M`
+and 28 `E` segments in `hybrid_layer_pattern` against 72 sublayers / 40 blocks, and the
+fork's doc says "32 GDP + 8 DSA sparse-MQA blocks" while `dsa.sharing` carries exactly 8
+`full` entries -- but I could not resolve this to a sparse-layer count in this session, and
+it swings the answer between **~2.3 ms/step (8 layers)** and **~20 ms/step (72 layers)**.
+That is the difference between "not the problem" and "the single largest cost", so
+**counting the DSA layers is the first task of the next experiment**, before any port.
+
 ### Still to do
 
 - **D906-6: CLOSED** — see "Root cause" above. The model produces coherent text;
