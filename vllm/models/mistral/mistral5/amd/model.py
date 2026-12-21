@@ -5,6 +5,8 @@
 from collections.abc import Callable, Iterable, Sequence
 from typing import ClassVar, cast
 
+import os
+
 import regex as re
 import torch
 from torch import nn
@@ -231,6 +233,25 @@ def map_mistral5_weight_name(name: str, sublayer_blocks: Sequence[int]) -> str |
     return name
 
 
+_NAN_PROBE = bool(os.environ.get("VLLM_GFX906_NAN_PROBE"))
+
+
+def _dbg(tag: str, layer: object, t: object) -> None:
+    """TEMPORARY diagnostic: report non-finite values and fp16-ceiling outliers."""
+    if not _NAN_PROBE or not isinstance(t, torch.Tensor) or not t.numel():
+        return
+    with torch.no_grad():
+        amax = t.abs().amax().item()
+        nan = int(torch.isnan(t).sum())
+        inf = int(torch.isinf(t).sum())
+    if nan or inf or amax > 1000.0:
+        print(
+            f"[STAGE] {getattr(layer, 'prefix', '?')} {tag} amax={amax:.4g} "
+            f"nan={nan} inf={inf}",
+            flush=True,
+        )
+
+
 class Mistral5DecoderLayer(nn.Module):
     """One fused ML5 wide-residual block: mixer (GDP or DSA) + optional FFN/MoE."""
 
@@ -302,6 +323,7 @@ class Mistral5DecoderLayer(nn.Module):
         normed = self.attention_wide_residual.read_normed(
             residual_streams, self.input_layernorm
         )
+        _dbg("attn_read_normed", self, normed)
         shortcut = None
         if isinstance(self.mlp, MistralLatentMoE):
             assert self.mlp.shortcut_wide_residual is not None
@@ -309,12 +331,15 @@ class Mistral5DecoderLayer(nn.Module):
             shortcut = self.mlp.shortcut_wide_residual.read_normed(
                 residual_streams, self.mlp.shortcut_norm
             )
+            _dbg("shortcut_read_normed", self, shortcut)
 
         if isinstance(self.self_attn, MistralGDPAttention):
             update = self.self_attn(positions, normed)
         else:
             update = self.self_attn(normed, normed_hidden_states=normed)
+        _dbg("attn_out", self, update)
         residual_streams = self.attention_wide_residual.write(residual_streams, update)
+        _dbg("attn_residual_write", self, residual_streams)
 
         if self.mlp is None:
             return residual_streams
@@ -323,13 +348,19 @@ class Mistral5DecoderLayer(nn.Module):
         ffn_input = self.ffn_wide_residual.read_normed(
             residual_streams, self.post_attention_layernorm
         )
+        _dbg("ffn_read_normed", self, ffn_input)
         if isinstance(self.mlp, MistralLatentMoE):
             assert shortcut is not None
             routed, shared = self.mlp(ffn_input, shortcut, shortcut)
+            _dbg("moe_routed", self, routed)
+            _dbg("moe_shared", self, shared)
             update = routed + shared
         else:
             update = self.mlp(ffn_input)
-        return self.ffn_wide_residual.write(residual_streams, update)
+        _dbg("moe_update", self, update)
+        out = self.ffn_wide_residual.write(residual_streams, update)
+        _dbg("ffn_residual_write", self, out)
+        return out
 
 
 @support_torch_compile
@@ -484,7 +515,12 @@ def prepare_mistral5_weights(
             continue
 
         layer, _, leaf = mapped_name.rpartition(".")
-        if layer not in mxfp8_linears or leaf not in ("weight", "qscale_weight"):
+        if layer not in mxfp8_linears:
+            # A linear we build unquantized (all of them on gfx906, which has no
+            # fp8): its BF16 weight is loaded as-is, and the published FP32 scale
+            # has no destination parameter.
+            if leaf == "qscale_weight":
+                continue
             yield mapped_name, tensor
             continue
         previous = pending.pop(layer, None)

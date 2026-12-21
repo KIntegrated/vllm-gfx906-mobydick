@@ -431,9 +431,15 @@ def _remap_mistral5_args(config: dict[str, Any]) -> dict[str, Any]:
     # Checkpoints quantize the routed experts, and optionally the other linears.
     quantization = config.pop("quantization", None)
     if (config.get("converted") or {}).get("PackMxfp4RoutedExperts"):
+        from vllm.platforms.rocm import on_gfx906
+
+        # gfx906 has no fp8, so its non-expert linears are built unquantized and
+        # served in fp16 from the checkpoint's BF16 weights. The published FP32
+        # scales exist only to *create* MXFP8 weights, which this target cannot
+        # run.
         config["quantization_config"] = {
             "quant_method": "mistral5",
-            "mxfp8_linears": bool(quantization),
+            "mxfp8_linears": bool(quantization) and not on_gfx906(),
         }
     elif quantization:
         raise ValueError(
