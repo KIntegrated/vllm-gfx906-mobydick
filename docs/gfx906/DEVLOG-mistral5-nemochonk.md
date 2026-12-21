@@ -1147,6 +1147,65 @@ GEMM histogram and ATen ranking. It is a no-op unless `VLLM_GFX906_OP_INVENTORY=
 because it touches a core file: happy to drop it, but it earned its keep and both hypotheses
 falsified above came from it.
 
+### Ablation seams ported; the first arm kills the all-reduce suspect (2026-12-21)
+
+**The port.** `vllm/gfx906_ablate.py` (attributed to DodoidOfficial/project-906), the `ar` seam in
+`vllm/distributed/communication_op.py`, the boot banner in `capture_model`, and
+`tests/test_gfx906_ablate_seams.py` (**8 passed**). Design points carried over because each is
+load-bearing:
+
+* the mask is parsed **once at import** -- whether a kernel runs is decided at capture time, so
+a mask that could change later would be a lie;
+* `on()` returns False for an unknown name, so a typo reads as "that seam never fired" rather
+than as a seam that quietly did nothing while a table claims a measurement; `banner()` separates
+live arms from typos;
+* the audit trail goes to **stderr**, since seams live in modules imported before logging is
+configured;
+* **`ARMS` lists only wired seams** -- listing an inert arm would make a typo indistinguishable
+from a result, so it starts at `("ar",)` and grows with each seam;
+* the second test job is the one that matters over time: **every arm in `ARMS` must still have a
+call site in the tree**, because a seam moved in a refactor measures the baseline and reads as
+"that subsystem is free".
+
+Runtime confirmed: the boot log carries `[gfx906-ablate] seam 'ar' ACTIVE ...` when the arm is
+set, and `no known arm active ... this boot is production` when it is not.
+
+**PIECEWISE is the ablation config, not FULL.** The caution in the module's METHOD section is
+not theoretical: at PIECEWISE the timer reads **50.0-59.8 ms/step with `unaccounted` 33-40**
+(wall-true), whereas under `FULL_AND_PIECEWISE` the same model reads **5.9-6.8 ms/step** with
+`unaccounted` negative (host dispatch only). An arm's delta read under FULL would be a host
+delta. All ablation arms must therefore be run at PIECEWISE.
+
+**First arm result -- NEGATIVE, and it eliminates the biggest remaining suspect.** Deleting the
+tensor-parallel all-reduce (200 calls/step, 3.8 MB) did not reduce the step:
+
+| arm | steptimer ms/step (4 ranks) | median | client decode |
+|---|---|---|---|
+| A baseline | 50.02, 50.80, 56.98, 59.79 | ~53.9 | 26.5 tok/s |
+| B `ar` deleted | 61.42, 53.09, 55.96, 56.45 | ~56.2 | 22.8 tok/s |
+
+Resolution caveat: one boot per arm, and the readings span ~20 %, so this says **the
+all-reduce's marginal cost is below the resolution of this measurement**, not that it is
+exactly zero. It also matches the fork's own `no_rccl` ablation (23.22 -> 23.25 ms) on a
+different topology -- so that finding does transfer here, which was previously an open
+question. The inventory's most alarming number (200 collectives/step) was alarming by *count*,
+not by cost; the same lesson as the 552 GEMMs.
+
+**Remaining arms to wire**, in the order the two surviving candidates imply: `moe_experts`
+(routed MXFP4 kernels alone), `moe` (whole latent MoE) -- together they price the non-expert
+scaffolding, which is the fork's own largest MoE sub-cost (3.4 of their 5.5 ms) -- then
+`indexer`, `sparse_kernel`, `sparse_mixer`, `gdp_kernel`, `gdp_mixer`, `lmhead`, `draft`.
+Each needs its seam wired and registered in `SEAM_SITES` in the same commit, or the test fails
+by design.
+
+**Boot-state note (cost ~45 min).** Two consecutive boots wedged after graph capture in the
+engine broadcast ring (`No available shared memory broadcast block found in 60 seconds`), with
+workers loaded and VRAM at 17.7 GB/GPU; the third succeeded. Clean `/dev/shm` and healthy GPUs
+(45-50 C) ruled out capacity and thermal. Recovery that worked: kill the boot, **`SIGKILL` the
+`vllm serve` parent, which stayed stuck under SIGTERM**, remove orphaned `/dev/shm/psm_*`
+segments, relaunch. This is the documented load lottery -- retry, do not treat it as evidence
+about the change.
+
 ### Still to do
 
 - **D906-6: CLOSED** — see "Root cause" above. The model produces coherent text;
