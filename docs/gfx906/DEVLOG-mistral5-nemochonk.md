@@ -1656,3 +1656,141 @@ round: `/local/tmp/nemochonk_new_base.log` (baseline, 50.74 ms/step),
 6. Optional caution check after reboot: sample per-card
    `/sys/class/drm/card*/device/pp_dpm_mclk` during a run and run the box canary
    before trusting small (<5 ms) arm deltas.
+
+## 2026-12-21 (evening) — small-M confirmed as the dominant factor; ablation arms confounded
+
+**VERDICT:** `OPEN` — the c=1 vs c=2 gap (53.5 vs 34.5 ms/step) confirms small-M
+efficiency is the dominant cost driver. The ablation-arm methodology is
+**confounded by acceptance changes** and cannot attribute cost cleanly.
+**GATE:** interleaved client tok/s at fixed concurrency, `/metrics` ms/step.
+
+### Wide-residual microbench: the fused kernels are FAST, not the bottleneck
+
+Graph-replay microbench at production shapes (M=1/4/8, H=3072, S=3, fp16):
+
+| op | PyTorch | fused | speedup |
+|---|---|---|---|
+| wide_read_rms_norm | 29.5 us | **4.1 us** | **7.3x** |
+| wide_write | 17.2 us | **4.2 us** | **4.1x** |
+
+The fused kernels are 4-7x FASTER than the PyTorch path. The 4-program grid
+(M=4 tokens) is fine for these tiny kernels — the data fits in L2 and the win
+is from eliminating launch overhead, not from occupancy.
+
+**Consequence:** the ~19.3 ms `wide_residual` ablation delta is a **zero-input
+artifact**, not a kernel cost. When `read_normed` returns zeros, downstream
+layers receive zero input and the computational graph changes behavior
+(acceptance dropped to 1.00 in that arm vs 2.04 baseline). The ablation
+measures "what happens when the model gets zeros," not "what the wide-residual
+ops cost."
+
+### MoE kernel microbench: dot2-throughput-bound at ~89% of peak
+
+At production shapes (M=4, K=768, N=1024/per-rank, E=512, top_k=10):
+
+| config | us/call | GB/s | unique experts |
+|---|---|---|---|
+| M=1, random | 31.4 | 267 | 10/10 |
+| M=4, random | 98.0 | 343 | 40/40 |
+| M=4, max overlap | 100.6 | 85 | 10/40 |
+
+**Max-overlap (4x less weight data) takes the SAME time** — not bandwidth-bound.
+**W4A8 (dot4, 2x throughput) is SLOWER (0.6x)** — the quantization +
+moe_align_block_size overhead exceeds the dot4 savings at small M.
+
+Dot2 arithmetic: ~31.4M dot2 ops/call at 98 us = 320G dot2/s against a ~360G/s
+peak (60 CUs x 4 SIMDs x 1.5 GHz). **The kernel is at ~89% of dot2 throughput
+peak.** Further optimization requires algorithmic changes (fusing W1+W2,
+batching tokens to share weight loads), not tuning.
+
+Per-step cost: 98 us x 29 layers = **2.84 ms/step** — not the 11.7 ms the
+`moe_experts` ablation suggested (that number includes zero-input downstream
+effects).
+
+### k=4 experiment: WORSE than k=3
+
+| k | c=1 tok/s | c=1 ms/step | c=2 tok/s | note |
+|---|---|---|---|---|
+| 3 | **38.6** | **53.5** | **61.8** | baseline |
+| 4 | 36.4 | 58.6 | 19.6 | c=2 breaks: capture size 10 missing → eager fallback |
+
+k=4 adds a draft pass (~3-5 ms sequential M=1) and only slightly increases
+acceptance (1.04→1.12). Net worse at c=1. At c=2, the verify batch (2x5=10)
+exceeds the largest capture size (8), falling back to eager. **k=3 is optimal.**
+
+### Concurrency scaling: the small-M penalty quantified
+
+| concurrency | tok/s agg | ms/step | vs c=1 |
+|---|---|---|---|
+| c=1 | 37.5-38.6 | 53.3-53.5 | 1.0x |
+| c=2 | 57.5-61.8 | 34.5-35.6 | **1.6x** |
+
+Doubling the batch (M=4→M=8 verify) reduces ms/step by 35%. This is the
+small-M penalty: at M=4, GEMMs achieve ~140 GB/s effective bandwidth (14% of
+the MI50's ~1 TB/s HBM peak) because there isn't enough parallelism to fill
+the GPU.
+
+**Practical implication:** running at c=2 (max_num_seqs=2, already the
+default) gives 60+ tok/s aggregate — close to the fork's c=1 target of 73-81.
+For throughput-oriented serving, c=2 is the answer.
+
+### Op inventory with fused kernels: what actually launches
+
+Trace #0 (decoder capture, one rank): 7448 dispatches, 59 distinct ops.
+Inflation factor ~4x (2 capture sizes x warmup+capture), so per-step:
+
+| op | total | per-step (÷4) |
+|---|---|---|
+| rocm_unquantized_gemm | 1952 | ~488 |
+| wide_read_rms_norm (fused) | 808 | ~202 |
+| all_reduce | 800 | ~200 |
+| wide_write (fused) | 576 | ~144 |
+| gdp_attention | 256 | 64 |
+| clamped_relu2 (fused) | 256 | 64 |
+| moe_forward | 224 | 56 |
+| aten.slice | 529 | ~132 |
+
+GEMM histogram: 18 shapes, 15554 MiB/trace (~3888 MiB/step at M=4).
+Dominant shapes: K=3072 N=4608 (GDP wqkv_gate, 44%), K=1024 N=3072
+(MoE up_proj padded, 20%), K=3072 N=512, K=3072 N=1024, K=3072 N=768
+(MoE down_proj).
+
+The fused kernels (wide_read, wide_write, clamped_relu2) are active and
+replacing PyTorch ops. The C++ extension ops (MXFP4 MoE, dense GEMV) are
+nested inside Python custom ops and invisible to the TorchDispatchMode.
+
+### Why the ablation arms are confounded
+
+The `/metrics` ms/step method (wall / delta_drafts) is independent of
+acceptance for the STEP COUNT, but the verify batch size scales with
+acceptance: higher acceptance → more tokens in the verify pass → more work
+per step. The FULL ablation round showed acceptance ranging from 1.00 to 3.79
+across arms, confounding the ms/step comparison.
+
+Additionally, zero-input ablations (wide_residual, moe, moe_experts) change
+the model's output distribution, which changes acceptance, which changes the
+verify batch size. The measured "savings" include these second-order effects.
+
+**Methodology going forward:** use client tok/s at fixed concurrency as the
+gate, not ablation arms. For op-level attribution, microbench at production
+shapes and acknowledge the standalone-≠-production trap.
+
+### Boot reliability: Triton cache + auto-retry
+
+The boot wedge ("No available shared memory broadcast block") is the
+documented load lottery. Two mitigations that work:
+
+1. **`TRITON_CACHE_DIR=/local/tmp/triton_cache`** — the cache had 12K entries
+   but the old boot script didn't use it, forcing full recompile every boot
+   (~5 min extra, increasing wedge probability).
+2. **Auto-retry script** (`/local/tmp/nemochonk_boot_retry.sh`) — kills
+   wedged processes, cleans `/dev/shm/psm_*`, retries up to 5x.
+
+### Still owed
+
+- PPL gate for the fp16 unembedding head (QA 12/12 is not a long-tail gate).
+- W4A8 kernel wiring (~9% expected gain on dense linears; requires load-time
+  requant hook).
+- The c=1 gap to the fork (37.5 vs 73-81 tok/s) decomposes into ~1.4x step
+  time and ~1.8x acceptance. The acceptance gap is draft-model quality, not
+  kernel efficiency — not addressable without changing the checkpoint.
