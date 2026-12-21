@@ -452,6 +452,52 @@ them to single-digit ms, which is exactly the contradiction left to resolve -- s
 next step is to microbench each family in isolation at production shapes, as above,
 rather than to keep bounding them.
 
+### MoE family measured, and the real shape of the problem (2026-12-21)
+
+`mxfp4_moe_decode_gfx906` benched at production shapes (E=512, latent 768,
+expert_hidden 4096, top-10). Note the experts work in the **latent** space: the op reads
+`K = x.size(1)` and requires `w1.size(2) == K/2`, so `x` is `[M, 768]`, not `[M, 3072]`.
+
+```
+  M=1:  117.0 us/call  -> x29 MoE layers =  3.39 ms/step
+  M=4:  370.3 us/call  -> x29 MoE layers = 10.74 ms/step
+  reads 30.00 MiB/call (10/512 experts) = 0.85 GiB/rank/step at 88 GB/s
+```
+
+**Measured attribution so far: ~9.4 ms dense + ~10.7 ms MoE = ~20 ms of a 77 ms step.**
+The remaining ~57 ms sits across the sparse attention, the logits + radix top-k, the
+per-layer all-reduce, norms/activations and the sampler -- and *none* of those bounds
+large by first-order arithmetic, which is now the finding rather than a puzzle.
+
+**The explanation is that at M<=4 essentially nothing runs near peak.** Measured
+efficiencies at decode/verify shapes on this stack:
+
+| path | achieved |
+|---|---|
+| dense gemv, biggest shapes (N=4608/9216/262144, K=3072) | 400-460 GB/s |
+| dense gemv, small K (1536/2048) | 157-167 GB/s |
+| triton_matmul (dense fallback) | 172-181 GB/s |
+| `mxfp4_moe_decode_gfx906` (scattered 10-of-512 expert gather) | **88 GB/s** |
+| `F.linear` (torch fp16) at M=4 | **47 GB/s** |
+
+So "sum of weight bytes at peak" models understate by 4-10x, which is exactly why every
+per-family estimate kept coming out to single-digit ms while the step is 77 ms. The gap
+is **small-M efficiency**, not bytes and not FLOPs.
+
+**This qualifies the W4A8 answer.** W4A8 as *byte reduction on the dense linears* is
+worth ~7 ms (~9 %), as measured earlier. But in a regime where every op runs at 10-25 %
+of peak, what actually buys time is small-M kernel quality -- fewer, fused, better-shaped
+launches -- which is precisely what a W4A8 family embodies. So the fork's W4A8 work is
+plausibly load-bearing after all, **for its kernel shapes rather than its byte count**.
+That is the hypothesis to test next, and it is testable: bench their
+`w4a8_single_gemm_gfx906` / `w4a8_gemm_gfx906` at these same shapes against our
+`rocm_unquantized_gemm_impl` and the MXFP4 MoE op.
+
+Local traps hit while doing this, worth not repeating: `dir(torch.ops._rocm_C)` does NOT
+list `mxfp4_moe_decode_gfx906` even when it is registered (`hasattr` says True) -- the
+documented "`dir()`/`hasattr` are not reliable op probes" caveat, and a bench that skips
+`import vllm._custom_ops` sees an empty namespace entirely.
+
 ### Still to do
 
 - **D906-6: CLOSED** — see "Root cause" above. The model produces coherent text;
