@@ -325,11 +325,46 @@ Three things follow:
    row whose entries all mask out gives `softmax` over an all-`-inf` vector, which is
    NaN. The signature is stable (always exactly 3 elements, across sparse layers).
 
-So the attention *kernel* is likely innocent; what feeds it is not. Next: probe the
-**indexer** (`Mistral5Indexer`) for how many valid top-k slots it writes, which
-separates "the indexer selects almost nothing" from "the index conversion drops
-them" - and check the kernel's masking for the all-masked query. The fp8 KV bytes and
-the E4M3 scale tail are already ruled out as causes.
+**Progress 2026-12-21 (e): the near-empty selection is in the fp8 indexer path, and
+the fork's indexer-layout fix is MISSING from our tree.**
+
+Probing `_bf16_indexer` (the `keep`/`-inf` selection) produced **no output at all** -
+so that is not the path in use. The checkpoint sets `dsa.fp8_indexer: true`, so the
+running path is:
+
+```
+mistral5_amd_indexer_k_cache_write(k, cache, prefix, k_amax_floor)
+mistral5_amd_indexer_q_quant_scale(q, weights, ...)   -> q_fp8
+self.indexer_op.forward_hip(hidden_states, q_fp8, None, scaled_weights)
+```
+
+**And the cache-layout defect their `dd18712e01` fixes is present here:**
+
+- our `_cache_indexer_k` writes the indexer K cache **flat**
+  (`tl.store(block + pos * DIM + cols, ...)`, token-major, scales in a per-block
+  tail);
+- `indexer_cache_preshuffled` appears **nowhere** in our tree, so the reader keeps
+  the `getattr(k_cache, "indexer_cache_preshuffled", True)` default and addresses
+  those flat rows as if they were the 16x16 SHUFFLE layout that GLM's kpool and
+  DeepSeek's `indexer_k_quant_and_cache_triton` writers produce.
+
+Their fix is three files: `rocm_aiter_mla_sparse.py` (thread a `preshuffle`
+parameter through the gfx906 logits kernels, log it, and make `cache_layout="NORMAL"`
+when the rows are flat), `sparse_attn_indexer.py` (read the flag off the cache and
+pass it down), and the model's cache module (declare
+`indexer_cache_preshuffled = False`). Ours also needs the flag on
+`MistralIndexerCache` in `amd/indexer.py`.
+
+**Honest caveat:** their documented symptom is a *scrambled* selection above
+`dsa.topk` (2048) with short prompts behaving normally, whereas ours is a
+*near-empty* one (1-2 valid of 2048) at 27 tokens. A layout mismatch gives
+wrong-but-finite scores, not the `-inf` implied by `-1` entries, so the layout bug
+is real and must be fixed, but it may not be the whole explanation of the empty
+selection. Port it, then re-run the `[MQA]`/`[IDX]` probes to see what moves.
+
+Next: port those three files (adapting, not applying - their diff is against
+v0.32), then instrument `indexer_op.forward_hip`'s logits for how many positions it
+scores.
 
 Instrumentation: `amd/_dbg.py` + probes in `amd/model.py`, `amd/gdp.py` and
 `amd/sparse_mqa.py`, gated by `VLLM_GFX906_NAN_PROBE=1` and wrapped so a diagnostic

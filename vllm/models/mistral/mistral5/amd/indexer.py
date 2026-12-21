@@ -10,6 +10,8 @@ import torch
 from torch import nn
 from transformers import PreTrainedConfig
 
+from vllm.models.mistral.mistral5.amd import _dbg as _dbg_mod
+
 from vllm.config import VllmConfig, get_current_vllm_config
 from vllm.forward_context import get_forward_context
 from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
@@ -477,6 +479,21 @@ def _bf16_indexer(
         topk[start : start + size, :keep].copy_(
             torch.where(values == -float("inf"), -1, idx)
         )
+        if _dbg_mod.ENABLED:
+            try:
+                finite = [
+                    int(torch.isfinite(logits[i]).sum()) for i in range(min(size, 4))
+                ]
+                print(
+                    f"[IDX] ctx_len={context_len} keep={keep} q_tokens={q.shape[0]} "
+                    f"size={size} finite_logits_per_row={finite} "
+                    f"seq_lens={md.seq_lens.tolist()[:6]} "
+                    f"query_start={md.query_start.tolist()[:6]} "
+                    f"token_to_req_numel={md.token_to_req.numel()}",
+                    flush=True,
+                )
+            except Exception as e:  # never break the run
+                print(f"[IDX] probe failed: {type(e).__name__}: {e}", flush=True)
 
 
 def _bf16_indexer_fake(
