@@ -51,6 +51,13 @@ production run)
             non-expert scaffolding, which the reference fork found to be the *larger*
             half of its MoE cost (3.4 of 5.5 ms).
 
+    gdp_mixer
+            the whole GDP mixer inner work in ``MistralGDPAttention._forward_core``:
+            conv, decay/beta/gate preps, the FLA recurrent kernel, the norms and o_proj.
+            It does NOT remove the outer ``mistral5_amd_gdp_attention`` call, which is
+            ``@eager_break_during_capture`` and still runs its layer lookup -- this arm
+            prices the mixer's work and its inner ops' dispatch, not that shell.
+
     moe     the whole MistralLatentMoE: gate, down-projection, routed experts, its
             all-reduce, latent norm, up-projection and shared expert, replaced by the
             zeros it would have written. The MoE's own all-reduce goes with it, which is
@@ -83,7 +90,7 @@ import os
 
 #: Arms that are actually wired to a seam. Add a name only when its seam lands: an arm
 #: listed but inert would make a typo indistinguishable from a measurement.
-ARMS: tuple[str, ...] = ("ar", "moe", "moe_experts")
+ARMS: tuple[str, ...] = ("ar", "moe", "moe_experts", "gdp_mixer")
 
 _RAW = os.environ.get("VLLM_GFX906_ABLATE", "") or ""
 

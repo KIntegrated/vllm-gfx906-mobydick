@@ -7,6 +7,7 @@ import torch.nn.functional as F
 from torch import nn
 from transformers import PreTrainedConfig
 
+from vllm import gfx906_ablate as ablate
 from vllm.compilation.breakable_cudagraph import eager_break_during_capture
 from vllm.config import CacheConfig, VllmConfig
 from vllm.config.model import ModelDType
@@ -458,6 +459,19 @@ class MistralGDPAttention(GatedDeltaNetAttention):
     def _forward_core(
         self, mixed_qkv: torch.Tensor, gate_logits: torch.Tensor, output: torch.Tensor
     ) -> None:
+        if ablate.on("gdp_mixer"):
+            # Marginal-cost seam (VLLM_GFX906_ABLATE=gdp_mixer): the whole
+            # GDP mixer inner work -- conv, decay/beta/gate preps, the FLA
+            # recurrent kernel, the norms and o_proj -- replaced by the
+            # zeros this path already writes when it has no metadata, so
+            # the seam matches the existing idiom. Note what it does NOT
+            # remove: the enclosing ``mistral5_amd_gdp_attention`` is
+            # eager-broken, so its own call, layer lookup and context
+            # access still happen; this arm prices the mixer's work and
+            # its inner ops' dispatch, not that outer shell. Step shape
+            # (32 blocks x 2 calls) unchanged.
+            output.zero_()
+            return
         metadata_map = get_forward_context().attn_metadata
         if metadata_map is None:
             output.zero_()
