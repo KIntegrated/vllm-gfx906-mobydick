@@ -310,17 +310,68 @@ at TP=4 (2+ per layer x 72) even though CUSTOM is selected; the PyTorch indexer 
 (times 3 for the draft); and whether the 10-expert-per-token MoE is fused per layer or
 launched per expert.
 
+### The indexer-logits fallback: upstream already had the kernel (2026-12-21)
+
+Follow-up to the candidate above, and it resolves two things at once.
+
+**Upstream ships a Triton paged-MQA-logits kernel and gfx906 was excluded from it.**
+`rocm_fp8_paged_mqa_logits_triton` / `_fp8_paged_mqa_logits_decode_kernel` exist in
+`vllm/v1/attention/ops/rocm_aiter_mla_sparse.py`, but the dispatch gates them on
+`(_ON_GFX950 or _ON_GFX942)`, so gfx906 fell through to the aiter branch and, aiter
+being absent, to `fp8_paged_mqa_logits_torch` -- a per-page Python loop calling
+`int(context_lens[i].item())` (lines 553/597/610). Adding `_ON_GFX906` to that
+condition is the entire change: the layout already lines up (our indexer passes
+`cache_layout="NORMAL"`, block-flat, which is what the kernel reads).
+
+That kernel's inner loop is `tl.dot` on **fp8**, which gfx906 has no matrix cores for,
+so it was not obviously safe. Verified on device rather than assumed:
+
+- dispatcher takes the Triton path (`fp8_paged_mqa_logits_torch` monkeypatched to
+  raise, never reached);
+- numerics vs the torch reference: **max|diff| = 4.8e-07**;
+- **CUDA-graph capture of the call: OK.**
+
+**And that fixed full-graph capture.** With `cudagraph_mode=FULL_AND_PIECEWISE` the
+engine now boots: `Capturing CUDA graphs (FULL): 50% ... ` completes and
+`hipErrorStreamCaptureUnsupported` count is **0**, where before it died at
+`forward_fn(CUDAGraphMode.FULL)`. The blocker was exactly the `.item()` host sync in the
+torch fallback.
+
+**The other fork has a kernel too -- a different one.** Their
+`rocm_aiter_mla_sparse.py` carries an explicit `if _ON_GFX906:` branch whose comment says
+"without this the only thing reachable here is `fp8_paged_mqa_logits_torch` ... which
+calls `.item()` ... and so fails with `hipErrorStreamCaptureUnsupported`", plus a hard
+`if torch.cuda.is_current_stream_capturing(): raise` guard, routing to their own
+`fp8_paged_mqa_logits_tiled` behind `VLLM_GFX906_PAGED_MQA_TILED=1`, gated offline by
+`tests/gfx906_mqa_logits_tiled.py`. They reached the same root cause by a different
+route. Reusing upstream's kernel is less code and identical in effect, so their kernel
+is **not** ported.
+
+**Measurement -- and a correction to how I first read it.** Single samples said this was
+a *regression* (24.63 vs 32.39 tok/s), which was wrong to conclude from: acceptance
+differs per server process (2.32-2.47 in that boot vs 2.66 in the baseline) and the
+within-boot spread was 24.45-29.28 tok/s. That is the fork's own rule -- **lead with
+ms/step, interleave arms** -- which t/s across boots does not satisfy. With
+`FULL_AND_PIECEWISE` + MTP the same boot gives ~36-42 tok/s short-context (one sample
+read 1451 tok/s and is discarded: the 400-token minus 16-token marginal formula
+degenerates when the two wall times are close). Long context, 3936-token prompt:
+17.13 tok/s including prefill. **An interleaved ms/step A/B is still owed** before any
+of this is called a win.
+
+Offline reproducer: `/local/tmp/test_mqa_logits_dispatch_gfx906.py`.
+
 ### Still to do
 
 - **D906-6: CLOSED** — see "Root cause" above. The model produces coherent text;
   the stage probe reports no NaN anywhere.
 - **NemoChonk performance (active work).** Ladder measured: eager 4.82 -> PIECEWISE
-  graphs 16.61 -> +MTP k=3 32.39 tok/s; target from the other fork is 110-150. Step
-  budget: 65.7 ms/step = 20.1 draft + 43.7 target + 2.0 metadata. Next, in order:
-  (1) explain `gen_draft`'s 6.7 ms per draft token for one MoE layer, (2) quantify the
-  indexer's PyTorch fallback before replacing it with a portable Triton
-  paged-MQA-logits, (3) check the per-layer all-reduce count and whether the MoE is
-  launched per expert.
+  graphs 16.61 -> +MTP k=3 32.39 -> +FULL_AND_PIECEWISE ~36-42 tok/s (short context);
+  target from the other fork is 110-150. Step budget at PIECEWISE: 65.7 ms/step =
+  20.1 draft + 43.7 target + 2.0 metadata. **Owed: an interleaved ms/step A/B** across
+  the logits-path change and the graph mode, since t/s across boots is confounded by
+  per-process acceptance. Then, in order: (1) explain `gen_draft`'s 6.7 ms per draft
+  token for one MoE layer, (2) long-context decode numbers, (3) the per-layer
+  all-reduce count and whether the MoE is launched per expert.
 - **Worth hardening while it is fresh:** `_run_sparse_mqa` still guards `-inf` but
   not `+inf` in `safe_max`. No input observed here trips it (all inf counts zero),
   but it is a real `0/0` path and the fix is one `tl.where`.
