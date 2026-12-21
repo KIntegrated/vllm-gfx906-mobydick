@@ -800,6 +800,64 @@ them measured yet: the **lm_head / sampler** path (vocab is 262144, and params.j
 the conv-state layout), **norms/activations** (many small ops per layer), and the **MoE
 router/top-k** (the fork's split shows router+top-k+epilogue as most of its MoE time).
 
+### FOUND: the fp32 output head bypasses the gfx906 dispatch (2026-12-21)
+
+**This is where a large part of the unattributed time goes, and it is a dispatch/dtype
+choice, not a kernel.**
+
+`params.json` carries `unemb_logits_in_fp32: true`, which
+`transformers_utils/configs/mistral.py:577` turns into `config["head_dtype"] = "float32"`.
+`LogitsProcessor` (logits_processor.py:146-181) then takes its fp32 branch:
+
+```python
+logits = torch.mm(flat, lm_head.weight.t(), out_dtype=self.head_dtype)   # :174
+```
+
+A raw `torch.mm` **bypasses `rocm_unquantized_gemm_impl` completely**, so the head never
+reaches the custom gfx906 kernel -- and fp16 is the only dtype that kernel accepts.
+Measured through the real dispatch, graph replay, at the head's real shapes:
+
+| head shape (per rank, TP=4) | fp32 | fp16 | factor |
+|---|---|---|---|
+| sharded N=65536 **M=4** (verify step) | **4114.7 us** | 944.6 us | **4.4x** |
+| sharded N=65536 M=1 (per draft token) | 1319.9 us | 528.1 us | 2.5x |
+| unsharded N=262144 M=4 | **20652.0 us** | 3770.5 us | 5.5x |
+| unsharded N=262144 M=1 | 5320.7 us | 2113.6 us | 2.5x |
+
+**Two separate problems, worth separating:**
+
+1. **fp32 head vs fp16 head: 4.4x at the shape that actually runs every step.**
+2. **The fp32 M=4 path is itself bad: 4114.7 us where a plain `torch.mv` on the same
+   operands is 1318.4 us.** So even if fp32 is required, the current path leaves ~3x on the
+   table -- a fixable dispatch gap, independent of the dtype question.
+
+The head is called **1 + k times per step** (once over the verify batch, then once per draft
+token), so at k=3 this is a 4-8 ms/step question, and if the MTP head is replicated rather
+than sharded it is larger. It is also consistent with the step timer's own anomaly:
+`gen_draft` = 20 ms for three draft tokens out of ONE MoE layer, which a ~5 ms full-vocab
+fp32 head per draft token explains far better than any per-layer kernel.
+
+The clean knob is a configuration one, no fork code: `--hf-overrides '{"head_dtype":
+"model"}'` runs the head in the model dtype and restores the custom kernel. The reason the
+checkpoint asks for fp32 is logits accuracy on an untied head, so this needs the QA gate and
+the PPL probe before it is adopted -- but it is a measurement away, not a port away.
+
+### Ruled out this round (each with a measurement, not an argument)
+
+- **GDP**: 48.4 us/layer x 32 = **1.55 ms/step**. Not the gap.
+- **Small ops / per-kernel floor**: residual add 1.66 us, mul-by-scalar 1.68 us, three-op chain
+  3.08 us at M=4 -- so 432 adds is **0.72 ms/step**. The empty-graph replay floor is
+  **0.06 us**. There is no tens-of-microseconds per-kernel floor to blame.
+- **Sampling**: `torch.topk` k=1 over 262144 is 64.5 us, `argmax` 28.2 us. Trivial.
+- **lm_head dtype dispatch (fp16)**: already correct -- the real dispatch takes the custom
+  kernel, 944.6 us vs 2522.5 us for `F.linear` (2.7x). My earlier dispatch audit simply never
+  included a vocab-shaped N, which is why this class of problem stayed invisible.
+- **`num_splits` on the sparse MQA**: auto is already optimal.
+
+Note the false alarm I created and had to discard on the way: `bench_lmhead.py` reported the
+custom ops as missing, which looked like the dispatch failing. It was the documented trap --
+the bench never did `import vllm._custom_ops`, so the op namespace was empty.
+
 ### Still to do
 
 - **D906-6: CLOSED** — see "Root cause" above. The model produces coherent text;
