@@ -360,6 +360,58 @@ of this is called a win.
 
 Offline reproducer: `/local/tmp/test_mqa_logits_dispatch_gfx906.py`.
 
+### Is the fork's speed a W4A8 (quantised dense linear) effect? Measured answer: no, not as a bandwidth effect -- and the arithmetic exposes a bigger problem (2026-12-21)
+
+They have a whole W4A8 family we have not ported (`w4a8_gemm_gfx906`, `w4a8_single_gemm_gfx906`,
+`w4a8_moe_prefill_gfx906`), and we serve the non-expert linears in **fp16** (12.42 GiB of
+BF16 weights). So the guess is natural. Bounding it from the checkpoint's own safetensors
+headers:
+
+```
+experts   U8    44.62 GiB   (57344 tensors)   -> MXFP4, 10 of 512 experts per token
+dense     BF16  12.42 GiB   (1304 tensors)    -> served fp16 at runtime
+mtp       U8     1.59 GiB / BF16 0.15 GiB
+```
+
+Per decode step (TP=4), reading each weight once:
+
+```
+dense                      12.56 GiB  -> /4 ranks = 3.14 GiB/rank
+experts (10 of 512)         0.87 GiB  -> /4 ranks = 0.22 GiB/rank
+at ~600-800 GB/s/rank      ~4-5 ms   of weight traffic, all of it
+```
+
+Against a measured **~77 ms/step**, dense fp16 = ~4-5 ms. A perfect 4x W4A8 requant of
+those linears saves ~3-4 ms, i.e. **<10 %**. FLOPs agree: 6.67 G dense params -> ~13.3
+GFLOP/token, ~2-3 ms/step at MI50 fp16 rates. So **their W4A8 cannot be the source of a
+~3x gap**, and neither can the MXFP4 MoE.
+
+**The real finding is what that leaves.** Weight traffic (~5 ms) plus FLOPs (~3 ms) is
+~8 ms of a 77 ms step: **~70 ms is unattributed GPU time**. At 72 layers that is ~0.26 ms
+per layer per token for GEMMs that should cost tens of microseconds, i.e. a per-op
+efficiency problem, not a quantisation-format one. Consistent with that, we already run
+part of their custom kernel family -- the log shows
+`gfx906 custom kernel dense_gemv_m4_gfx906(m=4608,k=3072,kchunk=1024)` -- so "port their
+kernels" is likely right *for the wrong reason*: the win would be fused, single-launch
+implementations cutting per-op overhead, not 4-bit byte savings. Their
+`w4a8_single_gemm_gfx906` name (single launch) fits that reading.
+
+Next step is therefore **per-kernel GPU attribution** (rocprofv3; see the
+`gfx906-rocprofv3-kernel-trace` skill), not more arithmetic. Only that can say which of
+the 72 layers' ops owns the 70 ms.
+
+### Measurement caveat: the step timer is host-only under FULL capture
+
+With `cudagraph_mode=FULL_AND_PIECEWISE` the timer now reports
+`wall=3.96-6.84 ms/step ... unaccounted=-0.56..-2.48` -- a **negative** remainder, which
+cannot be GPU time. The whole forward is one graph replay, so the timer measures host
+dispatch only; its regions overlap and its "unaccounted vs step wall" gate no longer
+holds. Real time from client throughput is ~77 ms/step (38 tok/s / 2.94 acceptance).
+Under PIECEWISE the same timer reported 65.7 ms/step, which was meaningful because the
+host *was* near the bottleneck. **Do not quote a step-timer wall as ms/step when FULL
+capture is on**; the module's own docstring says it measures host dispatch around a
+region, which this is.
+
 ### Still to do
 
 - **D906-6: CLOSED** — see "Root cause" above. The model produces coherent text;
