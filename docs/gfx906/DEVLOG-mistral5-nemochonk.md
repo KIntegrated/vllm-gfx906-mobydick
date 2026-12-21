@@ -547,6 +547,55 @@ fork has HIP kernels for exactly those that we are not running
 multitoken MLA). **Those are now the prime suspects**, and our side of that comparison is
 Triton (`sparse_mqa_triton.py`), not a ported HIP kernel.
 
+### Same checkpoint? Yes -- confirmed, and their doc publishes the step breakdown we were reconstructing (2026-12-21)
+
+**Checkpoint: identical.** Their `tests/models/test_mistral_large5_gfx906_stage1.py`
+names it outright -- "Exact NemoChonk-Nano-95B-A7B-Preview layer pattern and key
+dimensions" -- and `NANO_PARAMS` matches our `params.json` field for field: dim 3072,
+72 layers, head_dim 256, hidden_dim 12288, 16 heads, 1 KV head, vocab 262144,
+`dsa` {topk 2048, 4 heads, head_dim 128, fp8_indexer, fp8_kv_cache}, `moe` {512 experts,
+top-10}, mtp {depth 3, n_layers 1}, and a **byte-identical `hybrid_layer_pattern`**. Their
+doc independently states the same layout choices we made: experts stored OCP MXFP4
+(uint8 + per-32 E8M0) and *kept in that layout*, everything else served FP16, FP32
+unembedding head via `unemb_logits_from_fp32`. So the comparison is valid.
+
+**What differs is the measured configuration, so any ratio must state it.** Their
+headline is **TP4 x PP2 on eight GPUs** (partition 22,18), MTP k=2, 1M context, block 256,
+`--max-num-seqs 8`, gmu 0.94, `FULL_DECODE_ONLY` graphs. Ours is **TP4 on four GPUs**, k=3,
+8k context, 2 seqs, gmu 0.90, FULL_AND_PIECEWISE. Their c=1 figure of 103-110 tok/s is for
+the 8-GPU PP2 config; the 110-150 quoted for 4x MI50 TP4 is their separate 4-GPU run,
+which is the apples-to-apples one for us.
+
+**And they publish the breakdown** (docs/gfx906/mistral-large5.md, Performance
+characteristics) -- served ablation on TP4 at k=2, dividing a **19.39 ms step**:
+
+```
+sparse DSA   ~7.4 ms   (its MQA kernel ~4.77 ms)
+MoE          ~5.5 ms   (routed expert kernels 2.07; rest is router/top-k/
+                        shared-expert/epilogue)
+GDP          ~5.5 ms
+dense MLP    ~0.4 ms
+```
+
+**Ours is 77 ms/step against their 19.39 ms.** Note the PP2 caveat: their headline step
+runs ~36 of the 72 layers per rank, so per *layer* it is 19.39/36 = 0.54 ms against our
+1.07 ms -- about 2x. Against their 4-GPU TP4 run (72 layers/rank, 110-150 tok/s at k=2,
+i.e. ~15-21 ms/step) it is 4-5x. Both framings are in range; neither is 10x.
+
+**Their stated next levers, which is the useful part:** "kernel work (a HIP sparse-MQA
+kernel for Mistral's 256-dim `fp8_ds_mla` rows, MoE non-expert fusion, GDP mixer fusion),
+not configuration". Elsewhere: "A HIP kernel for that shape is the next real item", and
+their MQA kernel is still 4.77 ms of the 7.4 ms DSA share on their own build.
+
+**One line in that doc is a concrete, checkable difference:** "after the dense-dispatch
+fixes the decode graph is 1198 kernel nodes (down from 1386; **no `triton_matmul` or
+rocBLAS nodes**)". We measured `triton_matmul` at 172-181 GB/s and torch `F.linear` at
+47 GB/s against the custom gfx906 dense kernel's 400-460 GB/s, so if any of our shapes
+fall through to those, it costs multiples. Their fixes to *remove* those nodes from the
+decode graph are exactly the shape of bug we would not see by benching families in
+isolation -- **check our dispatch for triton_matmul/rocBLAS fallbacks before porting more
+kernels**, since it is cheaper and they have already shown it pays.
+
 ### Still to do
 
 - **D906-6: CLOSED** — see "Root cause" above. The model produces coherent text;
