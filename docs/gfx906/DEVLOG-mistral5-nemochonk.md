@@ -225,10 +225,102 @@ inside a capture. This is the **next perf lever** -- and the 4.8 tok/s above sho
 read as the eager baseline, not the model's ceiling. The engine log suggests
 `CUDA_LOG_FILE=stderr` to name the offending op.
 
+### Performance: the eager baseline, and the ladder off it (2026-12-21)
+
+`DodoidOfficial/project-906` reports **110-150 tok/s** decode on 4x MI50 TP=4 for this
+model at c=1 ("MTP-dependent"), and about the same on 8 GPUs with PP2. Measured here at
+c=1, one MI50-line, on the same 4x MI50 TP=4 rig:
+
+| config | decode tok/s | note |
+|---|---|---|
+| `--enforce-eager` | **4.82** | marginal rate, 400-token gen minus 16-token |
+| `cudagraph_mode=PIECEWISE` | **16.61** | 3.4x; torch.compile active (88 s) |
+| + MTP k=3 | **32.39** | 1.95x; mean acceptance length 2.66/4 |
+
+So 6.7x from where this started, and still ~3.5x short of their number.
+
+**Eager was not a forgotten flag - full-graph capture is genuinely broken here.**
+`cudagraph_mode` defaults to FULL_AND_PIECEWISE; PIECEWISE captures fine (the log shows
+`Capturing CUDA graphs (PIECEWISE): 100%|1/1`) and **FULL** fails with
+`hipErrorStreamCaptureUnsupported` at `forward_fn(CUDAGraphMode.FULL)`. That fits a
+ported attention path that does host-side work -- `_run_sparse_mqa` computes
+`num_splits` from `num_compute_units()` and the indexer loops in Python -- which is fatal
+inside one whole-model graph but invisible when only attention is captured. Pinning
+`cudagraph_mode=PIECEWISE` is therefore the correct setting for this model, not a
+workaround. Capture sizes follow the fork's ladder rule: `max_num_seqs x (k+1)` = 2x4 = 8,
+rounded up to a multiple of `max(k+1, tp)` = 4, so `[4, 8]`.
+
+**MTP was available and unused.** The checkpoint's `params.json` carries
+`mtp: {n_layers: 1, depth: 3, is_moe: true, dsa: {...}}` and 2081 `mtp_layers.*` tensors.
+`_remap_mistral5_args` renames `mtp` -> `mtp_config`, which is what
+`speculative.py` auto-detection keys on. Enabled with
+`--speculative-config '{"method":"mtp","num_speculative_tokens":3}'` (the name
+`mistral5_mtp` is deprecated and warns). Accepts at **2.66** of a possible 4.
+
+**What is running correctly** (checked, not assumed): the ported MXFP4 MoE kernel is
+selected for all 28 MoE layers plus the MTP layer (`Gfx906Mxfp4MoEMethod` - no emulation
+fallback), and the pull-model custom all-reduce is engaged at TP=4
+(`Using ['CUSTOM', 'PYNCCL'] all-reduce backends`).
+
+### Known-slow path still on the critical loop
+
+One concrete, measured-candidate item: the indexer logits fall back to pure PyTorch at
+every layer --
+
+```
+WARNING rocm_aiter_mla_sparse.py:979 AITER paged-MQA logits is unavailable; using the
+PyTorch fallback. Set VLLM_ROCM_USE_AITER=1 and ensure
+opg.ops.triton.attention.pa_mqa_logits is importable.
+```
+
+-- and `fp8_paged_mqa_logits_torch` is not a kernel. aiter is not available for gfx906,
+so the fix is not the env var: it is a **portable Triton paged-MQA-logits**, the same
+shape of decision as issue #98 (portable-vs-aiter top-k). Quantify its share of the step
+before investing - the indexer is cheap at the short contexts measured here, so it may
+well account for little of the gap.
+
+### Where the step time actually goes (step timer, `VLLM_GFX906_STEP_TIMER=1`)
+
+MTP k=3, PIECEWISE graphs, TP=4, steady-state c=1 decode:
+
+```
+steps=100  wall=65.68 ms/step   prep_inputs=0.21  attn_metadata=1.76
+                                gen_draft=20.07   unaccounted=43.65
+```
+
+(All four ranks agree to within 1 %.) Two things follow.
+
+**`gen_draft` is 30 % of the step.** 20.07 ms produces three draft tokens from a
+*single* MTP layer. The target's full 72 layers sit inside the 43.65 ms of
+`unaccounted`, i.e. ~0.6 ms per target layer, so one draft token costs ~6.7 ms --
+roughly **eleven target layers' worth for one layer**. The MTP layer is itself MoE
+(`is_moe: true`, same 512 experts, `dsa.fp8_indexer: true`), so each draft token pays a
+full MoE plus its own indexer, three times over, sequentially. That ratio is the most
+obviously wrong thing in the step and the first place to look.
+
+**Even a free draft would not reach their number.** Remove `gen_draft` entirely and the
+step is 45.6 ms -> ~59 tok/s. So the 110-150 target needs the `unaccounted` 43.65 ms to
+come down too, not just the draft. At a ~30-token context, sparse attention is dense
+over ~30 keys and cheap, which is why the indexer fallback noted above is a *candidate*
+rather than a confirmed cost: it is cheap per layer here and must be measured before it
+is optimised.
+
+**Plausible remaining contributors, none yet measured:** the per-layer all-reduce count
+at TP=4 (2+ per layer x 72) even though CUSTOM is selected; the PyTorch indexer fallback
+(times 3 for the draft); and whether the 10-expert-per-token MoE is fused per layer or
+launched per expert.
+
 ### Still to do
 
 - **D906-6: CLOSED** — see "Root cause" above. The model produces coherent text;
   the stage probe reports no NaN anywhere.
+- **NemoChonk performance (active work).** Ladder measured: eager 4.82 -> PIECEWISE
+  graphs 16.61 -> +MTP k=3 32.39 tok/s; target from the other fork is 110-150. Step
+  budget: 65.7 ms/step = 20.1 draft + 43.7 target + 2.0 metadata. Next, in order:
+  (1) explain `gen_draft`'s 6.7 ms per draft token for one MoE layer, (2) quantify the
+  indexer's PyTorch fallback before replacing it with a portable Triton
+  paged-MQA-logits, (3) check the per-layer all-reduce count and whether the MoE is
+  launched per expert.
 - **Worth hardening while it is fresh:** `_run_sparse_mqa` still guards `-inf` but
   not `+inf` in `safe_max`. No input observed here trips it (all inf counts zero),
   but it is a real `0/0` path and the fix is one `tl.where`.
