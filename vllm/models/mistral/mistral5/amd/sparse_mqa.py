@@ -14,6 +14,7 @@ from vllm.config.cache import CacheDType
 from vllm.model_executor.layers.attention import Attention
 from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivation
 from vllm.model_executor.layers.linear import QKVParallelLinear, RowParallelLinear
+from vllm.models.mistral.mistral5.amd import _dbg as _dbg_mod
 from vllm.models.mistral.mistral5.amd._dbg import dbg
 from vllm.models.mistral.mistral5.amd.indexer import Mistral5Indexer
 from vllm.models.mistral.mistral5.amd.sparse_mqa_fp8_cache import (
@@ -277,6 +278,42 @@ class SparseMQAImpl(AttentionImpl[SparseMQAMetadata]):
             NUM_TOPK_TOKENS=topk.shape[1],
             return_valid_counts=True,
         )
+        if _dbg_mod.ENABLED:
+            # Guarded: a diagnostic must never be able to kill the run.
+            try:
+                from vllm.models.mistral.mistral5.amd.sparse_mqa_fp8_cache import (
+                    FP8_ROW_BYTES,
+                    HEAD_SIZE,
+                )
+
+                dbg("mqa_q", query, self)
+                iv = indices.to(torch.int64)
+                cv = counts.to(torch.int64)
+                print(
+                    f"[MQA] tokens={tokens} topk={iv.shape[-1]} "
+                    f"idx_min={iv.min().item()} idx_max={iv.max().item()} "
+                    f"idx_neg={(iv < 0).sum().item()} rows={rows.shape[0]} "
+                    f"cnt_min={cv.min().item()} cnt_max={cv.max().item()} "
+                    f"cnt_mean={cv.float().mean().item():.1f}",
+                    flush=True,
+                )
+                sel = iv[cv > 0]
+                sel = sel[sel >= 0][:64]
+                if sel.numel() and rows.shape[-1] == FP8_ROW_BYTES:
+                    r = rows[sel]
+                    k = r[:, :HEAD_SIZE]
+                    s = r[:, 2 * HEAD_SIZE : 2 * HEAD_SIZE + 16].view(torch.float32)
+                    print(
+                        f"[MQA] sampled={sel.numel()} "
+                        f"k_nan_bytes={int(((k == 0x7F) | (k == 0xFF)).sum())} "
+                        f"k_zero={int((k == 0).sum())} "
+                        f"scale_nan={int(torch.isnan(s).sum())} "
+                        f"scale_zero={int((s == 0).sum())}",
+                        flush=True,
+                    )
+            except Exception as e:  # never break the run
+                print(f"[MQA] probe failed: {type(e).__name__}: {e}", flush=True)
+
         self.kernel(
             query,
             rows.unsqueeze(1),
@@ -285,6 +322,7 @@ class SparseMQAImpl(AttentionImpl[SparseMQAMetadata]):
             topk_length=counts,
             out=output,
         )
+        dbg("mqa_out", output, self)
         return output
 
 

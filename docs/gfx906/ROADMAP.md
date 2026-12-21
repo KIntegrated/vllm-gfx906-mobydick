@@ -298,15 +298,42 @@ decodes to NaN — `e4m3fn` reserves exp=1111/mant=111 for NaN, and the read pat
 (`_read_half` in `sparse_mqa_triton.py`) does a bitcast-and-multiply, so a
 never-written byte gives NaN rather than garbage-but-finite.
 
-Next: probe inside `SparseMQAImpl.forward` — dump the dequantised KV rows and the
-`indices`/`counts` the call receives, and check the fp8 scale tail for
-uninitialised bytes. Note `--kv-cache-dtype` cannot be used to sidestep this: the
-backend accepts only `auto`/`bfloat16`/`fp8_ds_mla`, and `bfloat16` is rejected
-because it conflicts with `--dtype float16`.
+**Progress 2026-12-21 (d): the NaN is produced by the sparse-MQA kernel itself, and the
+selection feeding it is near-empty.**
 
-**Instrumentation:** `vllm/models/mistral/mistral5/amd/_dbg.py` plus `dbg(...)` calls
-in `amd/model.py`, `amd/gdp.py` and `amd/sparse_mqa.py`, all gated by
-`VLLM_GFX906_NAN_PROBE=1`. Temporary bring-up tooling — remove it when D906-6 closes.
+Probing inside `SparseMQAImpl.forward` (the call that produces the first NaN):
+
+```
+[MQA] tokens=4 topk=2048 idx_min=-1 idx_max=38401 idx_neg=8186 rows=24530304
+      cnt_min=1 cnt_max=2 cnt_mean=1.5
+[MQA] sampled=6 k_nan_bytes=0 k_zero=0 scale_nan=0 scale_zero=0
+[STAGE] SparseMQAImpl#3 mqa_out amax=nan nan=3
+```
+
+Three things follow:
+
+1. **The kernel is the producer, not its inputs.** `mqa_out` carries the same 3 NaN as
+   `dsa_attn_out`, and the referenced KV rows are **clean**: no e4m3fn NaN bytes
+   (0x7F/0xFF) in the 256-byte K region, and no NaN or zero fp32 scales in the
+   16-byte tail at byte 512. So the uninitialised-KV-byte theory is dead.
+2. **The selection is nearly empty.** Only 6 of 4x2048 = 8192 index slots are >= 0;
+   every other one is **-1**, and the kernel is told `topk_length` of 1-2. Counts do
+   vary run to run (32/33/34, 3/4/5, and the 1-2 above), but a query attending to
+   1-2 KV entries at 27 tokens of context is not attention - it is the mechanism
+   behind the degenerate `[THINK]` output.
+3. **A near-empty masked softmax explains the NaN**: with so few valid entries, a
+   row whose entries all mask out gives `softmax` over an all-`-inf` vector, which is
+   NaN. The signature is stable (always exactly 3 elements, across sparse layers).
+
+So the attention *kernel* is likely innocent; what feeds it is not. Next: probe the
+**indexer** (`Mistral5Indexer`) for how many valid top-k slots it writes, which
+separates "the indexer selects almost nothing" from "the index conversion drops
+them" - and check the kernel's masking for the all-masked query. The fp8 KV bytes and
+the E4M3 scale tail are already ruled out as causes.
+
+Instrumentation: `amd/_dbg.py` + probes in `amd/model.py`, `amd/gdp.py` and
+`amd/sparse_mqa.py`, gated by `VLLM_GFX906_NAN_PROBE=1` and wrapped so a diagnostic
+cannot kill the run. Temporary bring-up tooling; remove when D906-6 closes.
 
 ### D906-2 — port the custom all-reduce (one-shot / two-shot pull) · [#96](../../issues/96) — **DONE 2026-12-20**
 
