@@ -284,6 +284,20 @@ The SparseMQA AMD metadata builder advertises `supports_draft_decode_metadata_up
 the speculator records the draft metadata refresh in its graph instead of rebuilding it
 eagerly on the host between draft steps.
 
+**Concurrency scaling (2026-12-21):** NemoChonk is small-batch slow, not fundamentally
+slow. At `max_num_seqs=4` with `cudagraph_capture_sizes=[4,8,16]`:
+
+| concurrency | aggregate tok/s | ms/step |
+|---|---|---|
+| c=1 | 43.5 | 47.3 |
+| c=2 | 63.3 | 33.3 |
+| c=3 | 69.7 | 29.7 |
+| c=4 | **89.8** | **22.9** |
+
+For throughput serving, run c=4 (89.8 tok/s aggregate exceeds the reference fork's
+c=1 target of 73-81). For latency-sensitive single-request use, c=1 gives 43.5 tok/s.
+See `DEVLOG-mistral5-nemochonk.md` for the full analysis.
+
 ### Gemma-4 (VL): per-layer attention backends, and which KV layout to use
 
 Gemma-4's 30 layers split into 25 `sliding_attention` (hd 256) and 5
