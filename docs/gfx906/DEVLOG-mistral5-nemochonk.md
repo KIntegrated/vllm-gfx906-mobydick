@@ -708,6 +708,48 @@ it swings the answer between **~2.3 ms/step (8 layers)** and **~20 ms/step (72 l
 That is the difference between "not the problem" and "the single largest cost", so
 **counting the DSA layers is the first task of the next experiment**, before any port.
 
+### Sparse-MQA experiment: the count is 8, the HIP port is not justified, and my own bench was host-bound (2026-12-21)
+
+**Sparse attention is 8 sublayers, not 36-72.** `parse_hybrid_layer_pattern` on the
+checkpoint's own pattern gives 40 sublayers (72 layers / 40 blocks): mixer types
+`{linear_attention: 32, full_attention: 8}`, ffn types `{dense: 4, none: 8, moe: 28}`, and
+the 8 full-attention indices are `[3, 7, 12, 17, 22, 27, 32, 36]`. That matches the fork's
+"32 GDP + 8 DSA sparse-MQA blocks" and the 8 `full` entries in `dsa.sharing`. So the
+multiplier is **8**, and the 20 ms/step fear was wrong.
+
+**My own wall-loop number was measuring host dispatch, not GPU time.** 283 us for 131k MACs
+is impossible as GPU work -- it is a Python/Triton launch loop, and under FULL graph capture
+those launches do not exist. It therefore could not be multiplied into the step. As an
+upper bound it is still useful: GPU time <= 283 us/call, so **sparse MQA <= 2.3 ms of a
+77 ms step (<= 3 %) at short context** and <= 5.5 ms at 2048 keys. **That kills the HIP-port
+motivation** for this configuration -- whatever our Triton kernel costs, it is not the 4x.
+The comparison also does not flatter their kernel: their MQA is ~596 us/layer (4.77 ms / 8)
+against our <=283 us at a comparable count, so at short context theirs is not obviously the
+faster one; both are overhead-dominated at these shapes.
+
+**rocprofv3 cannot supply the real number either.** Tried it properly per the skill --
+standalone script, `--kernel-trace`, clean exit, 20-25 s flush window:
+
+| records | format | outcome |
+|---|---|---|
+| ~1200 | rocpd | teardown crash: `ring_buffer: mmap failed` -> `caught signal 6`, no DB |
+| ~60 | rocpd | DB materializes, **dispatch table empty** |
+| ~60 | csv | `kernel_trace.csv` materializes, **0 bytes** |
+
+The skill's verified case was a pure hipBLASLt app (16 dispatches); its own candidate list
+for the vLLM failure includes "triton/HIP-module kernel registration", and this script is
+all Triton. So: **GPU-time attribution for our Triton kernels is currently unavailable** on
+this box -- not via rocprofv3 (no records for Triton, and volume crashes teardown), not via
+the banned torch profiler. Which is why the skill prescribes the microbench, and why a
+microbench needs its timing mode stated: wall-loop means host dispatch, and for anything in
+the tens-of-microseconds range it is an upper bound at best.
+
+**Consequence for the remaining ~58 ms.** The measured families now sum to ~19 ms of 77
+(dense ~6, MoE ~10.7, sparse MQA <= 2.3). Against the fork's split (DSA 7.4, MoE 5.5, GDP
+5.5, dense MLP 0.4 of a 19.39 ms step) the largest thing we have never measured is **GDP --
+32 linear-attention blocks**, 5.5 ms for them. That is the next family to measure, not the
+sparse MQA.
+
 ### Still to do
 
 - **D906-6: CLOSED** — see "Root cause" above. The model produces coherent text;
