@@ -40,6 +40,25 @@ defaults to the **V2** runner. Without the "regions + unaccounted = wall" check
 that would have looked like a successful instrumentation run with a mysterious
 remainder.
 
+### Reading a window (each of these produced a wrong number)
+
+- **A window containing a prefill step is contaminated.** One prefill step in a 20-step
+  window shifts that window's average by several ms, so a 3-request client puts the
+  contamination in the early windows and spreads ~10 ms between ranks. `steps` is
+  **cumulative**, so filter on it; size `EVERY` so a client run yields several clean
+  windows. Never read `tail -N` and call it the steady state: the same log read **68.03**
+  vs **53.89 ms/step** at `min-steps` 60 vs 150. `docs/gfx906/_ablate_measure.py` does the
+  drive-and-filter (`--min-steps`) and prints the region medians.
+- **Under `cudagraph_mode=FULL` the `wall` is host dispatch only.** That is the
+  "graph-safe" property above working as designed, and it makes `wall` unusable for an
+  A/B: 5.9-6.8 ms/step with `unaccounted` *negative*, against 50-60 ms at PIECEWISE for the
+  same model. **If `unaccounted` <= 0, the timer is not measuring the step.** Use PIECEWISE
+  for arm deltas.
+- **The boot-to-boot drift floor is ~4.8 ms.** Two baseline boots, identical code: 53.89
+  and 58.70 ms/step. One boot per arm cannot resolve anything smaller, so arms must be
+  interleaved (workspace `AGENTS.md`: "Sequential arms confound order with the thing you
+  are testing").
+
 ## The measurement (dense 27B, MTP k=3, ladder `[4,8,12,16]`, maxlen 8192, B=1)
 
 | region | ms/step | share |

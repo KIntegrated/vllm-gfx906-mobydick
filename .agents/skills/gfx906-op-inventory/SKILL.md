@@ -76,6 +76,27 @@ the launch and gives per-call GPU time. See the `kernel-microbenchmark` and
 - The hook lives in `capture_model` (`vllm/v1/worker/gpu/model_runner.py`), 3 lines, env-gated,
   no-op when off. It is there for the same reason the step timer's `region(...)` hooks are.
 
+## A bench prices a kernel, not its marginal step cost
+
+The inventory tells you *what* to bench. A bench tells you what a kernel costs **in
+isolation**, which is not what it costs inside the step: a step can have slack, so
+removing GPU work saves far less wall time than the kernel times imply. Measured
+2026-12-21 -- deleting all 28-29 latent-MoE layers, against a graph-replay microbench of
+**10.7 ms** for the expert kernel alone, moved the served step by **~0-2.6 ms** and left
+`unaccounted` unchanged. Three arms in a row (200 collectives, the MoE experts, the whole
+MoE) came back the same way.
+
+So a microbench **ranks suspects**; only a served ablation confirms one -- and the ablation
+must be interleaved, because the boot-to-boot drift floor on this box is ~4.8 ms (two
+baseline boots with identical code: 53.89 and 58.70 ms/step). If the ablation does not
+reproduce the bench's prediction, the step is not throughput-bound and that family is not
+the bottleneck. **That is a result, not a broken measurement** -- and it means a
+family-by-family GPU accounting cannot close, however carefully each family is measured.
+
+One gotcha when benching the ops you find: `torch.ops._rocm_C` is **empty** unless the
+process did `import vllm._custom_ops`. A bench that omits it reports every custom op as
+missing, which reads exactly like a dispatch bug.
+
 ## Worked example (NemoChonk-Nano-95B-A7B, TP=4, 2026-12-21)
 
 The question was "why is our step ~3x the fork's". The inventory produced, per step:

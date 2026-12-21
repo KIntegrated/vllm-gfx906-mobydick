@@ -25,6 +25,14 @@ remainder against the measured step wall. The remainder is the point: if the
 regions do not sum to the step, the missing time is somewhere nobody has hooked
 yet.
 
+Read a window with care, because three ways of misreading one have produced wrong
+numbers: a window containing a prefill step is contaminated (``steps`` is cumulative,
+so filter it, and never read ``tail -N`` as the steady state), under
+``cudagraph_mode`` FULL the wall is host dispatch only (if ``unaccounted`` <= 0 the
+timer is not measuring the step), and the boot-to-boot drift floor is ~4.8 ms, so one
+boot per arm cannot resolve an arm. See "Reading a window" in
+``docs/gfx906/DEVLOG-step-timer.md`` and ``docs/gfx906/_ablate_measure.py``.
+
 Where the hooks live (2026-10-26, and this map is the point of the module):
 
 * ``prep_inputs`` and ``attn_metadata`` are hooked in **both** runners -- the V1

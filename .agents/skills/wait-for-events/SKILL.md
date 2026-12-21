@@ -67,6 +67,28 @@ Multi-arm sweeps: watch the driver's `.out` with `--until '=== B4 DONE'`, and ad
 `--fail` for the crash signatures you already know. Per-arm logs are then read
 directly — the driver's `rc=` line says which arm failed.
 
+## A repeating warning is not a sentinel
+
+A line that recurs on a timer is a *state*, not an event. Breaking on its first occurrence
+turns a slow-but-fine job into a retry loop, and the retry can then look like the fix. Seen
+2026-12-21 with vLLM's
+
+```
+No available shared memory broadcast block found in 60 seconds. This typically happens when
+some processes are hanging or doing some time-consuming work (e.g. compilation, ...)
+```
+
+emitted every 60 s **while inductor compilation proceeds** (its own text says so). Three
+boots were killed on first sight; the one left alone became ready in 630 s with no further
+occurrences. Break on *terminal* conditions -- tracebacks, `Engine core initialization
+failed`, an explicit ready sentinel -- and give a repeating warning a generous window.
+
+If the engine really is stuck, the signature is: workers loaded (VRAM at the expected
+per-GPU figure), the message repeating indefinitely, and a `vllm serve` parent that
+**survives SIGTERM**. Recovery: SIGKILL the parent, remove orphaned `/dev/shm/psm_*`, wait
+~45 s, relaunch. Check `/dev/shm` capacity first, but do not expect it to be the cause --
+7.4 GB free ruled that out.
+
 ## Why not just `wait`?
 
 `wait` only works for children in the same shell. These sessions are launched
