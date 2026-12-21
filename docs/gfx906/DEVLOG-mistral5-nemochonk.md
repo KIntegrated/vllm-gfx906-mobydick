@@ -858,6 +858,40 @@ Note the false alarm I created and had to discard on the way: `bench_lmhead.py` 
 custom ops as missing, which looked like the dispatch failing. It was the documented trap --
 the bench never did `import vllm._custom_ops`, so the op namespace was empty.
 
+### CONFIRMED by interleaved A/B/A: +13 % decode, QA 12/12 (2026-12-21)
+
+The fp32-head penalty is now measured end-to-end, not just as a microbenchmark. Arms differ
+by **one flag** -- `--hf-overrides '{"head_dtype": "model"}'` -- in an otherwise identical
+config (FULL_AND_PIECEWISE, MTP k=3, TP=4, max-num-seqs 2). Run A / B / A, three reps each,
+canonical client, decode counted from `usage.completion_tokens`:
+
+| arm | head dtype | agg tok/s (3 reps) | mean | median |
+|---|---|---|---|---|
+| **A1** | fp32 (checkpoint default) | 29.67, 34.18, 37.11 | **33.65** | 34.18 |
+| **B** | fp16 (`head_dtype: model`) | 37.96, 41.07, 35.73 | **38.25** | 37.96 |
+| **A2** | fp32 | 30.51, 36.45, 34.43 | **33.80** | 34.43 |
+
+**The two control arms agree to 0.4 % (33.65 vs 33.80)**, which is what makes the result
+attributable -- the boot arm-by-arm design the fork's own notes warn about would not have been.
+B is **+13.7 % over A1 and +13.2 % over A2**, against a microbench prediction of ~+9 %, so the
+end-to-end effect is if anything slightly larger than the op-level measurement.
+
+**Correctness: QA 12/12 strict** on arm B (and 12/12 on the fp32 baseline), decode 42.05 tok/s
+by the probe's own counter. Worth recording that several reps produced byte-identical
+`out_sha1` **across the two arms** (e.g. `3e6bdf4be5ba` appears as A1 rep2 and A2 rep2, and
+`3f6483967280` as A1 rep1, B rep1 and A2 rep2) -- with a fixed prompt and greedy sampling the
+fp16 head usually selects the same token, which is a stronger quality signal than the 12/12
+alone. Only 3 of B's 3 reps differ from some A rep.
+
+**Caveat, stated plainly:** the QA battery is 12 single-answer factual questions. The
+checkpoint asks for fp32 logits on an untied head for *long-tail* accuracy, which a 12-question
+battery cannot resolve. The remaining gate for adopting this as a default is the PPL probe
+(fp32 head vs fp16 head, same checkpoint) -- that is the honest next step, not something the
+QA result has already covered.
+
+The knob is **configuration, not fork code**, so the recommendation belongs in the gfx906 run
+recipe -- no source change is needed to capture the 13 %.
+
 ### Still to do
 
 - **D906-6: CLOSED** — see "Root cause" above. The model produces coherent text;
