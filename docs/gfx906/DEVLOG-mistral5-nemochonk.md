@@ -1251,6 +1251,62 @@ Consequences, which are the point of this entry:
    The seams themselves are verified (banner, audit trail, shape-correct replacements, tests),
    but the *measurement* is not yet fit to price anything. That is the next fix, before more arms.
 
+### The MoE arm inverts the model: the step is NOT GPU-throughput-bound (2026-12-21)
+
+**Measurement fixed first.** `docs/gfx906/_ablate_measure.py` drives one long request and reads
+only windows past its prefill (``steps`` in the report is cumulative, so filtering on it is
+exactly that), and the arm boots now set ``VLLM_GFX906_STEP_TIMER_EVERY=20`` so a 512-token
+request yields ~7 windows per rank. Without this the numbers are junk: the same log reads **68.03
+vs 53.89 ms/step** at `min-steps` 60 vs 150.
+
+**Boot-to-boot drift measured, not assumed.** Two *baseline* boots, no code change:
+
+| boot | ms/step |
+|---|---|
+| A1 (`EVERY=100`, clean burst only) | 53.89 |
+| A2 (`EVERY=20`) | 58.70 |
+
+**4.8 ms of drift with identical code** -- the same size as the A1-vs-`moe_experts` difference
+(5.85 ms) I had been about to read as an effect. So one boot per arm is invalid on this box, and
+the resolution floor for a single-boot arm is ~10 ms.
+
+**The result that matters: deleting the entire latent MoE does not move the step.**
+`VLLM_GFX906_ABLATE=moe` removes all 28-29 MoE layers -- gate, down-projection, every routed
+MXFP4 expert invocation, the MoE's own all-reduce, latent norm, up-projection and shared expert:
+
+| metric | A2 baseline | `moe` deleted | delta |
+|---|---|---|---|
+| wall ms/step | 58.70 | 56.06 | **-2.64** |
+| gen_draft | 15.43 | 15.02 | -0.41 |
+| **unaccounted** | **40.44** | **40.47** | **+0.03** |
+
+Against a **microbench prediction of 10.7 ms** for the expert kernel alone (370 us x 29, graph
+replay), and against a 4.8 ms drift floor. Re-measuring the arm with more windows gave 56.74,
+i.e. +-0.7 ms within-boot reproducibility.
+
+**What that means, and it reframes the whole exercise.** If removing ~10.7 ms of *measured GPU
+work* from the step saves ~0-2.6 ms of wall, then the step is **not bounded by the sum of its GPU
+kernel times** -- the GPU has slack that the kernels are hiding under, and the wall is set by
+latency/serialization instead. Three independent arms now agree:
+
+* `ar` (200 collectives removed) -> no effect;
+* `moe_experts` and `moe` (up to 10.7 ms of measured expert work removed) -> ~0-2.6 ms;
+* and the step carries **40 ms of `unaccounted`** with only ~35 ms of GPU work ever accounted for
+  by microbenchmarks.
+
+**The prime suspect is now the eager-broken surface, not any kernel.** `mistral5_amd_gdp_attention`
+is `@eager_break_during_capture`, so the GDP core of 32 blocks is *excluded from the CUDA graph*
+and relaunched eagerly every step; the sparse-MLA path and the MXFP4 indexer are eager-broken too.
+Eager code pays host dispatch per op, so if the step is latency-bound this is where the wall comes
+from -- and it is exactly what a fully-captured graph (the reference fork's 1198 nodes) would
+remove. It also explains why every family I priced by GPU time came out too high: I was measuring
+a quantity that is not the bottleneck.
+
+**The next measurement is therefore not another family.** It is either a `gdp_mixer` arm (the
+GDP mixer's whole per-layer cost, eager path included) or a direct measurement of the eager
+region's dispatch cost -- and it should be run interleaved, A,B,A, because the drift floor is now
+known to be 4.8 ms. Until then no arm's delta is claimable.
+
 ### Still to do
 
 - **D906-6: CLOSED** — see "Root cause" above. The model produces coherent text;
