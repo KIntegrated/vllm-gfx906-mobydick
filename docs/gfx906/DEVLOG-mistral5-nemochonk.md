@@ -636,6 +636,45 @@ the lm_head, not 12.56 GiB. The earlier "dense linears are ~9.4 ms of the step" 
 therefore inflated; the honest figure is nearer 5-6 ms, and the W4A8 win scales down with
 it. Recorded because the earlier number is already in this log and someone will quote it.
 
+### Both dispatch fixes landed (2026-12-21)
+
+**Fix 1 -- the M=1 gate was too narrow.** `_gfx906_spec_gemv_m4` required `2 <= n <= 4`,
+so any M=1 shape whose K is outside the LLMM1 cap and the `(10240, 17408)` whitelist fell
+to triton_matmul; `ffn.w2` [3072, 12288] is exactly that. The kernel supports M=1 (its
+dispatch has an `M==1` ladder), so the gate is now `1 <= n <= 4`. Cannot regress: shapes
+LLMM1 already serves return before the gate. Verified by replaying the live dispatch.
+
+**My earlier "one-line fix: add 12288 to the long-K whitelist" was WRONG** and is recorded
+here so nobody repeats it: `_gfx906_gemv_long_k` is hard-coded to `weight.shape[0] == 5120`
+(Qwen shapes) and would have returned None, leaving triton_matmul in place.
+
+**Fix 2 -- K=768 padded to 1024.** The up-projection is [3072, 768] and 768 is not a
+multiple of 512. That floor is structural, not a gate oversight: the kernel launches
+`KC/8` threads, so KC=512 is exactly one wavefront and 256 would break the wave shape.
+Measured alternatives at N=3072/M=4: `llmm1` fails (M=1 only), triton_matmul 91.7 us
+(51 GB/s), and zero-padding K to 1024 through the GEMV kernel **27.2 us -- 3.4x faster**.
+The pad therefore lives in the model (`mistral5/amd/moe.py`): the padded weight is built
+once in `process_weights_after_loading` and the activation is padded per call. No kernel
+change, no rebuild.
+
+One trap: the loader calls a module-level `process_weights_after_loading` with **no
+arguments** (`model_loader/weight_utils.py:1594`, `hook()`), unlike
+`QuantizeMethodBase.process_weights_after_loading(module)`. My first version took an
+`act_dtype` parameter and the engine died at weight load with
+`missing 1 required positional argument`.
+
+**Verified:** the padded path reaches the custom kernel through the real gate and matches
+an unpadded fp16 linear to max|diff| 2.4e-04 (relative 9.6e-04 -- accumulation order, not a
+padding error); the server boots; and the QA gate is **12/12 strict**. The kernel-hit log
+shows `dense_gemv_m4_gfx906(m=3072, k=1024)`, i.e. the padded up-projection.
+
+**But the performance effect is below what one boot can resolve.** Marginal decode after
+the fixes: median **39.94 tok/s**, reps 39.1-41.7 (+/-3 % within the boot); the pre-fix
+same-config reading was ~36-42 with a +/-10 % spread. The expected gain is ~2-3 ms of a
+77 ms step (~3 %), which is inside the noise, and acceptance is per-process anyway (2.4 in
+this boot). So: **functionally verified, not measurably faster by this method.** Claiming a
+win here would be exactly the error this log has already made once.
+
 ### Still to do
 
 - **D906-6: CLOSED** — see "Root cause" above. The model produces coherent text;

@@ -197,7 +197,7 @@ class MistralLatentMoE(nn.Module):
             reduce_results=reduce_results,
         )
 
-    def process_weights_after_loading(self, act_dtype: torch.dtype) -> None:
+    def process_weights_after_loading(self) -> None:
         pad = self.up_proj_k_pad
         if not pad:
             return
