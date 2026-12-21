@@ -1206,6 +1206,51 @@ workers loaded and VRAM at 17.7 GB/GPU; the third succeeded. Clean `/dev/shm` an
 segments, relaunch. This is the documented load lottery -- retry, do not treat it as evidence
 about the change.
 
+### MoE arms wired; the first one exposes a flaw in HOW I was reading the timer (2026-12-21)
+
+**A real bug found by running the arm: `print()` inside a seam aborts dynamo AOT compile.**
+`VLLM_GFX906_ABLATE=moe_experts` died at boot with
+
+```
+torch._dynamo.exc.Unsupported: Failed to trace builtin operator print
+from user code:  vllm/models/mistral/mistral5/amd/moe.py:231  if ablate.on("moe_experts"):
+                 vllm/gfx906_ablate.py:119  print(
+```
+
+The once-per-process audit line in `on()` runs *inside the traced region*. `ar` survived only
+because its first call happened during eager init, before any tracing -- so this was one arm
+away from staying invisible. **`on()` is now a pure membership test** and the audit trail lives
+in `banner()`, which runs from the capture path where logging is configured and nothing is
+traced. Recorded as a RULES bullet, since every future seam calls `on()`.
+
+**Then the result did not make sense, and the reason is a measurement flaw, not the seam.**
+`moe_experts` (routed MXFP4 kernels replaced by zeros) read *slower* than baseline. Printing
+every timer burst rather than the tail shows why:
+
+| log | burst 1 (steps 1-100) | burst 2 (steps 100-200) |
+|---|---|---|
+| A baseline | 80.30, 76.26, 84.63, 87.44 | 50.02, 50.80, 56.98, 59.79 |
+| B `moe_experts` | 83.52, 77.47, 85.07, 88.20 | 59.93, 58.94, 59.55, 68.56 |
+
+**Both arms read 76-88 ms/step in the first 100 steps.** That is a prefill artifact: the step
+timer's `wall` includes any step that ran a prefill, and a 3-request client puts three prefills
+in the early windows. So the early burst is not decode, and the late burst is not enough on its
+own -- the within-boot spread across ranks (~10 ms) is the same size as the difference I was
+trying to measure.
+
+Consequences, which are the point of this entry:
+
+1. **Never read `tail -N` of the timer log and call it the steady state.** Print every burst and
+   use only the post-prefill windows, with `VLLM_GFX906_STEP_TIMER_EVERY` small enough that a
+   client run produces several reports *inside* the window.
+2. **The ~10 ms rank-to-rank spread must be beaten by the design, not the average.** One boot per
+   arm is not enough; arms need interleaving (A,B,A) or repeats, exactly as the fork's own notes
+   require for t/s.
+3. So **neither `ar` nor `moe_experts` currently supports a claim** -- `ar` read as no effect,
+   `moe_experts` read as the wrong sign, and both are inside the noise band I have now measured.
+   The seams themselves are verified (banner, audit trail, shape-correct replacements, tests),
+   but the *measurement* is not yet fit to price anything. That is the next fix, before more arms.
+
 ### Still to do
 
 - **D906-6: CLOSED** — see "Root cause" above. The model produces coherent text;
