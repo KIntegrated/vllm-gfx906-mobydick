@@ -65,6 +65,10 @@ RULES FOR A SEAM
       (``zeros_like``/``clone``): capture-safe, no host sync, no D2H.
     * Ablated output is garbage but finite. Never read a token diff from an ablated
       arm; only ms/step.
+    * ``on()`` must stay PURE -- no ``print``, no I/O. It is called from dynamo-traced
+      model code, and a ``print`` there aborts AOT compile (``Unsupported: Failed to
+      trace builtin operator print``). The audit trail belongs in ``banner()``, which
+      runs where nothing is being traced.
     * A seam that changes the *shape* of the step (draft pass count, verify width,
       number of collectives) invalidates the comparison -- say so in the arm's comment.
 
@@ -76,7 +80,6 @@ from ``os.environ`` (``gfx906_step_timer._flag``), and this one must be readable
 from __future__ import annotations
 
 import os
-import sys
 
 #: Arms that are actually wired to a seam. Add a name only when its seam lands: an arm
 #: listed but inert would make a typo indistinguishable from a measurement.
@@ -93,7 +96,6 @@ def _parse(raw: str) -> frozenset[str]:
 #: later would be a lie.
 MASK = _parse(_RAW)
 KNOWN = frozenset(ARMS)
-_logged: set[str] = set()
 
 
 def active() -> bool:
@@ -102,28 +104,21 @@ def active() -> bool:
 
 
 def on(arm: str) -> bool:
-    """True iff ``arm`` is a known arm and is requested; logs once per process.
+    """True iff ``arm`` is a known arm and is requested.
+
+    **Pure on purpose.** This is called from inside dynamo-traced model code, and dynamo
+    cannot trace builtin ``print``: a print here aborts AOT compile with
+    ``Unsupported: Failed to trace builtin operator print``. That is not hypothetical --
+    an audit line in this function cost a boot and survived only for the one arm whose
+    first call happened during eager init, before tracing. The audit trail therefore
+    lives in ``banner()``, which runs from the capture path where logging works and
+    nothing is being traced.
 
     Unknown names are False by construction: a typo must read as "that seam never
     fired", never as a seam that quietly does nothing while a table claims a
-    measurement.
-    ``banner()`` reports the typos. The stderr line is the audit trail -- any serve log
-    carrying it must have its numbers labelled as ablation numbers, not production ones.
+    measurement. ``banner()`` reports the typos.
     """
-    if arm not in MASK or arm not in KNOWN:
-        return False
-    if arm not in _logged:
-        _logged.add(arm)
-        # print() to stderr, not the vllm logger: seams live in modules imported before
-        # logging is configured, and this line must survive into server.log.
-        print(
-            f"[gfx906-ablate] seam {arm!r} ACTIVE -- this run measures marginal cost, "
-            f"not production (VLLM_GFX906_ABLATE={_RAW!r}). Metric: steptimer ms/step, "
-            f"never t/s.",
-            file=sys.stderr,
-            flush=True,
-        )
-    return True
+    return arm in MASK and arm in KNOWN
 
 
 def unknown() -> list[str]:
