@@ -410,7 +410,20 @@ several boots of guessing. Worth adding here on its own merits.
 
 Instrumentation: `amd/_dbg.py` + probes in `amd/model.py`, `amd/gdp.py` and
 `amd/sparse_mqa.py`, gated by `VLLM_GFX906_NAN_PROBE=1` and wrapped so a diagnostic
-cannot kill the run. Temporary bring-up tooling; remove when D906-6 closes.
+cannot kill the run. **REMOVED 2026-12-21** (`a09ef5b3c1`; a dead `_NAN_PROBE` line and
+its `import os` were missed then and removed in `4dac1c1bc5`'s follow-up). D906-6 is DONE.
+
+### D906-7 — the decode step is dominated by the GDP mixer's eager break · [#96](../../issues/96) — **OPEN 2026-12-21**
+
+Measured by ablation (interleaved serve A/B/A, `_ablate_measure.py --min-steps 60`): the GDP
+mixer is **~40-46 ms of a ~57-64 ms PIECEWISE step** (~70 %); removing all 28-29 MoE layers
+moved ~0-2.6 ms and 200 all-reduces moved nothing, so the step is not set by captured kernel
+throughput. **UNRESOLVED and decided first:** `eager_break_during_capture` short-circuits under
+FULL, and production is `FULL_AND_PIECEWISE`, so how much of that 40 ms survives under FULL is
+unknown -- one `gdp_mixer` run under FULL with spec decode off settles it (`ms/token = 1000/tps`).
+If it holds, split with a `gdp_kernel`-style sub-arm before choosing between shrinking the break
+and fusing the mixer's ops. Do **not** reach for the fork's sparse-MQA HIP kernel: ours is
+already faster per layer. See `DEVLOG-mistral5-nemochonk.md` (gdp_mixer entry + verdict index).
 
 ### D906-2 — port the custom all-reduce (one-shot / two-shot pull) · [#96](../../issues/96) — **DONE 2026-12-20**
 
@@ -430,7 +443,12 @@ boot); it now fails closed, leaving collectives on RCCL.
 Still open: TP=4 measurement, and a wider payload sweep to pick between `2stage_pull_fused`
 and `1stage_pull` (theirs cross over at ~32 KiB).
 
-### D906-3 — evaluate the W4A8 kernels + load-time requant hook · [#96](../../issues/96) — **MoE half DONE 2026-12-20**
+### D906-3 — evaluate the W4A8 kernels + load-time requant hook · [#96](../../issues/96) — **MoE half DONE 2026-12-20; W4A8 bench-ported, not wired**
+
+The W4A8 kernels are ported and measured (`ab757b80d1`): `w4a8_single_gemm_gfx906` is 2.5-4.2x
+faster than fp16 at production shapes, but the win lands on the ~9 % byte effect, not the gap, so
+it is not the priority while D906-7 is open. Wiring needs the `gfx906_quant_w4a8.py` requant hook.
+Their sparse-MQA HIP kernel is deliberately **not** ported (ours is faster per layer).
 
 The **MoE** half is ported and is what got NemoChonk to boot: `gfx906_dot4.h` +
 `mxfp4_moe_gfx906.cu` give a W4A16 decode path (half2 LDS LUT + `v_dot2_f32_f16`) and a

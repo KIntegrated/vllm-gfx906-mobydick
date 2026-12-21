@@ -2,7 +2,6 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Mistral Large 5 decoder and Pixtral wrapper for AMD gfx950."""
 
-import os
 from collections.abc import Callable, Iterable, Sequence
 from typing import ClassVar, cast
 
@@ -230,9 +229,6 @@ def map_mistral5_weight_name(name: str, sublayer_blocks: Sequence[int]) -> str |
         return f"model.layers.{block_idx}.{mapped_rest}"
 
     return name
-
-
-_NAN_PROBE = bool(os.environ.get("VLLM_GFX906_NAN_PROBE"))
 
 
 class Mistral5DecoderLayer(nn.Module):
