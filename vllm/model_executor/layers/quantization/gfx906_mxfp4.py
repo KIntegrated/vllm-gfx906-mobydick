@@ -94,6 +94,8 @@ class Gfx906Mxfp4MoEMethod(FusedMoEMethodBase):
     """MXFP4 routed experts on gfx906, weights left in the checkpoint layout."""
 
     uses_meta_device = True
+    # The checkpoint layout is the kernel layout: nothing is pre-processed.
+    supports_pre_processed_weights = False
 
     def __init__(
         self, moe: FusedMoEConfig | None = None, clamp_scale: float = 16.0
@@ -127,6 +129,18 @@ class Gfx906Mxfp4MoEMethod(FusedMoEMethodBase):
                     f"MXFP4 experts need a {what} dimension divisible by 32 "
                     f"(got {dim})"
                 )
+        # This checkpoint stores uint8 nibbles plus E8M0 scale bytes, and shards
+        # on a byte/block axis for w2. Upstream's loader validates exactly that
+        # (it also re-views the e8m0 scale dtype); the generic one does not, and
+        # silently loads garbage.
+        from vllm.models.mistral.mistral5.amd.mxfp4_routed_experts import (
+            _checked_weight_loader,
+        )
+
+        extra_weight_attrs["weight_loader"] = _checked_weight_loader(
+            extra_weight_attrs["weight_loader"],
+            self.moe.moe_parallel_config.tp_size,
+        )
         # Non-gated w1: [E, N, K/2]; w2: [E, K, N/2].
         layer.num_experts = num_experts
         layer.orig_dtype = params_dtype
