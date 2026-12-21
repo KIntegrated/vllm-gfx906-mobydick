@@ -1560,7 +1560,12 @@ class Worker(WorkerBase):
     def sample_tokens(
         self, grammar_output: "GrammarOutput | None"
     ) -> ModelRunnerOutput | AsyncModelRunnerOutput:
-        return self.model_runner.sample_tokens(grammar_output)
+        # execute_model() and sample_tokens() are separate worker calls, but
+        # both are part of one engine step (the LM head, sampler and draft
+        # proposal live here). Add sample_tokens to the step-wall bucket so the
+        # gfx906 timer's wall is the whole step instead of execute_model alone.
+        with gfx906_step_timer.region("step_wall"):
+            return self.model_runner.sample_tokens(grammar_output)
 
     @torch.inference_mode()
     @with_gpu_sync_check

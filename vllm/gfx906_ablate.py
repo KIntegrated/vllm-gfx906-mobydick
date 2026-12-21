@@ -63,6 +63,12 @@ production run)
             zeros it would have written. The MoE's own all-reduce goes with it, which is
             intended; the step shape is unchanged.
 
+    wide_residual
+            the three-stream wide-residual read+RMSNorm and write in
+            ``mistral5/amd/wide_residual.py``: reads return zeros, writes clone the
+            input streams. The surrounding norms/linears still run; prices the fused
+            residual kernels (and their eager fallback) in the served step.
+
     Only wired seams are listed. A name that is not here is reported by ``unknown()``
     rather than silently doing nothing, so a typo can never masquerade as a measurement.
 
@@ -90,7 +96,13 @@ import os
 
 #: Arms that are actually wired to a seam. Add a name only when its seam lands: an arm
 #: listed but inert would make a typo indistinguishable from a measurement.
-ARMS: tuple[str, ...] = ("ar", "moe", "moe_experts", "gdp_mixer")
+ARMS: tuple[str, ...] = (
+    "ar",
+    "moe",
+    "moe_experts",
+    "gdp_mixer",
+    "wide_residual",
+)
 
 _RAW = os.environ.get("VLLM_GFX906_ABLATE", "") or ""
 

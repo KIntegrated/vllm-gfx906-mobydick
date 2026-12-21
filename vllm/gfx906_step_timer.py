@@ -25,13 +25,21 @@ remainder against the measured step wall. The remainder is the point: if the
 regions do not sum to the step, the missing time is somewhere nobody has hooked
 yet.
 
+``wall`` sums the two worker calls that make up an engine step: the
+``execute_model`` bracket (``step()``) and the ``step_wall`` region around
+``sample_tokens`` (LM head, sampler, draft proposal). Both land in the same
+``step_wall`` bucket, so ``wall`` is the whole step rather than the target
+forward alone; ``gen_draft`` is inside the ``sample_tokens`` half and therefore
+no longer subtracted from a wall it was never part of.
+
 Read a window with care, because three ways of misreading one have produced wrong
 numbers: a window containing a prefill step is contaminated (``steps`` is cumulative,
 so filter it, and never read ``tail -N`` as the steady state), under
 ``cudagraph_mode`` FULL the wall is host dispatch only (if ``unaccounted`` <= 0 the
-timer is not measuring the step), and the boot-to-boot drift floor is ~4.8 ms, so one
-boot per arm cannot resolve an arm. See "Reading a window" in
-``docs/gfx906/DEVLOG-step-timer.md`` and ``docs/gfx906/_ablate_measure.py``.
+timer is not measuring GPU time; use client-observed ms/step or CUDA events), and
+the boot-to-boot drift floor is ~4.8 ms, so one boot per arm cannot resolve an arm.
+See "Reading a window" in ``docs/gfx906/DEVLOG-step-timer.md`` and
+``docs/gfx906/_ablate_measure.py``.
 
 Where the hooks live (2026-10-26, and this map is the point of the module):
 

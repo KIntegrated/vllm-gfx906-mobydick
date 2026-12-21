@@ -673,3 +673,10 @@ class TestVllmMaxNSequences:
 
         with pytest.raises(VLLMValidationError, match="n must be at most 128"):
             SamplingParams(n=129)
+
+def test_gfx906_ablate_is_a_compile_factor(monkeypatch: pytest.MonkeyPatch):
+    """Seams are evaluated in traced model code, so the arm mask changes the graph."""
+    monkeypatch.setenv("VLLM_GFX906_ABLATE", "")
+    assert envs.compile_factors()["VLLM_GFX906_ABLATE"] == ""
+    monkeypatch.setenv("VLLM_GFX906_ABLATE", "moe")
+    assert envs.compile_factors()["VLLM_GFX906_ABLATE"] == "moe"

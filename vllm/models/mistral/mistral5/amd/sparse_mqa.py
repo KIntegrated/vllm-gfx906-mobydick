@@ -130,6 +130,11 @@ class SparseMQAMetadata(AttentionMetadata):
 class SparseMQAMetadataBuilder(AttentionMetadataBuilder[SparseMQAMetadata]):
     _cudagraph_support: ClassVar[AttentionCGSupport] = AttentionCGSupport.UNIFORM_BATCH
     supports_update_block_table = True
+    # `update_draft_decode_metadata` is a no-op by construction: the metadata
+    # fields are either step-constant (num_actual_tokens) or live views of the
+    # runner's persistent buffers (slot_mapping, block_table), and
+    # token_to_req is constant for the uniform one-token draft decode batch.
+    supports_draft_decode_metadata_update = True
 
     def __init__(
         self,
@@ -166,6 +171,11 @@ class SparseMQAMetadataBuilder(AttentionMetadataBuilder[SparseMQAMetadata]):
         slot_mapping: torch.Tensor,
     ) -> SparseMQAMetadata:
         return replace(metadata, block_table=blk_table, slot_mapping=slot_mapping)
+
+    def update_draft_decode_metadata(self, metadata: SparseMQAMetadata) -> None:
+        # Capture-safe no-op; see the class comment. The draft decode loop
+        # refreshes the persistent slot-mapping buffer in place each step.
+        return
 
 
 class _SparseMQAAttentionLayer(AttentionLayer, Protocol):

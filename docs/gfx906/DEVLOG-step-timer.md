@@ -22,6 +22,10 @@ gfx906 steptimer: steps=120 wall=95.09 ms/step  prep_inputs=0.14 attn_metadata=0
 - **Graph-safe:** `time.perf_counter()` on the calling thread, no CUDA calls, no
   syncs, no allocations. Regions inside a captured graph measure the *host*
   dispatch around it, which is what a replay costs on this stack.
+- **Wall covers both worker calls of a step.** `execute_model` (including the
+  target forward) and `sample_tokens` (LM head, sampler, draft `propose`) are
+  separate worker RPCs; both write into the `step_wall` bucket now, so the
+  reported `wall` no longer excludes `gen_draft` and the sampling half of the step.
 - **`unaccounted` is a feature, not a leftover.** A budget that does not add up
   must say so; otherwise a missing hook reads as idle time.
 

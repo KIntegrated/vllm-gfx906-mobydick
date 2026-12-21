@@ -2910,4 +2910,11 @@ def compile_factors() -> dict[str, object]:
     for var in ray_noset_env_vars:
         factors[var] = normalize_value(os.getenv(var))
 
+    # Ablation seams are evaluated inside traced model code, so an arm changes
+    # the compiled graph. Read straight from os.environ: this knob is deliberately
+    # not a registered env var (vllm/gfx906_ablate.py).
+    factors["VLLM_GFX906_ABLATE"] = normalize_value(
+        os.environ.get("VLLM_GFX906_ABLATE", "")
+    )
+
     return factors

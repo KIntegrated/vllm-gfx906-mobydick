@@ -218,3 +218,58 @@ def test_mtp_embeddings_are_resolved_before_rank_local_projection(tp_size, preco
     expected_events = [] if precomputed else ["embedding collective"]
     assert events == [*expected_events, "compiled projection"]
     torch.testing.assert_close(result, hidden[:, -(16 // tp_size) :])
+
+
+@pytest.mark.skipif(
+    not (current_platform.is_rocm() and torch.cuda.is_available()),
+    reason="requires ROCm GPU",
+)
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+@torch.inference_mode()
+def test_wide_residual_fused_kernels_match_torch(default_vllm_config, dtype):
+    from vllm.model_executor.layers.layernorm import RMSNorm
+
+    torch.manual_seed(0)
+    connection = WideResidualConnection(num_residuals=3, max_forget=0.1).to("cuda")
+    with torch.no_grad():
+        connection.read_logit.copy_(torch.tensor([-1.0, 0.0, 1.0], device="cuda"))
+        connection.write_logit.copy_(torch.tensor([0.5, 1.0, -0.5], device="cuda"))
+        connection.retention_logit.copy_(torch.tensor([2.0, -1.0, 0.0], device="cuda"))
+    streams = torch.randn(4, 3 * 128, device="cuda", dtype=dtype)
+    update = torch.randn(4, 128, device="cuda", dtype=dtype)
+
+    fused = connection.write(streams, update)
+    residuals = streams.unflatten(-1, (3, 128))
+    write = (2 * torch.sigmoid(connection.write_logit.float())).to(dtype).view(1, 3, 1)
+    retention = (
+        (1 - 0.1 * torch.sigmoid(-connection.retention_logit.float()))
+        .to(dtype)
+        .view(1, 3, 1)
+    )
+    expected = torch.addcmul(
+        residuals * retention, update.to(dtype).unsqueeze(-2), write
+    ).flatten(-2)
+    torch.testing.assert_close(fused, expected, atol=2e-2, rtol=2e-2)
+
+    norm = RMSNorm(128, eps=1e-6).to(device="cuda", dtype=dtype)
+    with torch.no_grad():
+        norm.weight.copy_(torch.randn_like(norm.weight))
+    fused_read = connection.read_normed(streams, norm)
+    expected_read = norm(connection.read(streams).to(dtype))
+    torch.testing.assert_close(fused_read, expected_read, atol=2e-2, rtol=2e-2)
+
+
+@pytest.mark.skipif(
+    not (current_platform.is_rocm() and torch.cuda.is_available()),
+    reason="requires ROCm GPU",
+)
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+@torch.inference_mode()
+def test_clamped_relu2_fused_kernel_matches_torch(dtype):
+    from vllm.models.mistral.mistral5.amd.mlp import clamped_relu2
+
+    torch.manual_seed(0)
+    x = torch.randn(4, 1024, device="cuda", dtype=dtype) * 8.0
+    fused = clamped_relu2(x, 16.0)
+    expected = torch.relu(16.0 * torch.tanh(x.float() / 16.0)).square().to(dtype)
+    torch.testing.assert_close(fused, expected, atol=3e-2, rtol=3e-2)

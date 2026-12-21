@@ -265,6 +265,25 @@ Separately, the fp32 M=4 path is itself poor: 4115 us where a plain `torch.mv` o
 operands is 1318 us. Fixing that helps even when fp32 *is* required (see
 `DEVLOG-mistral5-nemochonk.md`).
 
+On the Mistral-5 path (`mistral5/amd/`) the gfx906 port now also wires the fused Triton
+kernels and the draft fast path:
+
+- fused wide-residual read+RMSNorm / write kernels (`mistral5/amd/wide_residual.py`),
+  fused `clamped_relu2` (`mistral5/amd/mlp.py`), and fused GDP decode prep + gates
+  (`mistral5/amd/gdp_decode_prep.py`, `gdp_log_decay.py`); all fall back to the
+  PyTorch path for unsupported shapes and have parity tests in
+  `tests/models/mistral/test_mistral5_amd*.py`;
+- `Mistral5MTP` implements `LocalArgmaxMixin`, so greedy draft selection can all-reduce
+  `(value, index)` pairs instead of gathering full 262k-vocab logits:
+
+```bash
+--speculative-config '{"method":"mistral5_mtp","num_speculative_tokens":3,"use_local_argmax_reduction":true}'
+```
+
+The SparseMQA AMD metadata builder advertises `supports_draft_decode_metadata_update`, so
+the speculator records the draft metadata refresh in its graph instead of rebuilding it
+eagerly on the host between draft steps.
+
 ### Gemma-4 (VL): per-layer attention backends, and which KV layout to use
 
 Gemma-4's 30 layers split into 25 `sliding_attention` (hd 256) and 5

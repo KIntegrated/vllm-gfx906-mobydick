@@ -9,7 +9,7 @@ from transformers import PreTrainedConfig
 
 from vllm import gfx906_ablate as ablate
 from vllm.compilation.breakable_cudagraph import eager_break_during_capture
-from vllm.config import CacheConfig, VllmConfig
+from vllm.config import CacheConfig, CUDAGraphMode, VllmConfig
 from vllm.config.model import ModelDType
 from vllm.forward_context import get_forward_context
 from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivation
@@ -31,6 +31,11 @@ from vllm.model_executor.layers.mamba.ops.causal_conv1d import (
 )
 from vllm.model_executor.model_loader.weight_utils import sharded_weight_loader
 from vllm.model_executor.utils import set_weight_attrs
+from vllm.models.mistral.mistral5.amd.gdp_decode_prep import (
+    MAX_NUM_LOGITS,
+    gdn_decode_prep,
+)
+from vllm.models.mistral.mistral5.amd.gdp_log_decay import gdp_gates
 from vllm.third_party.flash_linear_attention.ops import (
     chunk_gated_delta_rule,
     fused_recurrent_gated_delta_rule,
@@ -39,6 +44,7 @@ from vllm.third_party.flash_linear_attention.ops.utils import (
     FLA_CHUNK_SIZE,
     tensor_cache,
 )
+from vllm.triton_utils import HAS_TRITON
 from vllm.utils.gpu_sync_debug import gpu_sync_allowed
 from vllm.utils.math_utils import cdiv
 from vllm.utils.torch_utils import (
@@ -49,6 +55,7 @@ from vllm.utils.torch_utils import (
     direct_register_custom_op,
 )
 from vllm.v1.attention.backends.gdn_attn import GDNAttentionMetadata
+from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
 from vllm.v1.kv_cache_interface import MambaSpec
 
 
@@ -334,14 +341,27 @@ class MistralGDPAttention(GatedDeltaNetAttention):
             ),
         )
 
+    def _gates_from_decay_beta(
+        self, decay: torch.Tensor, beta_logits: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        if HAS_TRITON and decay.is_cuda and decay.stride(1) == 1:
+            return gdp_gates(
+                decay,
+                beta_logits,
+                self.A_log,
+                self.dt_bias,
+                self.decay_lower_bound,
+            )
+        g = compute_log_decay(self.A_log, decay, self.dt_bias, self.decay_lower_bound)
+        return g, beta_logits.float().sigmoid()
+
     def _gates(self, gate_logits: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         decay, beta = gate_logits.split(
             [self.local_v_heads, self.local_v_heads * self.num_householder], dim=-1
         )
-        g = compute_log_decay(self.A_log, decay, self.dt_bias, self.decay_lower_bound)
         # Sigmoid on BF16 would round large update strengths up to one.
         beta = beta.unflatten(-1, (self.local_v_heads, self.num_householder))
-        return g, beta.float().sigmoid()
+        return self._gates_from_decay_beta(decay, beta)
 
     def _conv_state_and_weight(self) -> tuple[torch.Tensor, torch.Tensor]:
         conv_state = self.kv_cache[0]
@@ -456,20 +476,101 @@ class MistralGDPAttention(GatedDeltaNetAttention):
         ssm_state[prefill_slots] = final_state.to(ssm_state.dtype)
         output[prefill_end:].zero_()
 
+    def _use_fused_decode_prep(self, metadata: GDNAttentionMetadata | None) -> bool:
+        """True for a pure decode/verify batch that can use `gdn_decode_prep`."""
+        if get_forward_context().cudagraph_runtime_mode == CUDAGraphMode.PIECEWISE:
+            return False
+        if (
+            metadata is None
+            or metadata.num_prefills
+            or bool(metadata.num_spec_decodes) != bool(self.num_spec)
+            or not (metadata.num_decodes or metadata.num_spec_decodes)
+        ):
+            return False
+        return (
+            self.conv_kernel_size == 4
+            and self.local_v_heads * (1 + self.num_householder) <= MAX_NUM_LOGITS
+            and self.w_decay_beta.weight.shape[0]
+            == self.local_v_heads * (1 + self.num_householder)
+        )
+
+    def _forward_fused_decodes(
+        self,
+        metadata: GDNAttentionMetadata,
+        mixed_qkv: torch.Tensor,
+        hidden_states: torch.Tensor,
+        output: torch.Tensor,
+    ) -> None:
+        if metadata.num_spec_decodes:
+            num_seqs = metadata.num_spec_decodes
+            num_tokens = metadata.num_spec_decode_tokens
+            state_indices = metadata.spec_state_indices_tensor
+            query_start_loc = metadata.spec_query_start_loc
+            num_accepted = metadata.num_accepted_tokens
+            assert (
+                state_indices is not None
+                and query_start_loc is not None
+                and num_accepted is not None
+            ), "Speculative windows need their slots, offsets and accepted counts"
+            state_indices = state_indices[:num_seqs]
+            conv_slots = state_indices[:, 0]
+            query_start_loc = query_start_loc[: num_seqs + 1]
+            num_accepted = num_accepted[:num_seqs]
+            conv_qsl: torch.Tensor | None = query_start_loc
+        else:
+            num_seqs = num_tokens = metadata.num_decodes
+            slots = metadata.non_spec_state_indices_tensor
+            query_start_loc = metadata.non_spec_query_start_loc
+            assert slots is not None and query_start_loc is not None, (
+                "Decodes need their slots and offsets"
+            )
+            conv_slots = slots[:num_seqs]
+            state_indices = conv_slots[:, None]
+            query_start_loc = query_start_loc[: num_seqs + 1]
+            num_accepted = conv_qsl = None
+
+        mixed_qkv = mixed_qkv[:num_tokens]
+        conv_state, conv_weight = self._conv_state_and_weight()
+        weight = self.w_decay_beta.weight
+        assert isinstance(weight, torch.Tensor)
+        decay, beta_logits = gdn_decode_prep(
+            mixed_qkv,
+            conv_state,
+            conv_weight,
+            conv_slots,
+            hidden_states[:num_tokens],
+            weight,
+            self.local_v_heads,
+            self.num_householder,
+            NULL_BLOCK_ID,
+            query_start_loc=conv_qsl,
+            num_accepted_tokens=num_accepted,
+        )
+        g, beta = self._gates_from_decay_beta(decay, beta_logits)
+        q, k, v = self._split_qkv(mixed_qkv)
+        decoded = gated_delta_net_decode(
+            q,
+            k,
+            v,
+            g,
+            beta,
+            self.kv_cache[1],
+            state_indices,
+            query_start_loc,
+            num_accepted,
+        )
+        output[:num_tokens].copy_(decoded)
+        if num_tokens < output.shape[0]:
+            output[num_tokens:].zero_()
+
     def _forward_core(
-        self, mixed_qkv: torch.Tensor, gate_logits: torch.Tensor, output: torch.Tensor
+        self, mixed_qkv: torch.Tensor, hidden_states: torch.Tensor, output: torch.Tensor
     ) -> None:
         if ablate.on("gdp_mixer"):
             # Marginal-cost seam (VLLM_GFX906_ABLATE=gdp_mixer): the whole
-            # GDP mixer inner work -- conv, decay/beta/gate preps, the FLA
-            # recurrent kernel, the norms and o_proj -- replaced by the
-            # zeros this path already writes when it has no metadata, so
-            # the seam matches the existing idiom. Note what it does NOT
-            # remove: the enclosing ``mistral5_amd_gdp_attention`` is
-            # eager-broken, so its own call, layer lookup and context
-            # access still happen; this arm prices the mixer's work and
-            # its inner ops' dispatch, not that outer shell. Step shape
-            # (32 blocks x 2 calls) unchanged.
+            # GDP mixer inner work -- decay/beta projection, conv, gate preps,
+            # the FLA recurrent kernel -- replaced by zeros. The norms and
+            # o_proj outside this op still run. Step shape unchanged.
             output.zero_()
             return
         metadata_map = get_forward_context().attn_metadata
@@ -484,6 +585,11 @@ class MistralGDPAttention(GatedDeltaNetAttention):
         assert isinstance(metadata, GDNAttentionMetadata)
         output = output.unflatten(-1, (self.local_v_heads, self.head_v_dim))
 
+        if self._use_fused_decode_prep(metadata):
+            self._forward_fused_decodes(metadata, mixed_qkv, hidden_states, output)
+            return
+
+        gate_logits, _ = self.w_decay_beta(hidden_states)
         has_non_spec = bool(metadata.num_prefills or metadata.num_decodes)
         if not metadata.num_spec_decodes:
             if has_non_spec:
@@ -533,11 +639,10 @@ class MistralGDPAttention(GatedDeltaNetAttention):
         mixed_qkv, gate = qkv_gate.split(
             [(self.q_dim + self.k_dim + self.v_dim) // self.tp_size, output_dim], dim=-1
         )
-        gate_logits, _ = self.w_decay_beta(hidden_states)
         output = hidden_states.new_empty(hidden_states.size(0), output_dim)
         torch.ops.vllm.mistral5_amd_gdp_attention(
             mixed_qkv,
-            gate_logits,
+            hidden_states,
             output,
             layer_name=_encode_layer_name(self.prefix),
         )
@@ -549,12 +654,12 @@ class MistralGDPAttention(GatedDeltaNetAttention):
 @eager_break_during_capture
 def mistral5_amd_gdp_attention(
     mixed_qkv: torch.Tensor,
-    gate_logits: torch.Tensor,
+    hidden_states: torch.Tensor,
     output: torch.Tensor,
     layer_name: LayerNameType,
 ) -> None:
     layer = get_forward_context().no_compile_layers[_resolve_layer_name(layer_name)]
-    layer._forward_core(mixed_qkv, gate_logits, output)
+    layer._forward_core(mixed_qkv, hidden_states, output)
 
 
 direct_register_custom_op(

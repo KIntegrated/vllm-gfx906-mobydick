@@ -173,3 +173,165 @@ def test_decode_updates_padded_pool(
     torch.testing.assert_close(backing, expected, atol=2e-3, rtol=1e-2)
     torch.testing.assert_close(backing[1::2], original[1::2], atol=0, rtol=0)
     torch.testing.assert_close(backing[0], original[0], atol=0, rtol=0)
+
+
+@needs_rocm
+@pytest.mark.parametrize("updates", [1, 3])
+@pytest.mark.parametrize("lower_bound", [None, -20.0])
+@torch.inference_mode()
+def test_gdp_gates_kernel_matches_torch(updates: int, lower_bound: float | None) -> None:
+    torch.manual_seed(0)
+    tokens, heads = 4, 6
+    packed = torch.randn(
+        tokens, heads * (1 + updates), device="cuda", dtype=torch.float16
+    )
+    decay = packed[:, :heads]
+    # Deliberately strided (update-major) beta, as the fused prep returns.
+    beta = (
+        packed[:, heads:]
+        .view(tokens, updates, heads)
+        .transpose(1, 2)
+    )
+    a_log = torch.randn(heads, device="cuda")
+    dt_bias = torch.randn(heads, device="cuda")
+    g, beta_out = gdp.gdp_gates(decay, beta, a_log, dt_bias, lower_bound)
+    expected_g = -a_log.exp() * F.softplus(decay.float() + dt_bias)
+    if lower_bound is not None:
+        expected_g = expected_g.clamp_min(lower_bound)
+    torch.testing.assert_close(g, expected_g, atol=2e-5, rtol=1e-5)
+    torch.testing.assert_close(
+        beta_out, beta.float().sigmoid(), atol=1e-5, rtol=1e-5
+    )
+
+
+@needs_rocm
+@torch.inference_mode()
+def test_gdn_decode_prep_gemv_matches_causal_conv_and_linear() -> None:
+    from vllm.model_executor.layers.mamba.ops.causal_conv1d import (
+        causal_conv1d_update,
+    )
+    from vllm.models.mistral.mistral5.amd.gdp_decode_prep import gdn_decode_prep
+
+    torch.manual_seed(0)
+    tokens, dim, hidden, heads, updates = 2, 32, 64, 2, 2
+    num_rows = heads * (1 + updates)
+    mixed = torch.randn(tokens, dim, device="cuda", dtype=torch.float16)
+    conv_weight = (
+        torch.randn(dim, 4, device="cuda", dtype=torch.float16) * 0.1
+    ).contiguous()
+    conv_state = torch.randn(
+        4, dim, 3, device="cuda", dtype=torch.float16
+    ).contiguous()
+    slots = torch.tensor([1, 2], device="cuda", dtype=torch.int32)
+    hidden_states = torch.randn(
+        tokens, hidden, device="cuda", dtype=torch.float16
+    )
+    weight = torch.randn(
+        num_rows, hidden, device="cuda", dtype=torch.float16
+    ).contiguous()
+
+    ref_mixed = causal_conv1d_update(
+        mixed.clone(),
+        conv_state.clone(),
+        conv_weight,
+        activation="silu",
+        conv_state_indices=slots,
+        out=torch.empty_like(mixed),
+    )
+    ref_state = conv_state.clone()
+    causal_conv1d_update(
+        mixed.clone(),
+        ref_state,
+        conv_weight,
+        activation="silu",
+        conv_state_indices=slots,
+        out=torch.empty_like(mixed),
+    )
+    work_mixed = mixed.clone()
+    work_state = conv_state.clone()
+    decay, beta = gdn_decode_prep(
+        work_mixed,
+        work_state,
+        conv_weight,
+        slots,
+        hidden_states,
+        weight,
+        heads,
+        updates,
+        0,
+    )
+    torch.testing.assert_close(work_mixed, ref_mixed, atol=2e-3, rtol=2e-3)
+    torch.testing.assert_close(work_state, ref_state, atol=2e-3, rtol=2e-3)
+    logits = F.linear(hidden_states, weight)
+    torch.testing.assert_close(
+        decay, logits[:, :heads], atol=2e-2, rtol=2e-2
+    )
+    expected_beta = logits[:, heads:].unflatten(-1, (heads, updates))
+    torch.testing.assert_close(
+        beta.float(), expected_beta.float(), atol=2e-2, rtol=2e-2
+    )
+
+
+@needs_rocm
+@torch.inference_mode()
+def test_gdn_decode_prep_spec_matches_causal_conv_and_linear() -> None:
+    from vllm.model_executor.layers.mamba.ops.causal_conv1d import (
+        causal_conv1d_update,
+    )
+    from vllm.models.mistral.mistral5.amd.gdp_decode_prep import gdn_decode_prep
+
+    torch.manual_seed(0)
+    tokens, dim, hidden, heads, updates = 3, 32, 64, 2, 2
+    num_rows = heads * (1 + updates)
+    mixed = torch.randn(tokens, dim, device="cuda", dtype=torch.float16)
+    conv_weight = (
+        torch.randn(dim, 4, device="cuda", dtype=torch.float16) * 0.1
+    ).contiguous()
+    conv_state = torch.randn(
+        4, dim, 6, device="cuda", dtype=torch.float16
+    ).contiguous()
+    slots = torch.tensor([1, 2, 3, 4], device="cuda", dtype=torch.int32)
+    qsl = torch.tensor([0, tokens], device="cuda", dtype=torch.int32)
+    accepted = torch.tensor([2], device="cuda", dtype=torch.int32)
+    hidden_states = torch.randn(
+        tokens, hidden, device="cuda", dtype=torch.float16
+    )
+    weight = torch.randn(
+        num_rows, hidden, device="cuda", dtype=torch.float16
+    ).contiguous()
+
+    ref_state = conv_state.clone()
+    ref_mixed = causal_conv1d_update(
+        mixed.clone(),
+        ref_state,
+        conv_weight,
+        activation="silu",
+        conv_state_indices=slots[:1],
+        num_accepted_tokens=accepted,
+        query_start_loc=qsl,
+        max_query_len=slots.numel(),
+        out=torch.empty_like(mixed),
+    )
+    work_mixed = mixed.clone()
+    work_state = conv_state.clone()
+    decay, beta = gdn_decode_prep(
+        work_mixed,
+        work_state,
+        conv_weight,
+        slots[:1],
+        hidden_states,
+        weight,
+        heads,
+        updates,
+        0,
+        query_start_loc=qsl,
+        num_accepted_tokens=accepted,
+    )
+    torch.testing.assert_close(work_mixed, ref_mixed, atol=2e-3, rtol=2e-3)
+    torch.testing.assert_close(work_state, ref_state, atol=2e-3, rtol=2e-3)
+    logits = F.linear(hidden_states, weight)
+    torch.testing.assert_close(decay, logits[:, :heads], atol=2e-2, rtol=2e-2)
+    expected_beta = logits[:, heads:].unflatten(-1, (heads, updates))
+    torch.testing.assert_close(
+        beta.float(), expected_beta.float(), atol=2e-2, rtol=2e-2
+    )

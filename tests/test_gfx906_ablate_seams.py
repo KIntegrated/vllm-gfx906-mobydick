@@ -43,6 +43,10 @@ SEAM_SITES: dict[str, tuple[str, str]] = {
         "vllm/models/mistral/mistral5/amd/gdp.py",
         'ablate.on("gdp_mixer")',
     ),
+    "wide_residual": (
+        "vllm/models/mistral/mistral5/amd/wide_residual.py",
+        'ablate.on("wide_residual")',
+    ),
 }
 
 

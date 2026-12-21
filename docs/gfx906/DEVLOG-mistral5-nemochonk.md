@@ -1473,3 +1473,186 @@ per-op dispatch. Narrowing the eager break is the next experiment, and it has a 
   `preshuffle=%s` beside the kernel-selection line. Our layout decision is
   invisible at runtime, which is why the retracted layout lead above cost several
   model boots to close.
+
+## 2026-12-21 (follow-up) — measurement correction and the fused-kernel port
+
+**VERDICT:** the `gdp_mixer` ablation's 40-46 ms was a PIECEWISE host-dispatch
+delta, not the production FULL bottleneck: the step timer bracketed only
+`execute_model` (the `sample_tokens` call that contains `gen_draft` sat outside
+it), and the true step from client/engine throughput was ~100 ms at PIECEWISE
+(not 57-64) and ~58 ms in the `gdp_mixer` arm (not 17.9). At production
+`FULL_AND_PIECEWISE`, `use_breakable_cudagraph` is False so the decorator never
+fires and the GDP kernels are captured; the remaining gap to the fork is GPU
+work in the unported fused kernels and the draft/logits path.
+
+**Shipped:**
+
+- `gfx906_step_timer` now adds the `sample_tokens` worker call to the `step_wall`
+  bucket (`gpu_worker.py`), so `wall` spans the whole step and `gen_draft` is no
+  longer subtracted from a wall it was not part of. Added a test in
+  `tests/gfx906_fa/test_step_timer.py`.
+- Fused Triton kernels ported into `mistral5/amd/` with parity tests:
+  wide-residual read+RMSNorm and write (`wide_residual.py`), `clamped_relu2`
+  (`mlp.py`), fused GDP conv+decay/beta projection (`gdp_decode_prep.py`, ROCm
+  launch-option fixes) and single-kernel `gdp_gates` (`gdp_log_decay.py`).
+  `gdp.py` now routes pure decode/spec batches through `gdn_decode_prep` and
+  moves `w_decay_beta` into the mixer; falling back for prefill/mixed/PIECEWISE.
+- `Mistral5MTP` inherits `LocalArgmaxMixin` (`get_top_tokens`) so
+  `use_local_argmax_reduction=true` removes the 3x full-vocab logits all-gather
+  per step; recipe updated in `running.md`.
+- `SparseMQAMetadataBuilder` advertises `supports_draft_decode_metadata_update`
+  (capture-safe no-op; metadata fields are step-constant or live persistent
+  buffers), removing the eager metadata rebuild per draft step.
+- Added a `wide_residual` ablation arm (`gfx906_ablate.py`, `_wide_residual.py`).
+
+**Corrections to the earlier accounting:** the capture-scope op inventory
+includes every descriptor x warmup+capture, so the reported per-step counts were
+2x high (`wqkv_gate` 128 = 32 layers x 4 forwards; true per-step ~276 GEMMs,
+~100 all-reduces, 32 GDP, 28 MoE, 8 DSA; GEMM family ~5.9 ms). The MXFP4 MoE
+bench passed `expert_hidden=4096` per rank while production is TP-sharded to
+1024 (`w13 [4096,384]` -> param `[1024,384]`), so the 30 MiB/call bench is ~4x
+the served bytes and the expert kernel is ~2.6 ms/step, not 10.7. The pattern is
+72 sublayers = 40 decoder blocks; the fork's PP2 `22,18` partition is blocks per
+rank, and their 19.39 ms step scales to ~35 ms on 40 blocks.
+
+**Not yet run:** the FULL-config `gdp_mixer` / `moe` / `wide_residual` arms need
+a boot each (the step timer is host-only under FULL; use client ms/step or CUDA
+events) and a PPL gate remains owed before adopting the fp16 unembedding head.
+
+## 2026-12-21 (FULL ablation round, paused) — MoE and wide_residual are the measured cost; GDP is not
+
+**VERDICT:** measuring the FULL step properly changes the attribution. With the
+production config (FULL_AND_PIECEWISE, fp16 head, MTP k=3, local-argmax) and
+ms/step from the `/metrics` `spec_decode_num_drafts_total` delta (now printed by
+`_ablate_measure.py`), the served ablation is:
+
+| arm | ms/step | acceptance | saving vs baseline |
+|---|---:|---:|---:|
+| baseline (production) | **50.74** | 2.04 | — |
+| `gdp_mixer` | 48.89 | 1.01 | ~-2 (noise) |
+| `moe_experts` | 39.05 | 3.79 | **~11.7** |
+| `moe` (whole latent MoE) | 36.21 | 1.01 | **~14.5** |
+| `wide_residual` | 31.47 | 1.00 | **~19.3** |
+
+Each arm is one boot (drift floor ~5 ms), so the ~2 ms GDP delta is not an
+effect and the 12-19 ms signals are large relative to drift; none are
+interleaved repeats yet. The `gdp_mixer` seam is inside the custom-op Python and
+therefore already cache-safe; the others needed the compile-cache fix below.
+
+**Measurement fix shipped:** `_ablate_measure.py` now scrapes
+`/metrics` (`vllm:spec_decode_num_drafts_total` / accepted) around the request
+and prints the true `ms/step = wall*1000 / delta_drafts`, independent of the
+ablation arm's acceptance. `gen_draft` is now ~0.8 ms host in the timer after
+`LocalArgmaxMixin` + draft-metadata update; the remaining step is GPU work.
+
+**Found and fixed: ablation seams were silently no-ops under the compile cache.**
+The first post-change `moe` arm read 49.97 ms/step (identical to baseline) and
+the boot log showed the AOT cache being loaded directly from the baseline hash.
+`VLLM_GFX906_ABLATE` was not in `envs.compile_factors()`, so a seam evaluated in
+traced model code (`moe`, `moe_experts`, `wide_residual`) was constant-folded
+from the first boot's mask and the cached graph was replayed unchanged. Added
+the mask to `envs.compile_factors()` (with `tests/test_envs.py` coverage); the
+re-run arm compiled its own graph and fired (acceptance 1.01/1.00 confirms the
+ablated output). Seams inside custom-op Python (`ar`, `gdp_mixer`) were never
+affected. Use `TRITON_CACHE_DIR=/local/tmp/triton_cache` when booting arms so
+the custom Triton kernels are not recompiled into each new AOT hash.
+
+**Shipped in the same round (all tests pass: 52 mistral/ablate + envs suite):**
+- step timer now adds `sample_tokens` to `step_wall` (`gpu_worker.py`), with a
+  regression test; `_ablate_measure.py` true ms/step as above.
+- fused Triton kernels in `mistral5/amd/`: wide-residual read+RMSNorm/write,
+  `clamped_relu2`, `gdp_decode_prep` (ROCm launch-option fixes), `gdp_gates`;
+  parity tests in `tests/models/mistral/test_mistral5_amd*.py`.
+- `Mistral5MTP` inherits `LocalArgmaxMixin`; `use_local_argmax_reduction=true`
+  in the recipe; SparseMQA builder advertises `supports_draft_decode_metadata_update`.
+- `wide_residual` ablation arm added to `gfx906_ablate.py` + seam test.
+- serving validation before the arms: QA 12/12 strict on the new kernels.
+
+**Next steps (paused here):**
+1. Microbench the new `mistral5_amd_wide_read_rms_norm` / `wide_write` kernels
+   at M=4/hidden=3072 against the old inductor/PyTorch path. A ~19 ms
+   `wide_residual` ablation delta is far larger than the 14.8 MB/step of
+   residual traffic (~0.05 ms at bandwidth), so either the custom kernel is
+   now the bottleneck (tiny grid: 4 programs at M=4, `num_warps=16`,
+   `BLOCK_SIZE=4096`) or the zero-input path short-circuits downstream work.
+   Measure before keeping the fused kernel; a better shape (split columns /
+   more programs, or the fork's write+read fusion) is the likely fix.
+2. Optimise the MXFP4 routed-expert kernel (`moe_experts` ~11.7 ms, ~30 MiB/call
+   at M=4 × top-10 on the per-rank shard; 88 GB/s achieved). The fork's routed
+   experts are ~2x faster per call; a direct-topk kernel that shares weight
+   reads across the verify tokens or improves coalescing is the target.
+3. Wire and measure the remaining FULL seams: `ar` (retest; 100 calls/step),
+   `sparse`/`indexer` (8 DSA target layers + 3 draft passes), `draft`, `lmhead`
+   /sampler. Add an `moe_experts` split for router/epilogue if needed.
+4. Re-run the three arms interleaved A/B/A once the picture is clear; the
+   current numbers are single-boot.
+5. Still owed before any default change: PPL gate for the fp16 unembedding head
+   (QA 12/12 is not a long-tail gate). W4A8 remains opt-in/unvalidated.
+
+### Restart handoff (post-reboot, next session)
+
+**State:** branch `gfx906/v0.36.0-custom-ar`; all changes from this round are in
+the working tree (uncommitted): step-timer `sample_tokens` fix, `envs.compile_factors`
+ablation-key fix + tests, `_ablate_measure.py` metrics ms/step, fused amd kernels
+(`wide_residual`, `mlp`, `gdp_decode_prep`, `gdp_log_decay`) with parity tests,
+`LocalArgmaxMixin` on both `Mistral5MTP` variants, SparseMQA draft metadata update,
+`wide_residual` ablation arm, and the docs updates in this log / `running.md` /
+`DEVLOG-step-timer.md`. Server is stopped, GPUs idle at baseline VRAM.
+
+**Boot recipe used for every arm (scripts in `/local/tmp/nemochonk_boot_arm.sh`,
+`/local/tmp/nemochonk_boot_port.sh`):** TP=4, `--max-model-len 8192`,
+`--max-num-seqs 2`, `--max-num-batched-tokens 2048`, gmu 0.90,
+`--hf-overrides '{"head_dtype":"model"}'`,
+`--compilation-config '{"cudagraph_mode":"FULL_AND_PIECEWISE","cudagraph_capture_sizes":[4,8]}'`,
+`--speculative-config '{"method":"mistral5_mtp","num_speculative_tokens":3,"use_local_argmax_reduction":true}'`,
+`--no-enable-prefix-caching`. Export `TRITON_CACHE_DIR=/local/tmp/triton_cache`
+(the shared cache seeded from the AOT `inductor_cache/triton/*` dirs) so each
+new `VLLM_GFX906_ABLATE` hash does not recompile the custom kernels; otherwise
+the first boot after a hash change spends ~5 min compiling them. Weight load is
+~7.5-8 min/boot (`Loading safetensors checkpoint shards` plus per-tensor
+warnings); be patient. `moe`/`wide_residual` arms compile a new graph each
+(~20-60 s) after the env-key fix; `gdp_mixer`/`ar` seam in custom-op Python.
+
+**Measure an arm:**
+```bash
+cd /local/git/vllm-gfx906-mobydick
+.venv/bin/python docs/gfx906/_ablate_measure.py \
+  --log /local/tmp/nemochonk_port_<arm>.log --model nemochonk \
+  --min-steps 20 --max-tokens 512
+```
+Read the `true: N ms/step over M steps (acceptance ...)` line — it uses the
+`/metrics` draft-counter delta, never engine throughput. Arm logs from this
+round: `/local/tmp/nemochonk_new_base.log` (baseline, 50.74 ms/step),
+`nemochonk_port_gdp.log` (48.89), `nemochonk_port_moe.log` (36.21),
+`nemochonk_port_moex.log` (39.05), `nemochonk_port_wr.log` (31.47).
+
+**Next experiments, in order:**
+1. **Wide residual microbench first** (biggest surprise: 19.3 ms delta for
+   ~14.8 MB/step of traffic). Benchmark `mistral5_amd_wide_read_rms_norm` and
+   `mistral5_amd_wide_write` at M=4/hidden=3072 against the old
+   `norm(read(...))` / `addcmul` path. The fused kernel uses one program per
+   token (`BLOCK_SIZE=4096`, `num_warps=16`) → only 4 programs at M=4; if that
+   is the slowdown, split the hidden dimension across programs or use the
+   fork's write+read+fused-next-read kernel; otherwise revert the fused
+   read/write before claiming the wide-residual win. Also verify the
+   `wide_residual` ablation isn't short-circuiting downstream work via zero
+   activations (check acceptance-garbage shape and compare a seam that only
+   skips the custom ops while keeping the math).
+2. **Routed-expert MoE kernel** (~11.7 ms, ~30 MiB/call at M=4 × top-10 on the
+   per-rank shard, 88 GB/s achieved). Profile/graph-replay it at the real
+   serve shape (M=4, K=768, N=1024, E=512, top_k=10, fp16, 28-B + draft calls),
+   check the fork's `mxfp4_moe_decode_gfx906.cu` version for a faster direct-topk
+   path / weight-read sharing across verify tokens, and target the w1/w2
+   bandwidth gap. Note the `moe_experts` seam currently removes router top-k
+   too (`self.experts(...)` bundles it), so split router vs kernels if needed.
+3. **Wire/measure remaining FULL seams:** `ar` (retest under FULL; 100 calls/step),
+   `sparse`/`indexer` (8 DSA target layers + 3 draft passes), `draft` (zero the
+   MTP forward), `lmhead`/sampler. Add seams to `ARMS` + `SEAM_SITES` in the
+   same commit.
+4. **Re-run decisive arms interleaved A/B/A**, not one boot each (drift floor
+   ~5 ms). `TRITON_CACHE_DIR` + compile-cache fix above are prerequisites.
+5. **Quality gates:** PPL probe for the fp16 unembedding head (12/12 QA is not
+   a long-tail gate); W4A8 remains opt-in/unvalidated.
+6. Optional caution check after reboot: sample per-card
+   `/sys/class/drm/card*/device/pp_dpm_mclk` during a run and run the box canary
+   before trusting small (<5 ms) arm deltas.

@@ -103,3 +103,23 @@ def test_disabled_overhead_is_a_branch():
             pass
     elapsed = time.perf_counter() - start
     assert elapsed < 0.5, f"disabled region cost {elapsed / 10_000 * 1e6:.2f} us each"
+
+
+def test_sample_tokens_region_adds_to_step_wall(monkeypatch, caplog):
+    """The sample_tokens half of a step lands in the same step_wall bucket."""
+    monkeypatch.setenv("VLLM_GFX906_STEP_TIMER", "1")
+    monkeypatch.setenv("VLLM_GFX906_STEP_TIMER_EVERY", "10")
+    st.TIMER.reset()
+    with caplog.at_level("INFO"):
+        with st.step():
+            time.sleep(0.002)
+        # The worker brackets sample_tokens() with region("step_wall").
+        with st.region("step_wall"):
+            time.sleep(0.02)
+        st.TIMER.report()
+    reports = [r for r in caplog.records if "gfx906 steptimer" in r.getMessage()]
+    assert reports
+    message = reports[-1].getMessage()
+    wall = float(message.split("wall=")[1].split(" ")[0])
+    assert wall >= 20.0, message
+    assert "unaccounted=" in message

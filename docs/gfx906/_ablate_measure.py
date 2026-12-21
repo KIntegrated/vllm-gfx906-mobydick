@@ -57,6 +57,28 @@ def drive(url: str, model: str, max_tokens: int, timeout: float) -> float:
     return time.time() - t0
 
 
+def scrape_spec(url_base: str) -> tuple[float, float]:
+    """(drafts, accepted_tokens) counters from the API /metrics endpoint.
+
+    One MTP propose round per engine step, so the draft-counter delta is the
+    exact number of decode steps in a request -- the only timing-independent
+    way to get ms/step from a served request (acceptance changes with the
+    ablation arm, so tokens/s cannot be compared).
+    """
+    try:
+        with urllib.request.urlopen(f"{url_base}/metrics", timeout=10) as r:
+            text = r.read().decode()
+    except Exception:
+        return 0.0, 0.0
+    drafts = accepted = 0.0
+    for line in text.splitlines():
+        if line.startswith("vllm:spec_decode_num_drafts_total"):
+            drafts = float(line.rsplit(" ", 1)[-1])
+        elif line.startswith("vllm:spec_decode_num_accepted_tokens_total"):
+            accepted = float(line.rsplit(" ", 1)[-1])
+    return drafts, accepted
+
+
 def collect(
     path: str, min_steps: int
 ) -> dict[int, list[tuple[float, tuple[float, ...]]]]:
@@ -86,8 +108,23 @@ def main() -> None:
     ap.add_argument("--timeout", type=float, default=1800.0)
     a = ap.parse_args()
 
+    base_url = a.url.rsplit("/v1/", 1)[0]
+    drafts0, accepted0 = scrape_spec(base_url)
     wall = drive(a.url, a.model, a.max_tokens, a.timeout)
+    drafts1, accepted1 = scrape_spec(base_url)
+    drafts = drafts1 - drafts0
+    accepted = accepted1 - accepted0
     print(f"  client: 1 request, {a.max_tokens} tokens in {wall:.1f}s")
+    if drafts > 0:
+        print(
+            f"  true: {wall * 1000 / drafts:.2f} ms/step over {int(drafts)} steps"
+            f" (acceptance 1+{accepted / drafts:.2f} = {1 + accepted / drafts:.2f})"
+        )
+    else:
+        print(
+            f"  true: {wall * 1000 / max(1, a.max_tokens):.2f} ms/token"
+            " (no spec-decode counter delta)"
+        )
     by_rank = collect(a.log, a.min_steps)
     if not by_rank:
         print(f"  NO timer windows with cumulative steps >= {a.min_steps}")
