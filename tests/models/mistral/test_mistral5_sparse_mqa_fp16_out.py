@@ -31,15 +31,20 @@ def test_fp16_out_is_written_in_place():
     kv = torch.zeros(nrows, 1, FP8_ROW_BYTES, dtype=torch.uint8, device="cuda")
     kv[:, 0, :HEAD_SIZE] = 0x38  # small positive e4m3 values
     kv[:, 0, 2 * HEAD_SIZE : 2 * HEAD_SIZE + 16] = (
-        torch.ones(4, dtype=torch.float32, device="cuda").view(torch.uint8).repeat(nrows, 1)
+        torch.ones(4, dtype=torch.float32, device="cuda")
+        .view(torch.uint8)
+        .repeat(nrows, 1)
     )
     idx = torch.randint(0, nrows, (tokens, 1, topk), dtype=torch.int32, device="cuda")
     lengths = torch.tensor([3, 5], dtype=torch.int32, device="cuda")
 
-    out = torch.full((tokens, heads, HEAD_SIZE), SENTINEL, dtype=torch.float16, device="cuda")
+    out = torch.full(
+        (tokens, heads, HEAD_SIZE), SENTINEL, dtype=torch.float16, device="cuda"
+    )
     ret, _, _ = triton_sparse_mqa_fp8_fwd(q, kv, idx, 0.1, None, lengths, out=out)
-    torch.cuda.synchronize()
 
     assert not torch.equal(out, torch.full_like(out, SENTINEL)), "out was never written"
-    assert ret.data_ptr() == out.data_ptr(), "returned a copy instead of the caller's buffer"
+    assert ret.data_ptr() == out.data_ptr(), (
+        "returned a copy instead of the caller's buffer"
+    )
     assert not torch.isnan(out).any()

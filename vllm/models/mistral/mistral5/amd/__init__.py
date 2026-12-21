@@ -13,9 +13,7 @@ def verify_device(vllm_config: "VllmConfig | None" = None) -> None:
 
     # gfx906 runs the Triton MXFP4/MXFP8 experts path; gfx950 has the native one.
     if not (on_gfx950() or on_gfx906()):
-        raise NotImplementedError(
-            "Mistral 5 on ROCm requires gfx950 or gfx906."
-        )
+        raise NotImplementedError("Mistral 5 on ROCm requires gfx950 or gfx906.")
     if vllm_config is None:
         return
 

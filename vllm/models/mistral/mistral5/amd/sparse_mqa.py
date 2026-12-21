@@ -14,8 +14,6 @@ from vllm.config.cache import CacheDType
 from vllm.model_executor.layers.attention import Attention
 from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivation
 from vllm.model_executor.layers.linear import QKVParallelLinear, RowParallelLinear
-from vllm.models.mistral.mistral5.amd import _dbg as _dbg_mod
-from vllm.models.mistral.mistral5.amd._dbg import dbg
 from vllm.models.mistral.mistral5.amd.indexer import Mistral5Indexer
 from vllm.models.mistral.mistral5.amd.sparse_mqa_fp8_cache import (
     FP8_ROW_BYTES,
@@ -278,64 +276,6 @@ class SparseMQAImpl(AttentionImpl[SparseMQAMetadata]):
             NUM_TOPK_TOKENS=topk.shape[1],
             return_valid_counts=True,
         )
-        if _dbg_mod.ENABLED:
-            # Guarded: a diagnostic must never be able to kill the run.
-            try:
-                from vllm.models.mistral.mistral5.amd.sparse_mqa_fp8_cache import (
-                    FP8_ROW_BYTES,
-                    HEAD_SIZE,
-                )
-
-                dbg("mqa_q", query, self)
-                iv = indices.to(torch.int64)
-                cv = counts.to(torch.int64)
-                print(
-                    f"[MQA] tokens={tokens} topk={iv.shape[-1]} "
-                    f"idx_min={iv.min().item()} idx_max={iv.max().item()} "
-                    f"idx_neg={(iv < 0).sum().item()} rows={rows.shape[0]} "
-                    f"cnt_min={cv.min().item()} cnt_max={cv.max().item()} "
-                    f"cnt_mean={cv.float().mean().item():.1f}",
-                    flush=True,
-                )
-                sel = iv[cv > 0]
-                sel = sel[sel >= 0][:64]
-                if sel.numel() and rows.shape[-1] == FP8_ROW_BYTES:
-                    r = rows[sel]
-                    s = r[:, 2 * HEAD_SIZE : 2 * HEAD_SIZE + 16].view(torch.float32)
-                    # group index of each column, for the K half (groups 0,1)
-                    # and the V half (groups 2,3) of the fp8 row.
-                    grp_k = torch.arange(HEAD_SIZE, device=r.device) // (HEAD_SIZE // 2)
-                    grp_v = grp_k + 2
-                    xk = r[:, :HEAD_SIZE].view(torch.float8_e4m3fn).to(torch.float32)
-                    xv = r[
-                        :, HEAD_SIZE : 2 * HEAD_SIZE
-                    ].view(torch.float8_e4m3fn).to(torch.float32)
-                    kp = xk * s[:, grp_k]
-                    vp = xv * s[:, grp_v]
-                    print(
-                        f"[MQA] sampled={sel.numel()} "
-                        f"k_nanb={int(((r[:, :HEAD_SIZE] == 0x7F) | (r[:, :HEAD_SIZE] == 0xFF)).sum())} "
-                        f"scale_nan={int(torch.isnan(s).sum())} "
-                        f"scale_zero={int((s == 0).sum())} "
-                        f"SCALE_INF={int(torch.isinf(s).sum())} "
-                        f"scale_absmax={float(s.abs().max()):.3g} "
-                        f"K_INF={int(torch.isinf(kp).sum())} "
-                        f"V_INF={int(torch.isinf(vp).sum())} "
-                        f"k_absmax={float(kp.abs().max()):.3g}",
-                        flush=True,
-                    )
-                    if torch.isinf(kp).any() or torch.isinf(s).any():
-                        bad = torch.nonzero(
-                            torch.isinf(s).any(-1) | torch.isinf(kp).any(-1)
-                        ).flatten()
-                        for b in bad[:3]:
-                            print(
-                                f"[MQA] ROW {int(sel[b])} scales="
-                                f"{[float(v) for v in s[b]]}",
-                                flush=True,
-                            )
-            except Exception as e:  # never break the run
-                print(f"[MQA] probe failed: {type(e).__name__}: {e}", flush=True)
 
         self.kernel(
             query,
@@ -345,7 +285,6 @@ class SparseMQAImpl(AttentionImpl[SparseMQAMetadata]):
             topk_length=counts,
             out=output,
         )
-        dbg("mqa_out", output, self)
         return output
 
 
@@ -424,20 +363,12 @@ class MistralSparseMQAAttention(nn.Module):
     ) -> torch.Tensor:
         qkv, _ = self.qkv_proj(hidden_states)
         q, k, v = qkv.split([self.q_size, self.kv_size, self.v_size], dim=-1)
-        dbg("dsa_q", q, self)
-        dbg("dsa_k", k, self)
-        dbg("dsa_v", v, self)
         if self.indexer is not None:
             indexer_input = (
                 hidden_states if normed_hidden_states is None else normed_hidden_states
             )
             assert isinstance(indexer_input, torch.Tensor)
             self.indexer(indexer_input)
-            buf = getattr(self.attn, "topk_indices_buffer", None)
-            if buf is not None:
-                dbg("dsa_topk_idx", buf.to(torch.float32), self)
         attn_out = self.attn(q, k, v)
-        dbg("dsa_attn_out", attn_out, self)
         output, _ = self.o_proj(attn_out)
-        dbg("dsa_o_proj", output, self)
         return output

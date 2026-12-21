@@ -133,9 +133,7 @@ class Mistral5MTPDecoderLayer(nn.Module):
             config.hidden_size, eps=config.rms_norm_eps
         )
         if getattr(config, "index_topk", None) is None:
-            raise ValueError(
-                "Mistral5MTP requires mtp.dsa with index_topk configured"
-            )
+            raise ValueError("Mistral5MTP requires mtp.dsa with index_topk configured")
         self.self_attn = MistralSparseMQAAttention(
             vllm_config=vllm_config,
             config=config,

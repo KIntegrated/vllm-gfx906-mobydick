@@ -27,7 +27,11 @@ from vllm.platforms import current_platform
 @pytest.fixture
 def rocm_mistral5_config(monkeypatch):
     monkeypatch.setitem(
-        sys.modules, "vllm.platforms.rocm", SimpleNamespace(on_gfx950=lambda: True)
+        sys.modules,
+        "vllm.platforms.rocm",
+        # Pin both predicates: the model gates on either, and the real device would
+        # otherwise decide the outcome on a gfx906 host.
+        SimpleNamespace(on_gfx950=lambda: True, on_gfx906=lambda: False),
     )
     return SimpleNamespace(
         parallel_config=SimpleNamespace(
@@ -153,7 +157,9 @@ def test_amd_checkpoint_weight_mapping():
         == "model.layers.3.self_attn.indexer.wq_b.qscale_weight"
     )
     assert map_mistral5_weight_name(draft_weight, [0]) is None
-    assert map_mistral5_mtp_weight_name(trunk_weight, 52, latent_moe_shortcut=True) is None
+    assert (
+        map_mistral5_mtp_weight_name(trunk_weight, 52, latent_moe_shortcut=True) is None
+    )
     assert (
         map_mistral5_mtp_weight_name(draft_weight, 52, latent_moe_shortcut=True)
         == "model.layers.52.mlp.shortcut_norm.weight"

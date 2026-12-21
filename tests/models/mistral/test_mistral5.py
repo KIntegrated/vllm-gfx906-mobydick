@@ -1005,6 +1005,9 @@ def test_mistral5_quantization_config(
 ):
     """Nano stores scales for its linears; Flash quantizes the experts only."""
     monkeypatch.setattr(current_platform, "is_rocm", lambda: False)
+    # Pin the gfx906 override: it rewrites mxfp8_linears, so without this the
+    # expectation follows the host GPU rather than the checkpoint.
+    monkeypatch.setattr("vllm.platforms.rocm.on_gfx906", lambda: False)
     quant_cfg = adapt_config_dict(make_params(), defaults={}).quantization_config
     assert get_quantization_config(quant_cfg["quant_method"]) is Mistral5QuantConfig
     config = Mistral5QuantConfig.from_config(quant_cfg)
@@ -1029,6 +1032,9 @@ def test_mistral5_published_checkpoint_quantization(
     params["dtype"] = "bfloat16"
     params["max_position_embeddings"] = params["max_seq_len"]
     monkeypatch.setattr(current_platform, "is_rocm", lambda: rocm)
+    # The published-checkpoint mapping is target-independent; pin the gfx906 override
+    # so the expectation does not depend on the GPU this suite happens to run on.
+    monkeypatch.setattr("vllm.platforms.rocm.on_gfx906", lambda: False)
     monkeypatch.setattr(
         config_mod, "_download_mistral_config_file", lambda *_args: params
     )

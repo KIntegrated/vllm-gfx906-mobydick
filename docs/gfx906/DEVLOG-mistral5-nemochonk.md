@@ -151,6 +151,59 @@ Recorded so nobody re-walks them:
   *scrambled* selection above `dsa.topk`; ours is a clean selection plus 3 NaN.
   Unrelated.
 
+### Self-review after the fix
+
+**Removed the bring-up instrumentation.** `_dbg.py`, its 31 `dbg(...)` call sites and the
+bespoke `[MQA]`/`[IDX]` probes are gone (-158 lines). They were scoped to a defect that
+is now closed, they lived inside ported model files we want to keep close to their
+origin, and they are recoverable from history. The general idea -- a reusable
+stage-level finiteness probe -- is worth building as its own tool rather than
+duplicating into one model's package; noted in the roadmap.
+
+**Fixed 18 red tests in this model's suite (now 1 unrelated failure).** They were never
+*caused* by the fix, but they were red because they encode a gfx950-only world that the
+gfx906 port deliberately invalidated, and two of them depended on the host GPU:
+
+- `test_mistral5_amd.py` replaces `vllm.platforms.rocm` in `sys.modules` with a
+  `SimpleNamespace(on_gfx950=...)`. Our gate added an `on_gfx906` import, so the mock
+  no longer matched the module surface -- 12 `ImportError`s. The mock now pins both.
+- `test_mistral5_amd_moe.py` / `test_mistral5.py` asserted gfx950 backend selection
+  while the *real* `on_gfx906()` decided the outcome on this box (our oracle appends the
+  emulation backend, our remap forces `mxfp8_linears = False`). Those tests now pin
+  `on_gfx906 -> False`, so they test the checkpoint rather than the host.
+
+**One pre-existing failure, deliberately not papered over:**
+`test_fused_ops.py::test_indexer_k[True-1024]`, max diff 4e-4. It is unrelated to this
+work -- the kernel under test is `vllm/models/mistral/amd/ops/indexer.py`
+(`fused_indexer_k_norm_rope`), a *different* model's ported path that this diff never
+touches, and it fails when run in isolation, so no fixture leaks into it. Diagnosis: its
+tolerance is per-element relative (`eps * |k_ref|.clamp_min(1e-2)`), which cannot hold
+for elements near zero when the error scales with the *row* magnitude -- and its own
+comment says "allow one bf16 ulp on a small fraction of elements" while the assertion
+allows none. Loosening a tolerance to make a red test green is the wrong instinct, so it
+stays red until someone decides which side is wrong.
+
+**Quality gate:** `docs/gfx906/_qa_probe.py` -- a fixed battery of single-answer factual
+questions through the chat template, scored on the text after `[/THINK]`, with an
+`open` (unclosed reasoning block) reported separately because truncated is not answered.
+Decode rate comes from `usage.completion_tokens` over client wall, never from SSE deltas.
+
+**Quality gate result (post-fix, 4x MI50, TP=4, `--enforce-eager`): 12/12 strict.**
+Every answer is correct and every reasoning block is closed correctly. The one initial
+"failure" was the checker, not the model -- it writes `H₂O` with Unicode subscripts, so
+the gate now normalises subscripts and punctuation rather than scoring a correct answer
+wrong.
+
+**Decode: 4.8 tok/s.** Measured as the marginal rate of a 400-token generation over a
+16-token one (4.82 tok/s); the QA battery's wall-inclusive figure agrees (4.6 tok/s).
+This is an **eager-mode** number: the recipe passes `--enforce-eager`, and the engine
+logs *"disabling torch.compile, CUDAGraphs, and JIT kernel warmup"* / *"Cudagraph is
+disabled under eager mode"*. This stack has previously measured eager as several times
+slower than graph capture from launch overhead alone, so dropping `--enforce-eager`
+with a correctly sized `cudagraph_capture_sizes` is the obvious next lever -- **not yet
+measured for this model**, and graph capture with the ported MXFP4 and sparse-MQA
+kernels is untested.
+
 ### Still to do
 
 - **D906-6: CLOSED** — see "Root cause" above. The model produces coherent text;

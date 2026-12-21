@@ -2,10 +2,9 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Mistral Large 5 decoder and Pixtral wrapper for AMD gfx950."""
 
+import os
 from collections.abc import Callable, Iterable, Sequence
 from typing import ClassVar, cast
-
-import os
 
 import regex as re
 import torch
@@ -236,13 +235,6 @@ def map_mistral5_weight_name(name: str, sublayer_blocks: Sequence[int]) -> str |
 _NAN_PROBE = bool(os.environ.get("VLLM_GFX906_NAN_PROBE"))
 
 
-def _dbg(tag: str, layer: object, t: object) -> None:
-    """TEMPORARY diagnostic: report non-finite values and fp16-ceiling outliers."""
-    from vllm.models.mistral.mistral5.amd._dbg import dbg
-
-    dbg(tag, t, layer)
-
-
 class Mistral5DecoderLayer(nn.Module):
     """One fused ML5 wide-residual block: mixer (GDP or DSA) + optional FFN/MoE."""
 
@@ -314,7 +306,6 @@ class Mistral5DecoderLayer(nn.Module):
         normed = self.attention_wide_residual.read_normed(
             residual_streams, self.input_layernorm
         )
-        _dbg("attn_read_normed", self, normed)
         shortcut = None
         if isinstance(self.mlp, MistralLatentMoE):
             assert self.mlp.shortcut_wide_residual is not None
@@ -322,15 +313,12 @@ class Mistral5DecoderLayer(nn.Module):
             shortcut = self.mlp.shortcut_wide_residual.read_normed(
                 residual_streams, self.mlp.shortcut_norm
             )
-            _dbg("shortcut_read_normed", self, shortcut)
 
         if isinstance(self.self_attn, MistralGDPAttention):
             update = self.self_attn(positions, normed)
         else:
             update = self.self_attn(normed, normed_hidden_states=normed)
-        _dbg("attn_out", self, update)
         residual_streams = self.attention_wide_residual.write(residual_streams, update)
-        _dbg("attn_residual_write", self, residual_streams)
 
         if self.mlp is None:
             return residual_streams
@@ -339,18 +327,13 @@ class Mistral5DecoderLayer(nn.Module):
         ffn_input = self.ffn_wide_residual.read_normed(
             residual_streams, self.post_attention_layernorm
         )
-        _dbg("ffn_read_normed", self, ffn_input)
         if isinstance(self.mlp, MistralLatentMoE):
             assert shortcut is not None
             routed, shared = self.mlp(ffn_input, shortcut, shortcut)
-            _dbg("moe_routed", self, routed)
-            _dbg("moe_shared", self, shared)
             update = routed + shared
         else:
             update = self.mlp(ffn_input)
-        _dbg("moe_update", self, update)
         out = self.ffn_wide_residual.write(residual_streams, update)
-        _dbg("ffn_residual_write", self, out)
         return out
 
 

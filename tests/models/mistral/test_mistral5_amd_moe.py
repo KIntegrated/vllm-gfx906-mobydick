@@ -50,6 +50,9 @@ def _clamped_moe_config(*, hidden=96, intermediate=96):
 @pytest.fixture
 def mock_gfx950(monkeypatch):
     monkeypatch.setattr(current_platform, "is_rocm", lambda: True)
+    # These tests describe a gfx950 host; on this gfx906 box the oracle would
+    # otherwise add the emulation backend and change the selection.
+    monkeypatch.setattr("vllm.platforms.rocm.on_gfx906", lambda: False)
     monkeypatch.setattr(
         RocmTritonMxfp4Mxfp8Experts,
         "_supports_current_device",
