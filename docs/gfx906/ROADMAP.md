@@ -362,9 +362,43 @@ wrong-but-finite scores, not the `-inf` implied by `-1` entries, so the layout b
 is real and must be fixed, but it may not be the whole explanation of the empty
 selection. Port it, then re-run the `[MQA]`/`[IDX]` probes to see what moves.
 
-Next: port those three files (adapting, not applying - their diff is against
-v0.32), then instrument `indexer_op.forward_hip`'s logits for how many positions it
-scores.
+**Progress 2026-12-21 (f): BOTH of the last two leads are retracted. Read this before
+acting on (e).**
+
+**(e) was wrong: we do not lack the layout contract - we spell it differently.**
+Grepping for their *identifier* (`indexer_cache_preshuffled`, absent) is not the same
+as grepping for the *capability*. Our 0.36 merge already landed the same contract:
+`cache_layout` (`"NORMAL"` = block-flat, per `_indexer_k_is_c4a_block_flat`), plus
+`indexer_k_cache_is_shuffled(block_size)` and `_unshuffle_indexer_k_values`, whose
+docstring states the goal verbatim: *"so a writer and its readers cannot disagree on
+the layout."* And it is **declared on the path that actually runs**:
+
+- fp8 `SparseAttnIndexer(...)` in `Mistral5Indexer.__init__` - `cache_layout="NORMAL"`;
+- the bf16 `_BF16IndexerMetadata` builder - `cache_layout="NORMAL"`.
+
+Their `indexer_cache_preshuffled = False` is the v0.32-era spelling of our
+`cache_layout="NORMAL"`, on the same reader, for the same flat writer. **Do not port
+it** - it would add a second, overlapping layout contract and a redundant
+`preshuffle` kwarg on kernels that already carry a `LAYOUT` constexpr. This is the
+identifier-vs-capability error, the same class as the `ml5` namespace miss.
+
+**(d) was also wrong: the selection is not near-empty, it is correctly causal.**
+The counts ran 1,2,3,4,5,32,33,34 across calls, and the 4-token call carried **6**
+valid indices in total - `sum([1,1,2,2]) = 6`. Position 0 sees 1 predecessor,
+position 3 sees 2: that is causal masking, exactly as it must be, and the `-1`s are
+the expected padding for `keep = 2048` against a ~27-token context. The earlier
+`-inf`/`-1` reading was additionally drawn from the **bf16** branch, which does not
+execute under `dsa.fp8_indexer: true`, so it said nothing about the fp8 path anyway.
+
+**Net after the retractions - a tighter problem than before.** Given a *clean*
+selection and *clean* KV bytes (no e4m3fn NaN, no NaN/zero scales), the sparse MQA
+kernel still emits exactly **3 NaN elements**. Both data-plumbing explanations are
+dead, so the fault is in the kernel's own math or its masking - the standing
+candidate is the all-masked-row softmax (all `-inf` -> NaN), and with it the
+fp8 dequant/scale path. The one item worth taking from their commit is
+diagnosability, not code: they log `preshuffle=%s` beside the kernel-selection line,
+while our layout decision is invisible at runtime - which is exactly why this took
+several boots of guessing. Worth adding here on its own merits.
 
 Instrumentation: `amd/_dbg.py` + probes in `amd/model.py`, `amd/gdp.py` and
 `amd/sparse_mqa.py`, gated by `VLLM_GFX906_NAN_PROBE=1` and wrapped so a diagnostic
