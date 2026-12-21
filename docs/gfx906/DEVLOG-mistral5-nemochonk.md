@@ -498,6 +498,55 @@ list `mxfp4_moe_decode_gfx906` even when it is registered (`hasattr` says True) 
 documented "`dir()`/`hasattr` are not reliable op probes" caveat, and a bench that skips
 `import vllm._custom_ops` sees an empty namespace entirely.
 
+### Benched the fork's W4A8 kernels: `w4a8_single_gemm_gfx906` is a real 2.5-4.2x win (2026-12-21)
+
+Ported `w4a8_gemm_gfx906.{cuh,cu}` and `w4a8_single_gemm_gfx906.cu` into `csrc/rocm/`
+(with attribution; the only fork-local dependency, `gfx906_dot4.h`, we already had),
+registered both ops in `rocm/torch_bindings.cpp` + `csrc/rocm/ops.h`, added them to
+`VLLM_ROCM_EXT_SRC`, and built clean (`=== build rc=0`). They are **not yet wired into
+the model** -- this is the bench port.
+
+`w4a8_single_gemm_gfx906` vs our `rocm_unquantized_gemm_impl` (fp16), weights zeroed since
+this is a timing bench:
+
+```
+     N      K   M |  fp16 us   GB/s | single us   GB/s | win
+  4608   3072   4 |     75.3  375.8 |      30.2  234.7 | 2.50x
+  4608   3072   1 |     52.5  538.9 |      18.0  392.4 | 2.91x
+  3072   3072   4 |     62.2  303.3 |      17.9  264.1 | 3.48x
+  3072   3072   1 |     50.1  376.5 |      11.8  398.7 | 4.24x
+  4096   3072   4 |     59.9  420.1 |      22.4  280.4 | 2.67x
+  2048   2048   4 |     54.4  154.2 |      18.1  116.0 | 3.01x
+  2048   2048   1 |     43.1  194.6 |      10.8  194.4 | 4.00x
+```
+
+**Which kernel matters.** The older Exllama-shuffled `w4a8_dense_gfx906` is roughly at
+parity and sometimes *slower* than fp16 (63.4 vs 75.3 us at 4608/3072/M=4, but 63.7 vs
+62.2 at 3072/3072/M=4). The win is entirely in the **single-layout** variant
+(`weight_tile [K/32, N, 16] uint8` + fp16 `weight_scale [K/128, N]`, so a load-time
+requant would be needed).
+
+**The win is mostly the byte reduction, not magic efficiency.** 2.5-4.2x against a 4x
+smaller weight is consistent with a bandwidth-bound path -- and it lands on the same
+~6-7 ms (~9%) saving the byte arithmetic predicted earlier. So the earlier "W4A8 as byte
+reduction is worth ~9 %" answer stands, now with kernel-level evidence behind it instead
+of an assumed bandwidth. The two framings were never in conflict: small-M efficiency is
+low, and W4A8 raises it by moving fewer bytes at the same low efficiency.
+
+**Both W4A8 kernels reject the worst shape we have.** K=768 (the latent) fails in both --
+`ksplit must divide K/gs and (K/gs)/ksplit must be divisible by 4` for the dense variant,
+`K must be a multiple of 512` for the single one -- and K=768 is our 34 GB/s cliff
+(138.8 us at M=4 against 300-460 GB/s for big-K). So this does not fix the small-K case.
+
+**And it does not come close to closing the gap.** Dense linears are 9.4 ms of 77; take
+the whole 9.4 to ~3 ms and the step is still ~70 ms with ~66 ms unattributed. The two
+largest weight-reading families together account for ~20 ms. So attention / indexer /
+top-k / all-reduce / norms / per-op latency across 72 layers must own the rest -- and the
+fork has HIP kernels for exactly those that we are not running
+(`sparse_mqa_fp8_gfx906.cu` for the sparse MQA attention, `mla_multitoken_gfx906.cu` for
+multitoken MLA). **Those are now the prime suspects**, and our side of that comparison is
+Triton (`sparse_mqa_triton.py`), not a ported HIP kernel.
+
 ### Still to do
 
 - **D906-6: CLOSED** — see "Root cause" above. The model produces coherent text;

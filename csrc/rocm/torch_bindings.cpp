@@ -96,6 +96,18 @@ TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, rocm_ops) {
   rocm_ops.impl("mxfp4_moe_prefill_w4a8_gfx906", torch::kCUDA,
                 &mxfp4_moe_prefill_w4a8_gfx906);
 
+  // gfx906 W4A8 dense GEMV/GEMM for small M (1..8); ported from
+  // DodoidOfficial/project-906 to bench against the fp16 dense path.
+  rocm_ops.def(
+      "w4a8_dense_gfx906(Tensor x, Tensor wq, Tensor ws, Tensor? wz, int gs, "
+      "int ksplit) -> Tensor");
+  rocm_ops.impl("w4a8_dense_gfx906", torch::kCUDA, &w4a8_dense_gfx906);
+  rocm_ops.def(
+      "w4a8_single_gemm_gfx906(Tensor weight_tile, Tensor weight_scale, "
+      "Tensor x) -> Tensor");
+  rocm_ops.impl("w4a8_single_gemm_gfx906", torch::kCUDA,
+                &w4a8_single_gemm_gfx906);
+
   // M<=4 W16A16 dense GEMM (GEMV-family) for gfx906 spec decode (L1').
   rocm_ops.def(
       "dense_gemv_m4_gfx906(Tensor weight, Tensor x, int kchunk) -> Tensor");

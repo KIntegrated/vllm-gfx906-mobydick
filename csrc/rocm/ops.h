@@ -1,5 +1,7 @@
 #pragma once
 
+#include <optional>
+
 #include <torch/all.h>
 
 torch::Tensor mxfp4_w4a8_gemv_rdna3(const at::Tensor& a, const at::Tensor& b_q,
@@ -75,6 +77,19 @@ torch::Tensor mxfp4_moe_prefill_w4a8_gfx906(
     torch::Tensor sorted_token_ids, torch::Tensor expert_ids,
     torch::Tensor num_tokens_post_padded, int64_t top_k, int64_t block_size_m,
     double clamp_scale);
+
+// W4A8 dense GEMV/GEMM for gfx906, small M (1..8): GPTQ-shuffled int4 weights
+// [N, K/2] uint8 with fp16 group-128 scales [N, K/128], dynamically quantised
+// int8 activations via v_dot4_i32_i8. Ported from DodoidOfficial/project-906
+// (see w4a8_gemm_gfx906.cuh); w4a8_single_gemm_gfx906 is the single-layout
+// variant (see w4a8_single_gemm_gfx906.cu).
+torch::Tensor w4a8_dense_gfx906(torch::Tensor x, torch::Tensor wq,
+                                torch::Tensor ws,
+                                std::optional<torch::Tensor> wz_opt, int64_t gs,
+                                int64_t ksplit);
+torch::Tensor w4a8_single_gemm_gfx906(torch::Tensor weight_tile,
+                                      torch::Tensor weight_scale,
+                                      torch::Tensor x);
 
 // M=1 W16A16 dense GEMV for gfx906 (P3-2b; see dense_gemv_gfx906.cu).
 // weight [N, K] row-major fp16, x [1, K] fp16, kchunk 512|1024|2048|4096 (divides K).
