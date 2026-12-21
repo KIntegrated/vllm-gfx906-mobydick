@@ -145,6 +145,12 @@ class MistralLatentMoE(nn.Module):
             quant_config=None,
             prefix=f"{prefix}.routed_expert_up_proj",
         )
+        # K here is the latent (768), not a multiple of 512. The gfx906 GEMV-family
+        # kernel needs kchunk | K with kchunk >= 512 (one wavefront), so this
+        # projection would fall to triton_matmul at roughly a third of the speed.
+        # Zero-pad K up to a multiple of 512 once at load and pad the activation
+        # per call; the appended terms contribute exactly zero.
+        self.up_proj_k_pad = (-latent_size) % 512
 
         scoring = getattr(config, "scoring_func", "sigmoid")
         routed_scale = getattr(config, "routed_scaling_factor", 1.0)
@@ -191,6 +197,20 @@ class MistralLatentMoE(nn.Module):
             reduce_results=reduce_results,
         )
 
+    def process_weights_after_loading(self, act_dtype: torch.dtype) -> None:
+        pad = self.up_proj_k_pad
+        if not pad:
+            return
+        weight = self.routed_expert_up_proj.weight
+        padded = torch.zeros(
+            weight.shape[0],
+            weight.shape[1] + pad,
+            dtype=weight.dtype,
+            device=weight.device,
+        )
+        padded[:, : weight.shape[1]] = weight
+        self.routed_expert_up_proj.weight = nn.Parameter(padded, requires_grad=False)
+
     def forward(
         self,
         ffn_input: torch.Tensor | QuantizedActivation,
@@ -200,5 +220,10 @@ class MistralLatentMoE(nn.Module):
         router_logits, _ = self.gate(router_input)
         routed_input, _ = self.routed_expert_down_proj(down_proj_input)
         routed = self.experts(routed_input, router_logits)
-        routed, _ = self.routed_expert_up_proj(self.routed_expert_norm(routed))
+        up_proj_input = self.routed_expert_norm(routed)
+        if self.up_proj_k_pad:
+            up_proj_input = torch.nn.functional.pad(
+                up_proj_input, (0, self.up_proj_k_pad)
+            )
+        routed, _ = self.routed_expert_up_proj(up_proj_input)
         return routed, self.shared_experts(ffn_input)

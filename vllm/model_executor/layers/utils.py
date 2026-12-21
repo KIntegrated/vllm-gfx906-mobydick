@@ -409,7 +409,8 @@ def _gfx906_spec_gemv_m4(
                 mb <= 10 * 1024 * 1024):
             m16 = False
     if not (
-        ((2 <= n <= 4) or (m16 and 5 <= n <= 16)) and k % 8 == 0
+        ((1 <= n <= 4) or (m16 and 5 <= n <= 16))
+        and k % 8 == 0
         and m % rpt == 0
     ):
         return None
