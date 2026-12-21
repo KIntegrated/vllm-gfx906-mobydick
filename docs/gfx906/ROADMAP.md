@@ -242,10 +242,18 @@ copy is pre-0.34.
 
 Umbrella. Recon done: inventory, method, risks and the NemoChonk open question are
 in the recon doc. **NemoChonk now boots** on this rig (TP=4, 4x MI50, 26 GB/GPU) — see
-D906-3 for the MXFP4 MoE kernels that made it possible. Output is still degenerate, so
-the remaining work is `D906-6`.
+D906-3 for the MXFP4 MoE kernels that made it possible. **D906-6 is DONE** — the
+model now produces coherent text; see `DEVLOG-mistral5-nemochonk.md`.
 
-### D906-6 — make NemoChonk produce coherent text · [#96](../../issues/96)
+### D906-6 — make NemoChonk produce coherent text · [#96](../../issues/96) — **DONE 2026-12-21**
+
+Resolved: our own gfx906 fp16 staging in `_run_sparse_mqa` replaced the caller's
+`out` with a bf16 copy, wrote the copy, and returned a third tensor while the caller
+discarded it — so the attention output was never written and the model decoded from
+stale allocator memory (garbage text, repeated `[THINK]`, and exactly 3 NaN out of
+reclaimed VRAM). Found with a 4-second GPU microbenchmark rather than a model boot.
+Regression test `tests/models/mistral/test_mistral5_sparse_mqa_fp16_out.py`; two-prompt
+greedy smoke now coherent and the stage probe reports no NaN.
 
 **Progress 2026-12-21 (b): the non-expert linears were the first defect.**
 

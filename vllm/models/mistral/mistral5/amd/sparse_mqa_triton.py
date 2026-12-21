@@ -168,16 +168,15 @@ def _run_sparse_mqa(
     if attn_sink is not None:
         raise NotImplementedError("gfx950 sparse MQA does not support attention sinks")
     # gfx906 has no bf16 arithmetic and runs the model in fp16, but this kernel is
-    # bf16 by construction (the fp8 dequant restype is bf16). Compute in bf16 here
-    # and hand the caller back its own dtype. The gfx950 path never takes this
-    # branch, so it is unchanged.
+    # bf16 by construction (the fp8 dequant restype is bf16). Convert the inputs;
+    # leave `out` as the caller supplied it. The split stores carry fp32 values and
+    # cast on store, so writing an fp16 buffer directly is correct -- converting it
+    # here would swap the caller's buffer for a copy the caller never sees.
     out_dtype = q.dtype if q.dtype == torch.float16 else None
     if out_dtype is not None:
         q = q.to(torch.bfloat16)
         if not fp8 and kv.dtype == torch.float16:
             kv = kv.to(torch.bfloat16)
-        if out is not None and out.dtype == torch.float16:
-            out = out.to(torch.bfloat16)
     assert q.ndim == 3 and q.dtype == torch.bfloat16 and q.shape[-1] == HEAD_SIZE
     assert q.stride(-1) == 1
     tokens, heads, _ = q.shape

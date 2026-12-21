@@ -301,16 +301,39 @@ class SparseMQAImpl(AttentionImpl[SparseMQAMetadata]):
                 sel = sel[sel >= 0][:64]
                 if sel.numel() and rows.shape[-1] == FP8_ROW_BYTES:
                     r = rows[sel]
-                    k = r[:, :HEAD_SIZE]
                     s = r[:, 2 * HEAD_SIZE : 2 * HEAD_SIZE + 16].view(torch.float32)
+                    # group index of each column, for the K half (groups 0,1)
+                    # and the V half (groups 2,3) of the fp8 row.
+                    grp_k = torch.arange(HEAD_SIZE, device=r.device) // (HEAD_SIZE // 2)
+                    grp_v = grp_k + 2
+                    xk = r[:, :HEAD_SIZE].view(torch.float8_e4m3fn).to(torch.float32)
+                    xv = r[
+                        :, HEAD_SIZE : 2 * HEAD_SIZE
+                    ].view(torch.float8_e4m3fn).to(torch.float32)
+                    kp = xk * s[:, grp_k]
+                    vp = xv * s[:, grp_v]
                     print(
                         f"[MQA] sampled={sel.numel()} "
-                        f"k_nan_bytes={int(((k == 0x7F) | (k == 0xFF)).sum())} "
-                        f"k_zero={int((k == 0).sum())} "
+                        f"k_nanb={int(((r[:, :HEAD_SIZE] == 0x7F) | (r[:, :HEAD_SIZE] == 0xFF)).sum())} "
                         f"scale_nan={int(torch.isnan(s).sum())} "
-                        f"scale_zero={int((s == 0).sum())}",
+                        f"scale_zero={int((s == 0).sum())} "
+                        f"SCALE_INF={int(torch.isinf(s).sum())} "
+                        f"scale_absmax={float(s.abs().max()):.3g} "
+                        f"K_INF={int(torch.isinf(kp).sum())} "
+                        f"V_INF={int(torch.isinf(vp).sum())} "
+                        f"k_absmax={float(kp.abs().max()):.3g}",
                         flush=True,
                     )
+                    if torch.isinf(kp).any() or torch.isinf(s).any():
+                        bad = torch.nonzero(
+                            torch.isinf(s).any(-1) | torch.isinf(kp).any(-1)
+                        ).flatten()
+                        for b in bad[:3]:
+                            print(
+                                f"[MQA] ROW {int(sel[b])} scales="
+                                f"{[float(v) for v in s[b]]}",
+                                flush=True,
+                            )
             except Exception as e:  # never break the run
                 print(f"[MQA] probe failed: {type(e).__name__}: {e}", flush=True)
 
