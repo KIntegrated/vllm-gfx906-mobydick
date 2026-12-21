@@ -204,6 +204,27 @@ with a correctly sized `cudagraph_capture_sizes` is the obvious next lever -- **
 measured for this model**, and graph capture with the ported MXFP4 and sparse-MQA
 kernels is untested.
 
+**Graph capture does not work for this model yet -- `--enforce-eager` is required, not
+merely forgotten.** Dropping the flag and passing
+`--compilation-config '{"cudagraph_capture_sizes":[4]}'` (TP=4, no spec decode) fails at
+startup with:
+
+```
+torch.AcceleratorError: CUDA error: operation not permitted when stream is capturing
+  (hipErrorStreamCaptureUnsupported)
+  ... gpu_worker.py:1207 _compile_or_warm_up_model
+  ... gpu/model_runner.py:1404
+  ... gpu/cudagraph_utils.py:882 -> 536   (capture of the model forward)
+```
+
+The piecewise capture itself reports success (`Capturing CUDA graphs (PIECEWISE):
+100%|1/1`), so the graph shapes are fine; it is an op inside the captured forward that
+ROCm refuses to capture. The usual causes are a host synchronisation on the steady-state
+path (`.item()`, `.cpu()`, a boolean-tensor index) or a launch ROCm will not permit
+inside a capture. This is the **next perf lever** -- and the 4.8 tok/s above should be
+read as the eager baseline, not the model's ceiling. The engine log suggests
+`CUDA_LOG_FILE=stderr` to name the offending op.
+
 ### Still to do
 
 - **D906-6: CLOSED** — see "Root cause" above. The model produces coherent text;
