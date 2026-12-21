@@ -750,6 +750,56 @@ the tens-of-microseconds range it is an upper bound at best.
 32 linear-attention blocks**, 5.5 ms for them. That is the next family to measure, not the
 sparse MQA.
 
+### Graph-replay measurement: the right timing mode, and GDP is not the gap (2026-12-21)
+
+**Method that works.** A wall loop measures host dispatch; graph replay measures what
+production FULL capture actually runs. Capturing N calls inside one graph and replaying it
+amortizes the single replay launch over N. Validated against the wall loop on the two ops
+where both are meaningful -- ratio **1.00-1.02** -- so for those, wall time *was* GPU time.
+That also promotes the sparse-MQA number from upper bound to measurement:
+
+| op (production shape, per rank at TP=4) | graph us | x layers | ms/step |
+|---|---|---|---|
+| GDP `gated_delta_net_decode` h6/hk128/hv64/H3 | **48.4** | 32 | **1.55** |
+| sparse MQA t=4 counts=32 | **241.8** | 8 | **1.93** |
+| sparse MQA t=4 counts=512 | 683.5 | 8 | 5.47 |
+| `F.linear` 3072x3072 M=4 (rocBLAS) | 426.8 | -- | -- |
+
+**GDP -- the largest never-measured family -- is only 1.55 ms/step.** The fork's own split
+shows 5.5 ms for its 32 GDP blocks; ours is not where the 4x lives.
+
+**`num_splits` hypothesis falsified.** The sparse MQA burned 242 us for 131k MACs, which
+looked like split/merge overhead, so I swept it: at 32 keys `num_splits` 1/2/4/auto are all
+~241 us, and at 2048 keys the auto choice is the *best* (681 vs 1077/1947/2706 for 4/2/1).
+So the auto-sizing is right and the 242 us is intrinsic to the kernel at ~0.9 us per key,
+~50x the arithmetic -- a bad kernel, but not one that responds to that tuning knob.
+
+**Cost of the wrong dispatch, quantified:** `F.linear` (rocBLAS) is 426.8 us where the custom
+gfx906 kernel is ~62 us at 3072x3072/M=4 -- **6.9x**. Our dispatch audit already routes every
+major text shape to the custom kernel, so this is confirmation of why that audit mattered,
+not a new gap.
+
+**Contract gotcha worth recording:** `gated_delta_net_decode` wants `k` and `v` 4-D
+`[tokens, heads, updates, hd]` and `g` 2-D `[tokens, heads]` (decay at the first step, read
+at the last); passing the obvious 3-D shapes fails inside `_expand_householder_updates`.
+
+### Accounting after this round
+
+```
+  dense linears (text)        ~6    ms   (custom kernel, ~400-460 GB/s)
+  MoE (mxfp4 decode, M=4)     ~10.7 ms
+  sparse MQA (8 x 242-683us)   1.9-5.5 ms
+  GDP recurrent (32 x 48.4us)  ~1.6 ms
+  ------------------------------
+  total                       ~20-24 ms of 77 ms
+```
+
+**~53-57 ms is still unattributed.** Remaining candidates, in order of suspicion, none of
+them measured yet: the **lm_head / sampler** path (vocab is 262144, and params.json says
+`unemb_logits_in_fp32`), the **conv1d update** (32x, unmeasured -- my bench still faults on
+the conv-state layout), **norms/activations** (many small ops per layer), and the **MoE
+router/top-k** (the fork's split shows router+top-k+epilogue as most of its MoE time).
+
 ### Still to do
 
 - **D906-6: CLOSED** — see "Root cause" above. The model produces coherent text;
