@@ -892,6 +892,93 @@ QA result has already covered.
 The knob is **configuration, not fork code**, so the recommendation belongs in the gfx906 run
 recipe -- no source change is needed to capture the 13 %.
 
+### The per-step op inventory: 552 GEMMs, 200 all-reduces (2026-12-21)
+
+**Method.** A `TorchDispatchMode` installed around `cudagraph_manager.capture`
+(`vllm/gfx906_op_inventory.py`, env `VLLM_GFX906_OP_INVENTORY=1`). Capture traces a decode
+step once per capture size, so **an op's call count during capture IS its per-step launch
+count** -- the inventory of a real step, which rocprofv3 (no Triton records) and the banned
+torch profiler both fail to provide. 4 traces here; the tally is per rank and identical
+across all four:
+
+```
+  2208  vllm.rocm_unquantized_gemm.default      -> 552 /step
+   800  vllm.all_reduce.default                  -> 200 /step
+   556  _C.weak_ref_tensor.default               (capture bookkeeping)
+   529  aten.slice.Tensor                       -> 132 /step
+   256  vllm.mistral5_amd_gdp_attention.default  ->  64 /step
+   224  vllm.moe_forward.default                 ->  56 /step
+   220  aten.empty.memory_format                ->  55 /step
+    86  aten.item.default                        (bookkeeping, see below)
+  ----
+  6064 total dispatches -> 1516 /step   (their fused graph: 1198 nodes)
+```
+
+**This is the answer to where the unattributed ~45 ms lives.** 552 GEMM dispatches per step
+is the dominant op population, and that is exactly what no microbench could show me: I had
+measured a *handful* of dense shapes and extrapolated by bytes, concluding "~6 ms". At 552
+calls/step, an average 60-100 us per call is **33-55 ms** -- the same order as the gap. My
+byte-based estimate had implicitly assumed ~400 GB/s for every one of them; the measured
+per-shape efficiencies were 88-180 GB/s for most, with a real small-K cliff. **The cost is
+in the number of small GEMMs and their efficiency, not in any single expensive kernel.**
+
+**200 all-reduces per step**, against 32 GDP + 8 DSA + 28 MoE blocks -- more than the 2/layer
+that plain TP would need, consistent with the checkpoint's `wide_residual.num_residuals: 3`
+extra residual streams. This one is *on the custom path* (the op is `vllm.all_reduce`, not
+RCCL), so the remaining question is only its per-call cost on the 4-GPU mesh, which is still
+unmeasured. Note the fork's own `no_rccl` ablation found collectives immaterial (23.22 ->
+23.25 ms) -- but on a *different* topology, so that does not transfer to this box.
+
+**A false lead I checked and dropped:** `aten.item` x86 would be a serious host-sync problem on
+the steady-state path. It is not in the model -- the only two `.item()` calls in
+`mistral5/amd` are `assert` guards at weight load (`model.py:95,99`). The 86 belong to the
+cudagraph wrapper's own bookkeeping, inside my scope but outside the traced step.
+
+### The fork owner's exact invocation, and what it resolves (2026-12-21)
+
+Dodoid supplied his real launch line. Two things fall out immediately:
+
+**1. Their 19.39 ms step is 8 GPUs.** `--pipeline-parallel-size 2 --tensor-parallel-size 4`
+on `HIP_VISIBLE_DEVICES=0..7`. So it is **36 layers per rank**, not 72. Re-deriving the
+targets honestly:
+
+| | ours | theirs | gap |
+|---|---|---|---|
+| GPUs / config | 4, TP4, 72 layers/rank | 8, TP4xPP2, 36 layers/rank | -- |
+| ms/step | ~71 | 19.39 | 3.7x total |
+| **ms per layer** | ~0.99 | 0.539 | **1.8x** |
+
+So roughly **half the total gap is topology (PP=2 halving layers per rank), and the real
+inefficiency to chase is 1.8x per layer.** Their separate 4-GPU TP4 figure (73.3 -> 80.6 tok/s
+at c=1) is the only same-topology number, and against our 38.25 that is **2.1x** -- consistent
+with 1.8x per layer plus our higher acceptance making the t/s ratio look smaller than the
+ms/step ratio.
+
+**2. Their env surface is much larger than ours.** Differences from our boot script, each a
+candidate:
+
+| theirs | ours | note |
+|---|---|---|
+| `VLLM_CUSTOM_ALLREDUCE_2SHOT_MAX_BYTES=1048576` | not set | keeps wide-residual all-reduces on the 2-shot pull path |
+| `VLLM_GFX906_MIXED_WINDOWS=1` (+`_PREFILL_MS`,`_DECODE_MS`,`_WAIT_PRIORITY_MS`) | not set | their "windows", the +10 % c=1 fix; unported |
+| `VLLM_GFX906_PP_PHASE_PACK=2` | not set | PP-only; N/A for us |
+| `VLLM_GFX906_STEP_SPLIT=1` | not set | finer step timing |
+| `VLLM_WORKER_MULTIPROC_METHOD=fork` | not set | we default to spawn |
+| `VLLM_ROCM_USE_AITER=0` | not set | is anything taking an AITER path here? |
+| `--compilation-config '{"mode":0,"cudagraph_mode":"FULL_DECODE_ONLY"}'` | `FULL_AND_PIECEWISE`, default mode | **mode 0 = no torch.compile at all**; prefill eager |
+| `--speculative-config '{"method":"mtp",...}'` | `mistral5_mtp` | ours warns deprecated |
+| `--block-size 256`, `--max-num-seqs 8`, `--max-model-len 1048576` | 16/default, 2, 8192 | capacity, not c=1 decode |
+| `--tool-call-parser mistral --reasoning-parser mistral` | not set | needed for agentic use |
+
+**On their cudagraph choice: worth A/B-ing, and it is a one-flag test.** `mode:0` removes
+inductor entirely, so no piecewise compilation, no inductor prefill buffers, no extra graph
+transformations -- and inductor prefill buffers are precisely what forced the dense-27B
+servers to `--gpu-memory-utilization 0.93` here. We adopted PIECEWISE because eager decode
+measured 4.82 t/s against 16.61 -- but that compared eager *decode* to piecewise. Under
+`FULL_DECODE_ONLY` decode is FULL-captured, so that win is preserved (and improved), while
+prefill goes eager. The cost is prefill/TTFT, which is why the A/B must measure a long-prompt
+TTFT as well as decode t/s, not decode alone.
+
 ### Still to do
 
 - **D906-6: CLOSED** — see "Root cause" above. The model produces coherent text;

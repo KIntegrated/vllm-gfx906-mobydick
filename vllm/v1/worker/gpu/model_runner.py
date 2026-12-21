@@ -55,6 +55,7 @@ from vllm.distributed.parallel_state import (
     single_pp_stage,
 )
 from vllm.forward_context import BatchDescriptor, set_forward_context
+from vllm.gfx906_op_inventory import capture_with_inventory
 from vllm.logger import init_logger
 from vllm.model_executor.layers.fused_moe.all2all_utils import get_ep_all2all_manager
 from vllm.model_executor.layers.mamba.checkpoint import (
@@ -1401,7 +1402,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                     input_buffers = self.input_buffers
                     if self.pcp_manager is not None:
                         input_buffers = self.pcp_manager.input_buffers
-                    self.cudagraph_manager.capture(
+                    capture_with_inventory(
+                        self.cudagraph_manager,
                         self.model,
                         self.model_state,
                         input_buffers,
