@@ -143,3 +143,12 @@ arm <name> (<full flag diff>), boot <time>, mclk <median> MHz
   @32k: TTFT 92.3 s, decode 38.0 t/s (26.3 ms)
   B=4 : 18.4 t/s/req, 73.4 aggregate
 ```
+
+## 7. When you must attribute the step, not just measure it
+
+A trustworthy t/s figure does not say *where* the time went, and on this box the per-kernel
+routes are closed (rocprofv3 gives no Triton records, the torch profiler is banned). The
+**`gfx906-op-inventory` skill** fills that gap: it tallies ATen dispatches during CUDA-graph
+capture, so you get per-step op counts, a weight-byte-ranked GEMM shape histogram, and the
+ATen population ranked by bytes moved. Rank by bytes, then bench the shortlist with graph
+replay — its counts and bytes are *proxies for what to measure*, never times themselves.

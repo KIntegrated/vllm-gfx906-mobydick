@@ -182,6 +182,18 @@ Launch long sessions detached from the agent shell (`setsid nohup ... <
 plain `nohup &` child dies with it (cost a D1 session on 2026-09-11). See
 `/local/git/AGENTS.md`.
 
+## When rocprofv3 gives you nothing (and you still need attribution)
+
+If the per-kernel route returns zero records — the vLLM-process mode above, or a Triton-only
+app — do **not** reach for the torch profiler (banned on this box). Use the
+**`gfx906-op-inventory` skill** instead: it counts what a decode step *launches* by tallying
+ATen dispatches during CUDA-graph capture, giving per-step op counts, a weight-byte-ranked
+GEMM shape histogram, and the ATen population ranked by bytes moved. It reports counts and
+bytes, not times — its job is to tell you **which ops to bench**, after which use the
+`kernel-microbenchmark` skill (graph replay, not a wall loop). Its one trap is that
+inductor-generated Triton kernels never reach the dispatcher, so counts are not comparable
+between a compiled and an uncompiled run.
+
 ## References
 
 - `/local/git/AMD-Skills/` (cloned 2026-09-11): `rocprofv3-profiler` (PMC

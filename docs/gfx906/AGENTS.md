@@ -32,6 +32,22 @@ Every experiment/session entry must be queryable with a single grep, so:
 A `grep 'VERDICT: DEAD-END'` across the topic logs, plus the one-line
 `DEAD-ENDS.md` index, is the whole answer to "what didn't work."
 
+## Attributing step time (the per-kernel routes are closed)
+
+On this box rocprofv3 returns no records for Triton kernels and the torch profiler is
+banned. Do not re-litigate that — use the **`gfx906-op-inventory` skill**
+([`../../.agents/skills/gfx906-op-inventory/SKILL.md`](../../.agents/skills/gfx906-op-inventory/SKILL.md),
+tool `vllm/gfx906_op_inventory.py`, env `VLLM_GFX906_OP_INVENTORY=1`). It tallies ATen
+dispatches during CUDA-graph capture, giving per-step op counts, a weight-byte-ranked GEMM
+shape histogram, and the ATen population ranked by bytes moved.
+
+Two rules learned the hard way there: **rank by bytes, not call count** (a high-count
+population turned out to be ~150 MiB/step and irrelevant, while 44 % of GEMM traffic sat
+in a single shape), and **its counts are not comparable across compilation modes** —
+inductor-generated Triton kernels never reach the dispatcher, so only an op called from
+Python is a valid invariant across them. It reports counts and bytes, never times: bench
+the shortlist with the `kernel-microbenchmark` skill.
+
 ## The gate rules (evidence vs verdict)
 
 On gfx906, **serving wall-clock A/B is THE gate** for µs-scale verdicts.
