@@ -1861,3 +1861,37 @@ compute:
 utilization benefit. The engine likely falls back to a less efficient path
 when the exact capture size is missing, rather than cleanly padding. Exact
 capture sizes matching the verify batch are optimal.
+
+### W4A8 weight format reverse-engineered (2026-12-22)
+
+The `w4a8_single_gemm_gfx906` kernel expects a specific packed layout that
+was undocumented. Reverse-engineered from the kernel source
+(`csrc/rocm/w4a8_single_gemm_gfx906.cu`):
+
+**Weight tile layout** `[K/32, N, 16]` uint8:
+- Each K-group (32 elements) x column (N) gets 16 bytes = 4 uint32s
+- Within uint32 u (covering K[32g+8u : 32g+8u+8]):
+  - byte 0: low nibble=K[+0], high nibble=K[+4]
+  - byte 1: low nibble=K[+1], high nibble=K[+5]
+  - byte 2: low nibble=K[+2], high nibble=K[+6]
+  - byte 3: low nibble=K[+3], high nibble=K[+7]
+- This interleaving matches the kernel's `expand_u4_to_u8` + `v_dot4_i32_i8`
+  pattern where `dot4(a0.x, l0)` pairs activation K[0:4] with weight K[0:4]
+
+**Encoding**: offset binary. `stored_nibble = q_signed + 8` where
+`q_signed = round(w / scale)` clamped to [-7, 7]. The kernel computes
+`sum(a_q * stored) - 8 * rowsum(a_q) = sum(a_q * q_signed)`.
+
+**Scales**: `weight_scale[K/128, N]` fp16, `scale = max|w_group| / 7`.
+
+**Verification**: quantization roundtrip ~7% (expected for int4), kernel vs
+dequantized reference ~1% relative error across all tested shapes
+(N=3072/4608/1024/768, K=3072/1024/512, M=1/4). Test script at
+`/local/tmp/test_w4a8_format.py`.
+
+**Wiring effort**: needs a `Gfx906W4A8Method` quantization class that
+quantizes BF16 checkpoint weights at load time and dispatches to
+`w4a8_single_gemm_gfx906` at runtime. The dense linears currently use
+`quant_config=None` — they'd need the W4A8 method passed explicitly.
+Expected gain ~7-9% at c=1 (dense GEMMs are ~12% of step time, W4A8 is
+2.5-4.2x standalone on those shapes).
