@@ -2282,3 +2282,44 @@ decode step.
   accept length, hence t/s confounds the measurement.
 - ROADMAP D906-7 remains OPEN: how much of the GDP mixer's ~40-46 ms
   PIECEWISE-step cost survives under FULL cudagraph mode is still unknown.
+
+## 2026-12-22 (night) — MTP k=1 beats k=3 by +17-23% at c=2/c=4; step timer shows TP rank imbalance
+
+**VERDICT:** `SHIPPED` — switch production to MTP k=1 (boot config change only).
+**GATE:** 512-token generations, single consistent prompt, median of 3 runs,
+fp32 head, `FULL_AND_PIECEWISE`, same client methodology.
+
+### MTP k=1 vs k=3 (fp32 head, all kernel ports active)
+
+| config | c=1 | c=2 | c=4 |
+|---|---|---|---|
+| MTP k=3 (previous default) | 40.2 | 61.8 | 93.3 |
+| **MTP k=1** | **40.9** | **72.5** | **114.7** |
+| delta | +2% | **+17%** | **+23%** |
+
+k=1 matches k=3 at c=1 (latency-bound, draft overhead amortized) but wins
+clearly at c=2 and c=4 (throughput-bound, fewer draft passes = more verify
+width per step). This mirrors the dodoist fork's finding that k=1 is their
+sweet spot. **Action: change the production boot config from
+`num_speculative_tokens: 3` to `1`.**
+
+### Step timer data (first measurement, `VLLM_GFX906_STEP_TIMER=1`)
+
+Per-rank ms/step at c=4, MTP k=1 (2650-2850 steps sampled):
+
+| rank | wall ms/step | prep_inputs | attn_metadata | gen_draft | unaccounted |
+|---|---|---|---|---|---|
+| TP0 | 9.9-13.7 | 0.06-0.08 | 3.3-4.7 | 0.4-0.7 | 6.0-8.2 |
+| TP1 | 7.0-7.4 | 0.06-0.10 | 2.0-2.2 | 0.3-0.4 | 4.5-4.8 |
+| TP2 | 8.2-12.4 | 0.06 | 2.5-4.4 | 0.4-0.5 | 5.3-7.5 |
+| TP3 | 6.9-8.0 | 0.06-0.07 | 2.0-2.4 | 0.4 | 4.5-5.2 |
+
+**TP0 and TP2 are consistently ~1.5-2x slower than TP1 and TP3.** The step
+time is set by the slowest rank (all-reduce synchronization), so this
+imbalance directly costs throughput. Candidate causes: PCI topology
+(TP0/TP2 on root ports with slower SHM bounce paths), asymmetric attention
+metadata CPU work, or lm_head placement. Not yet investigated.
+
+**`unaccounted` (model forward) is 65-75% of wall time** — this is where the
+GDP mixer, MoE, and attention kernels run. `attn_metadata` (CPU-side) is
+2.0-4.7 ms and also significant. `prep_inputs` and `gen_draft` are negligible.
