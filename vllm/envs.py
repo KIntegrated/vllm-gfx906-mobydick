@@ -1743,6 +1743,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_GFX906_W8A16_INT8": lambda: os.environ.get("VLLM_GFX906_W8A16_INT8", "0") == "1",
     # w8a16 int8 CUDA-byte-load GEMV
     "VLLM_GFX906_W8A16_INT8_CUDA": lambda: os.environ.get("VLLM_GFX906_W8A16_INT8_CUDA", "0") == "1",
+    # EngineCore host-region timer (diagnostic only, no compile impact)
+    "VLLM_GFX906_HOST_TIMER": lambda: os.environ.get("VLLM_GFX906_HOST_TIMER", "0") == "1",
+    "VLLM_GFX906_HOST_TIMER_EVERY": lambda: os.getenv("VLLM_GFX906_HOST_TIMER_EVERY"),
+    # Per-worker step timer (diagnostic only, no compile impact)
+    "VLLM_GFX906_STEP_TIMER": lambda: os.environ.get("VLLM_GFX906_STEP_TIMER", "0") == "1",
+    "VLLM_GFX906_STEP_TIMER_EVERY": lambda: os.getenv("VLLM_GFX906_STEP_TIMER_EVERY"),
     "VLLM_DISABLE_COMPILE_CACHE": disable_compile_cache,
     # If set to "0", disable LayerName opaque type for layer_name
     # parameters in custom ops.

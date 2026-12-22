@@ -2570,3 +2570,106 @@ Dodoist serves Mistral Large 5 with **TP=4 × PP=2 on 8 GPUs** (pipeline
 partition `22,18`), MTP k=2, max-model-len 1048576. We use TP=4 on 4 GPUs,
 MTP k=1, max-model-len 8192. Their topology spreads CPU load across 8
 processes instead of 4 — relevant context for our CPU bottleneck finding.
+
+## 2026-12-22 — Diagnostic boot: host timer + hip_trace on NemoChonk
+
+**VERDICT:** `OPEN` — diagnostics captured; `step_with_batch_queue` sub-region
+instrumentation added but not yet measured. **GATE:** serving A/B at c=4,
+TP=4, MTP k=1, fp32 head, FULL_AND_PIECEWISE.
+
+### What was done
+
+Ported and validated two diagnostic tools from dodoist, then ran a full
+diagnostic boot with all instruments enabled simultaneously:
+
+1. **`tools/gfx906_fence/`** — LD_PRELOAD HIP interposition shim. Required
+   three fixes for ROCm 7.14: explicit `dlopen` of libamdhip64 (pytorch
+   dlopens with RTLD_LOCAL so `RTLD_NEXT` returns NULL), `hipLaunchKernelExC`
+   moved to correct version node (hip_6.5), include path `/opt/rocm/include`.
+   Test gate passes: eager (62), census (22), graph replays (25+10) all captured.
+2. **`vllm/gfx906_host_timer.py`** — EngineCore host-region timer, integrated
+   into `core.py`. Region wrappers added to both `step()` and
+   `step_with_batch_queue()`.
+3. **Env vars registered** in `envs.py`: `VLLM_GFX906_HOST_TIMER`,
+   `VLLM_GFX906_HOST_TIMER_EVERY`, `VLLM_GFX906_STEP_TIMER`,
+   `VLLM_GFX906_STEP_TIMER_EVERY`.
+
+Boot config: TP=4, MTP k=1, fp32 head, FULL_AND_PIECEWISE, c=4 benchmark.
+Log: `/local/tmp/our_diag.log`. Hip trace: `/tmp/hip_serve.txt` (34K lines).
+
+### Finding 1: `step_with_batch_queue` is the active path — `step()` wrappers were dead
+
+The newer vLLM always creates a batch queue, so `self.step_fn` is
+`step_with_batch_queue`, not `step`. The region wrappers originally added to
+`step()` never fired. Host timer confirmed: `step_fn=step_with_batch_queue`.
+
+Sub-region wrappers added to `step_with_batch_queue()` covering: `schedule`,
+`exec_submit`, `grammar_bitmask`, `sample_tokens_submit`, `wait_model`,
+`aborts`, `update_from_output`, `attach_details`, `deferred_step`.
+
+### Finding 2: EngineCore host step time is 48-51ms and growing
+
+Host timer (EngineCore process, every 50 steps):
+
+| steps | step total med | step_fn med | output_enqueue | post_step |
+|-------|---------------|-------------|----------------|-----------|
+| 150   | 48.841 ms     | 48.794 ms   | 0.017 ms       | 0.001 ms  |
+| 200   | 49.477 ms     | 49.335 ms   | 0.017 ms       | 0.001 ms  |
+| 250   | 50.229 ms     | 50.003 ms   | 0.017 ms       | 0.001 ms  |
+| 300   | 51.083 ms     | 50.983 ms   | 0.016 ms       | 0.001 ms  |
+
+`step_fn` (the `step_with_batch_queue` call) is **99.5-99.9%** of step time.
+The step time **grows ~2.3ms per 100 steps** — suggests accumulation or
+memory pressure. Worker GPU time is only 7-12ms (step timer), so the EngineCore
+host sees 4-6x the worker GPU time. This gap is the prime suspect for the
+CPU bottleneck.
+
+### Finding 3: hip_trace — 847K eager launches vs 692 graph launches per worker
+
+Final per-worker totals (all 4 workers nearly identical):
+
+| metric | value | notes |
+|--------|-------|-------|
+| launch | 847,634-847,744 | eager kernel launches (cumulative) |
+| graph_launch | 692 | graph replays |
+| sync | 588 | p50=3.5-3.8us, **p99=35-108ms**, **max=3.3s** |
+| memcpy | 12,036-12,097 | p50=5.3us |
+| memset | 104 | |
+| event | 2,236 | p50=2.5us |
+
+Eager-to-graph ratio ~1,225:1. Most eager launches are from model load +
+graph capture + warmup, but the delta during serving still shows ~300-360
+eager launches/sec/worker alongside ~17-22 graph launches/sec/worker.
+
+The **sync p99 of 35-108ms** and **max of 3.3 seconds** are pathological.
+These are almost certainly from model loading / graph capture (one-time), but
+the p99 during serving needs investigation.
+
+### Finding 4: CPU oversubscription confirmed at 220% per worker
+
+`ps` during serving shows all 4 TP workers at **~220% CPU each** = ~8.8 cores
+demanded on a 6-core/12-thread i7-6850K. This matches the earlier finding of
+~2.4 cores/worker. The CPU upgrade is the highest-leverage next step.
+
+Step timer per-worker wall times (this boot):
+- TP0: 9.1-10.4ms, attn_metadata 3.4-3.8ms
+- TP1: 10.6ms, attn_metadata 3.3-3.4ms
+- TP2: 6.8-7.4ms, attn_metadata 2.0-2.7ms (fastest)
+- TP3: 11.2-11.6ms, attn_metadata 4.1-5.2ms (slowest this boot)
+
+Rank imbalance varies per boot — confirms CPU scheduling artifact, not hardware.
+
+### Finding 5: Benchmark unaffected by diagnostics
+
+c=4 = **116.1 tok/s** — consistent with baseline ~112-119 tok/s. The
+diagnostic instruments (host timer, step timer, hip_trace LD_PRELOAD) do not
+measurably impact serving throughput.
+
+### Next steps
+
+1. Reboot with the new `step_with_batch_queue` sub-region wrappers to get
+   the schedule/exec_submit/wait_model/update_from_output breakdown of the
+   48-51ms EngineCore host step time.
+2. Investigate the growing step time trend (48.8 → 51.1ms over 300 steps).
+3. Run hip_trace with `GFX906_HIP_TRACE_CENSUS=1` for kernel-name census.
+4. CPU upgrade + more RAM incoming — re-measure after hardware change.

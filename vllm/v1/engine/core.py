@@ -805,11 +805,13 @@ class EngineCore:
         model_executed = False
         # Workers need a deferred step's sample_tokens() before the next step.
         if self.deferred_step is None and self.scheduler.should_schedule():
-            scheduler_output = self.scheduler.schedule(self._should_throttle_prefills())
+            with gfx906_host_timer.region("schedule"):
+                scheduler_output = self.scheduler.schedule(self._should_throttle_prefills())
             with self.log_error_detail(scheduler_output):
-                exec_future = self.model_executor.execute_model(
-                    scheduler_output, non_block=True
-                )
+                with gfx906_host_timer.region("exec_submit"):
+                    exec_future = self.model_executor.execute_model(
+                        scheduler_output, non_block=True
+                    )
             if not self.is_mm_encoder_only:
                 model_executed = scheduler_output.total_num_scheduled_tokens > 0
             if model_executed:
@@ -828,12 +830,14 @@ class EngineCore:
                             )
                     # We aren't waiting for any tokens, get any grammar output
                     # and sample immediately.
-                    grammar_output = self.scheduler.get_grammar_bitmask(
-                        scheduler_output
-                    )
-                    future = self.model_executor.sample_tokens(
-                        grammar_output, non_block=True
-                    )
+                    with gfx906_host_timer.region("grammar_bitmask"):
+                        grammar_output = self.scheduler.get_grammar_bitmask(
+                            scheduler_output
+                        )
+                    with gfx906_host_timer.region("sample_tokens_submit"):
+                        future = self.model_executor.sample_tokens(
+                            grammar_output, non_block=True
+                        )
                 else:
                     # We need to defer sampling until we have processed the model
                     # outputs from the prior steps.
@@ -862,7 +866,8 @@ class EngineCore:
         # Block until the next result is available.
         future, scheduler_output, exec_model_fut = batch_queue.pop()
         with self.log_error_detail(scheduler_output):
-            model_output = self._wait_for_output(future)
+            with gfx906_host_timer.region("wait_model"):
+                model_output = self._wait_for_output(future)
             if model_output is None:
                 # None from sample_tokens() implies that the original execute_model()
                 # call failed - raise that exception.
@@ -872,12 +877,15 @@ class EngineCore:
 
         # Before processing the model output, process any aborts that happened
         # during the model execution.
-        self._process_aborts_queue()
-        engine_core_outputs = self.scheduler.update_from_output(
-            scheduler_output, model_output
-        )
-        self._attach_iteration_details(engine_core_outputs, iteration_details)
-        self._attach_weight_version(engine_core_outputs)
+        with gfx906_host_timer.region("aborts"):
+            self._process_aborts_queue()
+        with gfx906_host_timer.region("update_from_output"):
+            engine_core_outputs = self.scheduler.update_from_output(
+                scheduler_output, model_output
+            )
+        with gfx906_host_timer.region("attach_details"):
+            self._attach_iteration_details(engine_core_outputs, iteration_details)
+            self._attach_weight_version(engine_core_outputs)
 
         # NOTE(nick): We can either handle the deferred tasks here or save
         # in a field and do it immediately once step_with_batch_queue is
@@ -887,25 +895,26 @@ class EngineCore:
         if self.deferred_step is not None and not any(
             so.shares_requests_with(self.deferred_step[0]) for _, so, _ in batch_queue
         ):
-            deferred_scheduler_output, exec_future = self.deferred_step
-            self.deferred_step = None
-            # Update the deferred scheduler output before computing its grammar
-            # bitmask.
-            if deferred_scheduler_output.has_structured_output_spec_decode:
-                draft_token_ids = self.model_executor.take_draft_token_ids()
-                if draft_token_ids is not None:
-                    # Update the draft token ids in the scheduler output while
-                    # preserving the worker-provided draft slots.
-                    self.scheduler.update_draft_token_ids_in_output(
-                        draft_token_ids, deferred_scheduler_output
-                    )
-            # We now have the tokens needed to compute the bitmask for the
-            # deferred request. Get the bitmask and call sample tokens.
-            grammar_output = self.scheduler.get_grammar_bitmask(
-                deferred_scheduler_output
-            )
-            future = self.model_executor.sample_tokens(grammar_output, non_block=True)
-            batch_queue.appendleft((future, deferred_scheduler_output, exec_future))
+            with gfx906_host_timer.region("deferred_step"):
+                deferred_scheduler_output, exec_future = self.deferred_step
+                self.deferred_step = None
+                # Update the deferred scheduler output before computing its grammar
+                # bitmask.
+                if deferred_scheduler_output.has_structured_output_spec_decode:
+                    draft_token_ids = self.model_executor.take_draft_token_ids()
+                    if draft_token_ids is not None:
+                        # Update the draft token ids in the scheduler output while
+                        # preserving the worker-provided draft slots.
+                        self.scheduler.update_draft_token_ids_in_output(
+                            draft_token_ids, deferred_scheduler_output
+                        )
+                # We now have the tokens needed to compute the bitmask for the
+                # deferred request. Get the bitmask and call sample tokens.
+                grammar_output = self.scheduler.get_grammar_bitmask(
+                    deferred_scheduler_output
+                )
+                future = self.model_executor.sample_tokens(grammar_output, non_block=True)
+                batch_queue.appendleft((future, deferred_scheduler_output, exec_future))
 
         return engine_core_outputs, model_executed
 
