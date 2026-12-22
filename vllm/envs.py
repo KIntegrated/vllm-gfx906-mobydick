@@ -1743,6 +1743,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_GFX906_W8A16_INT8": lambda: os.environ.get("VLLM_GFX906_W8A16_INT8", "0") == "1",
     # w8a16 int8 CUDA-byte-load GEMV
     "VLLM_GFX906_W8A16_INT8_CUDA": lambda: os.environ.get("VLLM_GFX906_W8A16_INT8_CUDA", "0") == "1",
+    # Mixed prefill/decode window scheduler (ported from project-906, default OFF)
+    "VLLM_GFX906_MIXED_WINDOWS": lambda: os.environ.get("VLLM_GFX906_MIXED_WINDOWS", "0") == "1",
+    "VLLM_GFX906_MIXED_PREFILL_MS": lambda: os.getenv("VLLM_GFX906_MIXED_PREFILL_MS"),
+    "VLLM_GFX906_MIXED_DECODE_MS": lambda: os.getenv("VLLM_GFX906_MIXED_DECODE_MS"),
+    "VLLM_GFX906_MIXED_WAIT_PRIORITY_MS": lambda: os.getenv("VLLM_GFX906_MIXED_WAIT_PRIORITY_MS"),
+    "VLLM_GFX906_PP_PHASE_PACK": lambda: os.getenv("VLLM_GFX906_PP_PHASE_PACK"),
     # EngineCore host-region timer (diagnostic only, no compile impact)
     "VLLM_GFX906_HOST_TIMER": lambda: os.environ.get("VLLM_GFX906_HOST_TIMER", "0") == "1",
     "VLLM_GFX906_HOST_TIMER_EVERY": lambda: os.getenv("VLLM_GFX906_HOST_TIMER_EVERY"),
