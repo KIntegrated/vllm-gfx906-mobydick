@@ -46,6 +46,12 @@ int64_t take_moe_m1_dispatch_path();
 torch::Tensor dense_gemv_m4_gfx906(torch::Tensor weight, torch::Tensor x,
                                    int64_t kchunk);
 
+// M=1..4 W16A16 dense GEMM with FP32 output for gfx906 (fp32 lm_head).
+// Ported from DodoidOfficial/project-906. weight [N, K] fp16 row-major,
+// x [M, K] fp16, rpt 2|4. Returns out [M, N] fp32.
+torch::Tensor dense_gemv_f32_m_gfx906(torch::Tensor weight, torch::Tensor x,
+                                       int64_t rpt);
+
 // M=1 W8A16 int8-weight dense GEMV for gfx906 (NH-2'; see
 // dense_gemv_gfx906.cu). weight [N, K] row-major pre-shifted signed int8
 // (CompressedTensorsW8A16ChannelDequant convention: w = weight * scale),

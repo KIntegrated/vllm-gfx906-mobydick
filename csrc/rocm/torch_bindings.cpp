@@ -113,6 +113,13 @@ TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, rocm_ops) {
       "dense_gemv_m4_gfx906(Tensor weight, Tensor x, int kchunk) -> Tensor");
   rocm_ops.impl("dense_gemv_m4_gfx906", torch::kCUDA, &dense_gemv_m4_gfx906);
 
+  // M=1..4 W16A16 dense GEMM with FP32 output for gfx906 (fp32 lm_head).
+  // Ported from DodoidOfficial/project-906.
+  rocm_ops.def(
+      "dense_gemv_f32_m_gfx906(Tensor weight, Tensor x, int rpt) -> Tensor");
+  rocm_ops.impl("dense_gemv_f32_m_gfx906", torch::kCUDA,
+                &dense_gemv_f32_m_gfx906);
+
   // M=1 W8A16 int8-weight dense GEMV for gfx906 (NH-2'). weight [N, K]
   // pre-shifted signed int8, scale [N] fp16 per-channel, x [K] fp16.
   rocm_ops.def(

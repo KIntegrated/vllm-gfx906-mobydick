@@ -1029,8 +1029,133 @@ __global__ void dense_gemv_i8_scale_kernel(half* __restrict__ out,
   if (i < N) out[i] = __float2half_rn(__half2float(out[i]) * __half2float(s[i]));
 }
 
+// M=1..4 W16A16 dense GEMM with an FP32 output, single pass over K.
+// For unembedding_fp32 heads (lm_head of Mistral Large 5): row-parallel
+// weight stream with v_dot2_f32_f16 accumulation, no split-K atomics.
+// Ported from DodoidOfficial/project-906.
+template <int RPT, int M>
+__global__ __launch_bounds__(128) void dense_gemv_f32_m_kernel(
+    const half* __restrict__ x, const half* __restrict__ w,
+    float* __restrict__ out, const int N, const int K) {
+  constexpr int KCHUNK = 1024;
+  constexpr int THREADS = KCHUNK / 8;
+  constexpr int WARPS = THREADS / 64;
+  constexpr int NV = RPT * M;
+  const int t = threadIdx.x;
+  const int row0 = blockIdx.x * RPT;
+  float acc[RPT][M];
+#pragma unroll
+  for (int r = 0; r < RPT; ++r)
+#pragma unroll
+    for (int m = 0; m < M; ++m) acc[r][m] = 0.0f;
+
+  for (int k0 = 0; k0 < K; k0 += KCHUNK) {
+    union {
+      uint4 u;
+      half2 h2[4];
+    } xa[M];
+#pragma unroll
+    for (int m = 0; m < M; ++m)
+      xa[m].u = *reinterpret_cast<const uint4*>(
+          x + (int64_t)m * K + k0 + t * 8);
+#pragma unroll
+    for (int r = 0; r < RPT; ++r) {
+      const int row = row0 + r;
+      if (row >= N) continue;
+      union {
+        uint4 u;
+        half2 h2[4];
+      } wa;
+      wa.u = *reinterpret_cast<const uint4*>(
+          w + (int64_t)row * K + k0 + t * 8);
+#pragma unroll
+      for (int m = 0; m < M; ++m) acc[r][m] += dot8_f32(wa.h2, xa[m].h2);
+    }
+  }
+
+#pragma unroll
+  for (int mask = 32; mask >= 1; mask /= 2) {
+#pragma unroll
+    for (int r = 0; r < RPT; ++r)
+#pragma unroll
+      for (int m = 0; m < M; ++m) acc[r][m] += __shfl_xor(acc[r][m], mask);
+  }
+
+  if constexpr (WARPS == 1) {
+    if (t < NV) {
+      const int r = t / M, m = t % M, row = row0 + r;
+      if (row < N) out[(int64_t)m * N + row] = acc[r][m];
+    }
+  } else {
+    __shared__ float red_smem[NV][WARPS];
+    const int warp = t / 64;
+    const int lane = t % 64;
+    if (lane < NV) red_smem[lane][warp] = acc[lane / M][lane % M];
+    __syncthreads();
+    if (warp == 0 && lane < NV) {
+      const int r = lane / M, m = lane % M, row = row0 + r;
+      float s = 0.0f;
+#pragma unroll
+      for (int wp = 0; wp < WARPS; ++wp) s += red_smem[lane][wp];
+      if (row < N) out[(int64_t)m * N + row] = s;
+    }
+  }
+}
+
 }  // namespace dense_gemv_gfx906
 }  // namespace vllm
+
+// FP32-output GEMV launcher (ported from DodoidOfficial/project-906).
+// weight: [N, K] fp16 row-major; x: [M, K] fp16, 1 <= M <= 4.
+// Returns out: [M, N] fp32.
+torch::Tensor dense_gemv_f32_m_gfx906(torch::Tensor weight, torch::Tensor x,
+                                       int64_t rpt) {
+  TORCH_CHECK(weight.is_cuda() && x.is_cuda());
+  TORCH_CHECK(weight.dim() == 2 && x.dim() == 2);
+  TORCH_CHECK(weight.scalar_type() == torch::kHalf &&
+                  x.scalar_type() == torch::kHalf,
+              "weight and x must be float16");
+  TORCH_CHECK(weight.is_contiguous() && x.is_contiguous(),
+              "weight and x must be contiguous");
+  const int64_t M = x.size(0);
+  const int64_t N = weight.size(0);
+  const int64_t K = weight.size(1);
+  TORCH_CHECK(M >= 1 && M <= 4, "M must be 1..4");
+  TORCH_CHECK(x.size(1) == K, "x/weight K mismatch");
+  TORCH_CHECK(K % 1024 == 0, "K must be divisible by 1024");
+  TORCH_CHECK(rpt == 2 || rpt == 4, "rpt must be 2 or 4");
+  TORCH_CHECK(N % rpt == 0, "N must be divisible by rpt");
+
+  auto out = torch::empty({M, N}, weight.options().dtype(torch::kFloat32));
+  const at::cuda::OptionalCUDAGuard device_guard(device_of(weight));
+  const hipStream_t stream = at::cuda::getCurrentHIPStream();
+  const half* wp = reinterpret_cast<const half*>(weight.data_ptr<at::Half>());
+  const half* xp = reinterpret_cast<const half*>(x.data_ptr<at::Half>());
+  float* op = out.data_ptr<float>();
+
+#define LAUNCH_F32(MVAL, RPTVAL)                                           \
+  vllm::dense_gemv_gfx906::dense_gemv_f32_m_kernel<RPTVAL, MVAL>           \
+      <<<dim3((uint32_t)(N / RPTVAL), 1, 1), dim3(128, 1, 1), 0, stream>>>( \
+          xp, wp, op, (int)N, (int)K)
+#define LAUNCH_F32_BY_RPT(MVAL)  \
+  do {                           \
+    if (rpt == 4)                \
+      LAUNCH_F32(MVAL, 4);       \
+    else                         \
+      LAUNCH_F32(MVAL, 2);       \
+  } while (0)
+  if (M == 1)
+    LAUNCH_F32_BY_RPT(1);
+  else if (M == 2)
+    LAUNCH_F32_BY_RPT(2);
+  else if (M == 3)
+    LAUNCH_F32_BY_RPT(3);
+  else
+    LAUNCH_F32_BY_RPT(4);
+#undef LAUNCH_F32_BY_RPT
+#undef LAUNCH_F32
+  return out;
+}
 
 // ---------------------------------------------------------------------------
 // Entry point

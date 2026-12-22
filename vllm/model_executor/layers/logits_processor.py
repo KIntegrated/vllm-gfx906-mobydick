@@ -164,13 +164,36 @@ class LogitsProcessor(PluggableLayer):
             and (current_platform.is_cuda_alike() or current_platform.is_xpu())
             and hidden_states.device.type == current_platform.device_type
         ):
+            flat = hidden_states.reshape(-1, hidden_states.shape[-1])
+            # gfx906: custom FP32-output GEMV kernel for the lm_head.
+            # Ported from DodoidOfficial/project-906. Avoids the slow
+            # torch.mm(out_dtype=float32) ROCm non-Lt GEMM path.
+            if (
+                current_platform.is_rocm()
+                and lm_head.weight.dtype == torch.float16
+                and hidden_states.dtype == torch.float16
+                and lm_head.weight.is_contiguous()
+                and flat.shape[0] in (1, 2, 3, 4)
+                and lm_head.weight.shape[1] % 1024 == 0
+                and lm_head.weight.shape[0] % 4 == 0
+                and hasattr(torch.ops, "_rocm_C")
+                and hasattr(torch.ops._rocm_C, "dense_gemv_f32_m_gfx906")
+            ):
+                from vllm.platforms.rocm import on_gfx906
+
+                if on_gfx906():
+                    logits = torch.ops._rocm_C.dense_gemv_f32_m_gfx906(
+                        lm_head.weight, flat.contiguous(), 4
+                    )
+                    if embedding_bias is not None:
+                        logits = logits + embedding_bias.to(self.head_dtype)
+                    return logits.reshape(*hidden_states.shape[:-1], -1)
             # Accumulate the projection directly into fp32. This avoids
             # materializing an fp32 copy of the lm_head weight on every step,
             # unlike casting both operands. `torch.mm(out_dtype=...)` only
             # supports fp32 output for fp16/bf16 inputs, and is only
             # implemented for CUDA, ROCm (via the non-Lt GEMM path) and XPU;
             # other platforms fall back to the cast path below.
-            flat = hidden_states.reshape(-1, hidden_states.shape[-1])
             logits = torch.mm(flat, lm_head.weight.t(), out_dtype=self.head_dtype)
             if embedding_bias is not None:
                 logits = logits + embedding_bias.to(self.head_dtype)
