@@ -2342,3 +2342,59 @@ time should be identical across ranks. Either the timer's measurement
 boundaries are misaligned across ranks, or there is genuine asymmetric work
 (attention metadata CPU preparation varies 2.0-4.7 ms across ranks). Not
 actionable without deeper instrumentation.
+
+## 2026-12-22 (late night) — GDP decay/beta separation port: performance-neutral; step-timer methodology constraints documented
+
+**VERDICT:** `SHIPPED` (architectural cleanliness) / `NEUTRAL` (performance).
+Committed `fdc3c02ad0`. **GATE:** 512-token generations, single consistent
+prompt, median of 3 runs, MTP k=1, fp32 head.
+
+### The port
+
+Separated the `w_decay_beta` projection from the `@eager_break_during_capture`
+region into its own graph-captured custom op `mistral5_amd_gdp_decay_beta`,
+matching the dodoist fork's `mistral_large5_gdp_decay_beta` design. The
+eager-break op `mistral5_amd_gdp_attention` now receives pre-computed
+`gate_logits` and only runs the recurrent/conv work. QA probes pass
+(2+2=4, capital=Paris, sky=blue).
+
+### Result: performance-neutral within noise
+
+| config | c=1 | c=2 | c=4 |
+|---|---|---|---|
+| Before GDP port (MTP k=1) | 40.9 | 72.5 | 114.7 |
+| **After GDP port (MTP k=1)** | **38.1** | **74.3** | **116.9** |
+| delta | -7%* | +2% | +2% |
+
+\* within noise. The `w_decay_beta` projection is a skinny GEMM on [1-4
+tokens, 3072] at decode — too small for the eager-vs-graph dispatch difference
+to matter against the ~7-12 ms step time.
+
+### Critical methodology finding: boot-to-boot drift floor ~4.8 ms
+
+From `DEVLOG-step-timer.md`: two identical-code baseline boots measured 53.89
+and 58.70 ms/step — a **~4.8 ms drift floor**. One boot per arm cannot resolve
+anything smaller. Arms must be **interleaved** (A/B/A), not sequential.
+
+Additional constraints from the same doc:
+- Under `cudagraph_mode=FULL`, the step timer's `wall` is host dispatch only
+  (`unaccounted` goes negative) — use PIECEWISE for arm deltas.
+- Client-observed tok/s (our benchmark methodology) is more reliable than the
+  step timer for end-to-end comparisons, but still subject to boot drift.
+
+**Implication:** the GDP port's effect (if any) is smaller than the drift
+floor and cannot be resolved with single-boot measurements. Future optimization
+A/Bs need either interleaved methodology or effects larger than ~5 ms/step.
+
+### Current best config (all ports + MTP k=1 + fp32 head)
+
+| concurrency | tok/s (median of 3) |
+|---|---|
+| c=1 | ~38-41 |
+| c=2 | ~72-74 |
+| c=4 | ~112-119 |
+
+Starting point (before any ports, old methodology): c=1=42.7, c=2=66.3,
+c=4=91-94. The c=4 improvement is ~+25% (114.7 vs 91-94, though methodologies
+differ). The c=1 number is not directly comparable due to the methodology
+change (old: variable-length prompts; new: consistent 512-token prompt).
