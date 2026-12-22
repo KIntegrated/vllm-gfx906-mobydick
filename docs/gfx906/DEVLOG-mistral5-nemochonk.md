@@ -2398,3 +2398,56 @@ Starting point (before any ports, old methodology): c=1=42.7, c=2=66.3,
 c=4=91-94. The c=4 improvement is ~+25% (114.7 vs 91-94, though methodologies
 differ). The c=1 number is not directly comparable due to the methodology
 change (old: variable-length prompts; new: consistent 512-token prompt).
+
+## 2026-12-23 — CPU bottleneck identified: 6 cores oversubscribed by TP=4; custom AR neutral at TP=4
+
+**VERDICT:** `OPEN` — CPU upgrade recommended. Custom AR `NEUTRAL` at TP=4.
+**GATE:** per-core CPU load (mpstat), per-process CPU (ps), step timer
+per-rank breakdown, 512-token tok/s A/B.
+
+### CPU is the bottleneck
+
+The i7-6850K has 6 cores / 12 threads. During inference:
+
+- **Each TP worker uses ~240% CPU** (2.4 cores) — 4 workers = ~9.6 cores
+  demanded on a 6-core system. Heavily oversubscribed.
+- **Per-core load (mpstat)**: 8 of 12 threads at ~100% (CPUs 0,1,4,5,6,8,9,11),
+  4 mostly idle (CPUs 2,3,7,10). The scheduler cannot distribute 9.6 cores of
+  demand across 6 physical cores evenly.
+- **TP0 is consistently the slowest rank**: its CPU-side `attn_metadata`
+  preparation takes 4.1 ms vs 2.1-2.5 ms for TP2/TP3. This is a CPU
+  scheduling artifact — TP0's threads get less core time, so its host-side
+  work takes longer wall-clock. The step time is set by the slowest rank
+  (all-reduce synchronization), so this directly costs throughput.
+
+This validates the user's hypothesis: **a CPU with more cores would reduce
+the oversubscription and potentially fix the TP rank imbalance.** The incoming
+RAM upgrade will also help (reduces swapping during weight load).
+
+### Custom AR (VLLM_GFX906_CUSTOM_AR=1) at TP=4: performance-neutral
+
+First TP=4 measurement of the custom all-reduce (ROADMAP D906-2 had only
+TP=2 data: 1.118x on dense 27B AWQ). Result on NemoChonk TP=4:
+
+| config | c=1 | c=2 | c=4 |
+|---|---|---|---|
+| PYNCCL only (baseline) | 38.1 | 74.3 | 116.9 |
+| **Custom AR (2stage_pull_fused)** | **41.2** | **76.7** | **111.7** |
+| delta | +8%* | +3%* | -4%* |
+
+\* all within noise. The custom AR's GPU-side benefits are offset by its
+CPU coordination overhead on this CPU-oversubscribed system. The TP=2 dense
+27B win (1.118x) does not transfer to TP=4 MoE on a 6-core box. **Default
+stays OFF** (PYNCCL only) until a CPU upgrade allows a fair test.
+
+### Step timer with custom AR (TP imbalance persists)
+
+| rank | wall ms/step | attn_metadata |
+|---|---|---|
+| TP0 | 11.0-12.3 | **4.1** |
+| TP1 | 9.4-10.3 | 3.0-3.8 |
+| TP2 | 6.8-8.2 | 2.1-2.5 |
+| TP3 | 6.7-9.1 | 2.1-3.2 |
+
+TP0's `attn_metadata` is consistently ~2x TP2's — the CPU scheduling
+imbalance is independent of the all-reduce backend.
