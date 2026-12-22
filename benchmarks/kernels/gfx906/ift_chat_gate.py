@@ -74,6 +74,14 @@ def main() -> None:
         # bf16 27B needs both cards (54 GB of weights), quantized one-card
         # checkpoints (W8A16 ~27 GB) do not.
         tensor_parallel_size=int(os.environ.get("BENCH_TP", "1")),
+        hf_overrides=(
+            json.loads(os.environ["BENCH_HF_OVERRIDES"])
+            if os.environ.get("BENCH_HF_OVERRIDES")
+            else {}
+        ),
+        tokenizer_mode=os.environ.get("BENCH_TOKENIZER_MODE", "auto"),
+        config_format=os.environ.get("BENCH_CONFIG_FORMAT", "auto"),
+        load_format=os.environ.get("BENCH_LOAD_FORMAT", "auto"),
     )
     tok = llm.get_tokenizer()
     if not getattr(tok, "chat_template", None):
