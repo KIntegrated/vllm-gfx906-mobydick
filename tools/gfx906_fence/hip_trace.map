@@ -1,0 +1,50 @@
+/* HIP exports versioned symbols (hipLaunchKernel@@hip_4.2, hipGraphLaunch@@hip_4.3).
+ * A versioned reference binds to a definition carrying that version, so an unversioned
+ * LD_PRELOAD definition is skipped for some calls and honoured for others -- which is how
+ * the tracer ended up counting 3 of 40 launches. Declaring the same version nodes makes
+ * every wrapper bind, and it is the difference between a tool and a liar.
+ *
+ * Versions below were READ OFF the runtime, not guessed:
+ *   objdump -T /usr/lib/x86_64-linux-gnu/libamdhip64.so | grep -E 'hip(Graph|Launch)'
+ *   hipLaunchKernel                 hip_4.2
+ *   hipGraphLaunch                  hip_4.3
+ *   hipModuleGetFunction            hip_4.2   (interposed to learn module-kernel names)
+ *   hipGraphInstantiate             hip_4.3
+ *   hipGraphGetNodes                hip_4.4   (called through dlsym, not interposed)
+ *   hipGraphInstantiateWithFlags    hip_4.5
+ *   hipGraphInstantiateWithParams   hip_6.1
+ * If a future ROCm bumps one of these, the wrapper stops binding SILENTLY -- so
+ * test_hip_trace.py asserts that a captured graph produced an inventory line, and a stale
+ * version here fails that assert instead of quietly reporting nothing. */
+hip_4.2 {
+    global:
+        hipLaunchKernel;
+        hipExtLaunchKernel;
+        hipModuleLaunchKernel;
+        hipStreamSynchronize;
+        hipDeviceSynchronize;
+        hipEventRecord;
+        hipMemcpy;
+        hipMemcpyAsync;
+        hipMemsetAsync;
+        hipModuleGetFunction;
+    local:
+        *;
+};
+hip_4.3 {
+    global:
+        hipGraphLaunch;
+        hipGraphInstantiate;
+} hip_4.2;
+hip_4.5 {
+    global:
+        hipGraphInstantiateWithFlags;
+} hip_4.3;
+hip_6.1 {
+    global:
+        hipGraphInstantiateWithParams;
+} hip_4.5;
+hip_6.5 {
+    global:
+        hipLaunchKernelExC;
+} hip_6.1;

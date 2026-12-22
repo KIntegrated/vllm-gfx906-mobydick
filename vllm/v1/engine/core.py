@@ -23,6 +23,7 @@ import pydantic
 import zmq
 
 import vllm.envs as envs
+from vllm import gfx906_host_timer
 from vllm.config import ParallelConfig, VllmConfig
 from vllm.config.pooler import POOLER_CONFIG_LOG_FIELDS
 from vllm.config.utils import hash_config
@@ -273,6 +274,17 @@ class EngineCore:
         self.step_fn = (
             self.step if self.batch_queue is None else self.step_with_batch_queue
         )
+        # Host-side engine-loop timer (VLLM_GFX906_HOST_TIMER=1). Ported from
+        # DodoidOfficial/project-906. Labels the step path so host-time
+        # attribution is interpretable.
+        gfx906_host_timer.note("step_fn", self.step_fn.__name__)
+        gfx906_host_timer.note("spec", bool(vllm_config.speculative_config))
+        gfx906_host_timer.note(
+            "spec_k",
+            getattr(vllm_config.speculative_config, "num_speculative_tokens", 0) or 0,
+        )
+        gfx906_host_timer.note("tp", vllm_config.parallel_config.tensor_parallel_size)
+        gfx906_host_timer.install()
         scheduler_config = vllm_config.scheduler_config
         self.async_scheduling = scheduler_config.async_scheduling
         self.prefill_schedule_interval = scheduler_config.prefill_schedule_interval
@@ -706,25 +718,33 @@ class EngineCore:
         # or finished and not yet removed from the batch.
         if not self.scheduler.has_requests():
             return {}, False
-        scheduler_output = self.scheduler.schedule(self._should_throttle_prefills())
+        with gfx906_host_timer.region("schedule"):
+            scheduler_output = self.scheduler.schedule(self._should_throttle_prefills())
         if scheduler_output.total_num_scheduled_tokens > 0:
             self.num_executed_steps += 1
-        future = self.model_executor.execute_model(scheduler_output, non_block=True)
-        grammar_output = self.scheduler.get_grammar_bitmask(scheduler_output)
-        with self.log_error_detail(scheduler_output):
-            model_output = self._wait_for_output(future)
-            if model_output is None:
-                model_output = self.model_executor.sample_tokens(grammar_output)
+        with gfx906_host_timer.region("exec_submit"):
+            future = self.model_executor.execute_model(scheduler_output, non_block=True)
+        with gfx906_host_timer.region("grammar_bitmask"):
+            grammar_output = self.scheduler.get_grammar_bitmask(scheduler_output)
+        with gfx906_host_timer.region("wait_model"):
+            with self.log_error_detail(scheduler_output):
+                model_output = self._wait_for_output(future)
+                if model_output is None:
+                    with gfx906_host_timer.region("sample_tokens"):
+                        model_output = self.model_executor.sample_tokens(grammar_output)
         iteration_details = self._untimed_iteration_details(scheduler_output)
 
         # Before processing the model output, process any aborts that happened
         # during the model execution.
-        self._process_aborts_queue()
-        engine_core_outputs = self.scheduler.update_from_output(
-            scheduler_output, model_output
-        )
-        self._attach_iteration_details(engine_core_outputs, iteration_details)
-        self._attach_weight_version(engine_core_outputs)
+        with gfx906_host_timer.region("aborts"):
+            self._process_aborts_queue()
+        with gfx906_host_timer.region("update_from_output"):
+            engine_core_outputs = self.scheduler.update_from_output(
+                scheduler_output, model_output
+            )
+        with gfx906_host_timer.region("attach_details"):
+            self._attach_iteration_details(engine_core_outputs, iteration_details)
+            self._attach_weight_version(engine_core_outputs)
 
         return engine_core_outputs, scheduler_output.total_num_scheduled_tokens > 0
 
@@ -1950,12 +1970,19 @@ class EngineCoreProc(EngineCore):
         get_watch_dog().feed()
 
         # Step the engine core.
-        outputs, model_executed = self.step_fn()
-        # Put EngineCoreOutputs into the output queue.
-        for output in outputs.items() if outputs else ():
-            self.output_queue.put_nowait(output)
-        # Post-step hook.
-        self.post_step(model_executed)
+        gfx906_host_timer.step_begin()
+        try:
+            with gfx906_host_timer.region("step_fn"):
+                outputs, model_executed = self.step_fn()
+            # Put EngineCoreOutputs into the output queue.
+            with gfx906_host_timer.region("output_enqueue"):
+                for output in outputs.items() if outputs else ():
+                    self.output_queue.put_nowait(output)
+            # Post-step hook.
+            with gfx906_host_timer.region("post_step"):
+                self.post_step(model_executed)
+        finally:
+            gfx906_host_timer.step_end()
 
         # If no model execution happened but there is still scheduler work
         # (e.g. WAITING_FOR_REMOTE_KVS or delayed KV connector frees), yield
