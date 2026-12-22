@@ -2451,3 +2451,52 @@ stays OFF** (PYNCCL only) until a CPU upgrade allows a fair test.
 
 TP0's `attn_metadata` is consistently ~2x TP2's — the CPU scheduling
 imbalance is independent of the all-reduce backend.
+
+## 2026-12-23 — Dodoist fork port candidate survey: remaining candidates exhausted
+
+**VERDICT:** `OPEN` — one remaining candidate (fused wide residual); most paths
+evaluated and rejected. **GATE:** n/a (survey, not a measurement).
+
+### Evaluated and rejected
+
+| Candidate | Verdict | Reason |
+|---|---|---|
+| `fp16_gemm_skinny_gfx906` | REJECTED | lm_head shape (m=16384/rank, k=3072) doesn't meet dispatch thresholds at decode (needs m>=32768 for n=2..7, or k>=16384) |
+| `sparse_mqa_fp8_gfx906` (HIP) | REJECTED | ROADMAP: ours is already faster per layer; both forks use Triton for Mistral anyway |
+| `mla_multitoken_gfx906` | REJECTED | Not referenced in dodoist's Mistral model code |
+| `moe_m9_full_gfx906` | REJECTED | Not referenced in dodoist's Mistral model code |
+| `w4a8_moe_prefill_gfx906` | REJECTED | Not referenced in dodoist's Mistral model code |
+| Cake path (`gated_delta_net_decode_fp32_state`) | REJECTED | Requires `current_platform.is_cuda()` — NVIDIA-only FlashInfer kernel, not available on ROCm/gfx906 |
+| Custom AR at TP=4 | NEUTRAL | CPU coordination overhead offsets GPU gains on 6-core oversubscribed system |
+| GDP decode prep extra kernels | NOT ACTIONABLE | Fused path disabled under PIECEWISE (our production mode) |
+| `sp_residual.py` differences | NOT APPLICABLE | NVIDIA path only; AMD path uses `wide_residual.py` |
+| `mxfp4_routed_experts.py` differences | NOT APPLICABLE | MMA scales, Hopper optimizations — NVIDIA-specific |
+
+### Remaining candidate: fused wide residual write+read+norm
+
+Dodoist's `wide_residual.py` (590 lines vs our 289) has
+`_fused_wide_write_read_rms_norm` — a single kernel that fuses the wide
+residual write from layer N with the read+RMSNorm from layer N+1. Our
+implementation uses separate `_wide_write_kernel` and
+`_wide_read_rms_norm_kernel` launches.
+
+Potential saving: ~1 kernel launch per layer per step × 72 layers ≈ 72 fewer
+launches/step. At ~5-10us/launch ≈ 0.4-0.7 ms/step (~5% of a 7-12 ms step).
+Requires understanding the cross-layer execution flow to implement correctly.
+
+### Root cause of remaining gap vs dodoist
+
+The dodoist fork uses `MistralLarge5ForConditionalGeneration` — a fundamentally
+different model implementation from our `Mistral5ForConditionalGeneration`.
+Their model code is 2-4x larger (gdp.py 2.6x, sparse_mqa_triton.py 3.6x,
+mxfp4_routed_experts.py 3.9x) with more sophisticated optimizations throughout.
+The gap is not in individual kernels but in the aggregate of many small
+optimizations across the entire model forward pass. Closing it would require
+porting large portions of their model code, not individual kernels.
+
+### Hardware constraint
+
+The 6-core i7-6850K is oversubscribed by TP=4 (each worker needs ~2.4 cores,
+4 workers = ~9.6 cores demanded). This causes the TP rank imbalance (TP0
+consistently ~1.5-2x slower) and limits the effectiveness of CPU-coordinated
+optimizations like custom AR. A CPU upgrade is the highest-leverage next step.
