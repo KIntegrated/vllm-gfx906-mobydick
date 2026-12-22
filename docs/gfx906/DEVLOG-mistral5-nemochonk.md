@@ -2673,3 +2673,49 @@ measurably impact serving throughput.
 2. Investigate the growing step time trend (48.8 → 51.1ms over 300 steps).
 3. Run hip_trace with `GFX906_HIP_TRACE_CENSUS=1` for kernel-name census.
 4. CPU upgrade + more RAM incoming — re-measure after hardware change.
+
+## 2026-12-22 (evening) — wait_model is 97% of EngineCore host step time
+
+**VERDICT:** `OPEN` — root cause of the EngineCore↔worker gap identified as
+IPC + CPU scheduling overhead in `wait_model`. **GATE:** serving A/B at c=4,
+TP=4, MTP k=1, fp32 head, FULL_AND_PIECEWISE.
+
+### Sub-region breakdown of step_with_batch_queue (n=900 steps)
+
+| Region | med | % of step |
+|--------|-----|-----------|
+| **wait_model** | **41.78 ms** | **97.2%** |
+| exec_submit | 0.30 ms | 0.7% |
+| schedule | 0.28 ms | 0.7% |
+| update_from_output | 0.11 ms | 0.2% |
+| sample_tokens_submit | 0.07 ms | 0.2% |
+| output_enqueue | 0.02 ms | 0.0% |
+| aborts / attach_details / grammar_bitmask / post_step | <0.01 ms | <0.1% |
+
+**Step EXCLUDING wait_model: 1.2 ms.** All actual host-side work (schedule,
+exec_submit, update_from_output, etc.) takes only 1.2ms. The remaining 41.8ms
+is pure blocking wait on the model output future.
+
+### What this means
+
+Worker GPU time is 7-12ms (step timer). EngineCore `wait_model` is 41.8ms.
+The ~30-35ms gap is IPC round-trip + CPU scheduling delay between EngineCore
+and the 4 TP workers, inflated by the 6-core/12-thread oversubscription
+(each worker at ~220% CPU = ~8.8 cores demanded).
+
+On an unloaded system, the EngineCore→worker→EngineCore IPC round-trip should
+be ~1-2ms. At 30-35ms, the CPU contention is adding ~20-30x latency to every
+step's coordination overhead.
+
+### Boot time impact of low RAM
+
+Model loading took **477 seconds** (vs ~120-180s normal) due to swapping —
+each worker used ~6.6GB RSS + ~1.1GB swap, totaling ~26GB on a 15GB RAM +
+8GB swap system. The incoming RAM upgrade should dramatically reduce boot
+time and may also reduce the `wait_model` overhead by eliminating swap I/O
+from the critical path.
+
+### Benchmark (this boot)
+
+c=1: 39.5 tok/s · c=2: 74.4 tok/s · c=4: **114.2 tok/s** — consistent with
+baseline. Diagnostics remain perf-neutral.
