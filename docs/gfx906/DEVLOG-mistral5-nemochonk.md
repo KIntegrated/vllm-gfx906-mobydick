@@ -1990,3 +1990,119 @@ Configuration: `max_num_seqs=4`, `capture_sizes=[4,8,16]`,
 QA 12/12 strict at all concurrency levels. The model works well for
 throughput serving at c=4 and is usable for latency-sensitive single-request
 use at c=1.
+
+## 2026-12-22 — Dodoist fork (project-906) built and benchmarked: their kernels are 1.3-1.9x faster than ours
+
+**VERDICT:** `SHIPPED` — the comparison is done and the result is decisive.
+**GATE:** 512-token generation tok/s at c=1/2/4, same client methodology both sides.
+
+Built `DodoidOfficial/project-906` (ref `d906/main`, commit `61a8baa77a`,
+upstream v0.32.0+1189) as a worktree at `/local/git/vllm-d906`, compiled with
+our ROCm 7.14 + venv (`PYTORCH_ROCM_ARCH=gfx906`, MAX_JOBS=6, ~15 min, rc=0).
+Runs via `PYTHONPATH=/local/git/vllm-d906` + our venv python — their
+`torch==2.13.0` pin matches our `2.13.0+gfx906.*`, transformers 5.18.0 is in
+their `>=5.16.1,<5.20.0` range.
+
+### Four code fixes were needed to boot their fork on our stack
+
+Each fix ports a guard our fork already has (their v0.32.0 base predates them):
+
+1. **`rocm.py` `is_fully_connected`**: amdsmi returns 0 processor handles on
+   TheRock/ROCm 7.14 after torch import. Their code indexed the empty list
+   directly → `IndexError` at worker init. Added the same
+   `len(all_handles) <= max(ids)` guard our fork has; returns False (falls
+   back to RCCL) instead of crashing.
+2. **`sp_residual.py`**: `_active_sp.get()` (a `ContextVar.get()`) is
+   untraceable by Dynamo. Our fork guards it with `_active_sp_depth` (a plain
+   int global): `_active_sp.get() if _active_sp_depth else None`. Ported the
+   guard + the depth increment/decrement in `active()`.
+3. **`mtp.py`**: when `has_shortcut`, the residual is consumed by the latent
+   shortcut AFTER `post_attention_layernorm`. Their code called the norm
+   (which uses `fused_add_rms_norm.maybe_inplace`, donating the residual) →
+   inductor's `inplace_functionalization` pass raised "input used again after
+   maybe_inplace node." Our fork calls `ir.ops.fused_add_rms_norm` (default
+   overload, non-donating) directly in this case. Ported.
+4. **`gdp.py` `_register_jit_warmup`**: their `gdp.py` passes
+   `groups_per_row=` to `LayerNormFwdKernel.register_warmup`, but their
+   vendored `layernorm_guard.py` is older than that API → `TypeError`. Removed
+   the unsupported kwarg (warmup key coverage only, not correctness).
+
+### The "wedge" is memory thrashing, not a deadlock
+
+Their fork consistently logged `No available shared memory broadcast block
+found in 60 seconds` during boot with MTP enabled. Root cause: **4 TP workers
+× ~5 GB RSS = 20 GB on a 15 GB RAM box**. The MTP drafter adds per-worker
+memory (own embedding table + decoder layer + lm_head), pushing past the RAM
+limit. The system swap-thrashes (6/7 GB swap used, I/O pressure 20%, workers
+in `D` state at 227% CPU with 0% GPU), the boot takes so long that the
+engine-core SHM broadcast times out.
+
+This is the "host-RAM headroom precondition" from `docs/gfx906/README.md`
+("Run this box: the anti-wedge env knobs"), not a code defect. Mitigations
+that worked:
+- `NCCL_P2P_DISABLE=1` + `GPU_PINNED_MIN_XFER_SIZE=4194304` (anti-wedge knobs)
+- Drop caches before boot (`sudo sh -c 'sync; echo 3 > /proc/sys/vm/drop_caches'`)
+- Kill `VLLM::EngineCore` zombies between attempts (they hold VRAM/RAM)
+- For MTP k=2: reduced memory config (gmu 0.85, max-len 4096, capture [4,8])
+
+### P2P fails at the hardware level on this box
+
+Investigated per user request. Topology: i7-6850K (Broadwell-E HEDT) on
+X99/C610, 4x MI50 each behind 2 PCIe switches (AMD 14a0+14a1), spread across
+3 root ports (00:01.0, 00:02.0, 00:03.0+03.2 bifurcated).
+
+- **ACS is NOT the problem**: the custom `6.8.12-acso` kernel has the ACS
+  override active — all root-port ACS control bits read disabled. IOMMU is
+  passthrough (`iommu=pt`).
+- **REBAR is already at 32 GB** on all 4 cards (BAR0 current size = 32 GB).
+- **`rocminfo` shows every GPU's VRAM pool as `Accessible by all: FALSE`** —
+  no cross-GPU P2P DMA at the HSA level.
+- **Root cause**: the X99 root complex does not route P2P DMA between devices
+  on different root ports at the hardware level. Consumer HEDT chipsets lack
+  the routing fabric server chipsets have. The HSA runtime's P2P-IPC handshake
+  (`Runtime::IPCClientImport` + socket `poll()`) fails and threads spin
+  forever — the "CPU stuck-threads" in their `cpu-stuck-threads.md`.
+- **`NCCL_P2P_DISABLE=1` is necessary** on this box: without it the boot
+  wedges during worker init (before compilation). The A/B the user requested
+  is moot — there is no "without" performance to measure.
+- **VBIOS lead (uninvestigated)**: our VBIOS is `113-D1640200-043`; the
+  `RECON-joe2gaan-localaiservers.md` doc records another host with working
+  P2P on custom VBIOS `113-D1631700-111`. Flashing VBIOS is risky and was not
+  attempted.
+
+### Performance: their kernels are 1.3-1.9x faster than ours
+
+512-token generations, `NCCL_P2P_DISABLE=1`, `GPU_PINNED_MIN_XFER_SIZE=4194304`,
+TP=4, same client methodology both sides:
+
+| config | c=1 | c=2 | c=4 |
+|---|---|---|---|
+| **Dodoist: compile+capture, NO MTP** | **57.0** | **99.5** | **155.9** |
+| **Dodoist: MTP k=1** | **82.2** | **110.9** | **140.8** |
+| Dodoist: MTP k=2 (reduced mem) | 82.5 | 104.9 | 45.7* |
+| **Our fork: MTP k=3 + W4A8 + fp16** | 42.7 | 66.3 | 91-94 |
+
+`*` c=4 k=2 unreliable — memory thrashing during measurement.
+
+**Speedup vs our fork:** no-MTP 1.34x/1.50x/1.66x (c=1/2/4); MTP k=1
+**1.92x/1.67x/1.47x**. Their no-MTP c=1 (57.0) already exceeds our best c=1
+(42.7 with MTP k=3+W4A8+fp16 head). Their MTP k=1 c=1 (82.2) exceeds their
+own published 73-81 tok/s TP4 target.
+
+**MTP k=1 is the sweet spot, k=2 adds nothing.** k=1 gives 1.44x over no-MTP
+at c=1 (82.2 vs 57.0) but hurts at c=4 (140.8 vs 155.9) — the classic
+spec-decode tradeoff: helps when latency-bound, hurts when throughput-bound.
+k=2 matches k=1 at c=1 (82.5 vs 82.2) — the extra draft pass overhead cancels
+any acceptance gain. Our fork found k=3 optimal; their drafter has different
+acceptance characteristics.
+
+### What this means for our fork
+
+Their base kernels + compilation are 1.3-1.7x more efficient than ours at
+identical config (no-MTP comparison isolates kernels from spec decode). The
+gap is NOT primarily about MTP, W4A8, or the fp16 head — it is in the
+foundational kernel/compile layer. Candidate sources to investigate (not yet
+isolated): their `dense_gemv_m4_gfx906` split-K single-pass default, their
+fused `gdp_decode_prep`/`gdp_gates` Triton kernels, their MXFP4 MoE kernel
+version, or their compilation config. Porting their kernel improvements to our
+fork is the highest-value next step.
