@@ -26,6 +26,7 @@ import torch
 
 from vllm.model_executor.layers.linear import LinearMethodBase
 from vllm.model_executor.utils import set_weight_attrs
+from vllm.utils.torch_utils import direct_register_custom_op
 
 _OPS: Any = None
 
@@ -46,6 +47,36 @@ def _rocm_ops() -> Any:
 
 def _enabled() -> bool:
     return os.environ.get("VLLM_GFX906_W4A8", "0") == "1"
+
+
+def _w4a8_gemm(
+    weight_tile: torch.Tensor,
+    weight_scale: torch.Tensor,
+    x: torch.Tensor,
+) -> torch.Tensor:
+    """Call the C++ W4A8 kernel."""
+    ops = _rocm_ops()
+    if ops is None:
+        raise RuntimeError("W4A8 kernel not available")
+    return ops.w4a8_single_gemm_gfx906(weight_tile, weight_scale, x)
+
+
+def _w4a8_gemm_fake(
+    weight_tile: torch.Tensor,
+    weight_scale: torch.Tensor,
+    x: torch.Tensor,
+) -> torch.Tensor:
+    """Fake implementation for torch.compile tracing."""
+    M, K = x.shape
+    N = weight_scale.shape[1]
+    return torch.empty((M, N), dtype=x.dtype, device=x.device)
+
+
+direct_register_custom_op(
+    op_name="gfx906_w4a8_gemm",
+    op_func=_w4a8_gemm,
+    fake_impl=_w4a8_gemm_fake,
+)
 
 
 def _quantize_weight_to_w4a8(
@@ -166,10 +197,8 @@ class Gfx906W4A8LinearMethod(LinearMethodBase):
         x: torch.Tensor,
         bias: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        ops = _rocm_ops()
         if (
-            ops is not None
-            and _enabled()
+            _enabled()
             and hasattr(layer, "w4a8_tile")
             and layer.w4a8_tile.numel() > 0
             and x.dtype == torch.float16
@@ -179,7 +208,7 @@ class Gfx906W4A8LinearMethod(LinearMethodBase):
             x_2d = x.view(-1, x.shape[-1]) if x.ndim > 2 else x
             if not x_2d.is_contiguous():
                 x_2d = x_2d.contiguous()
-            out = ops.w4a8_single_gemm_gfx906(
+            out = torch.ops.vllm.gfx906_w4a8_gemm(
                 layer.w4a8_tile, layer.w4a8_scale, x_2d
             )
             if x.ndim > 2:
