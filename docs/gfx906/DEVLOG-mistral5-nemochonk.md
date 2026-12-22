@@ -2106,3 +2106,51 @@ isolated): their `dense_gemv_m4_gfx906` split-K single-pass default, their
 fused `gdp_decode_prep`/`gdp_gates` Triton kernels, their MXFP4 MoE kernel
 version, or their compilation config. Porting their kernel improvements to our
 fork is the highest-value next step.
+
+### Kernel port results (2026-12-22, same session)
+
+**VERDICT:** `SHIPPED` — two ports landed, both measured end-to-end.
+**GATE:** 512-token generation tok/s, median of 3-5 runs, same client.
+
+The kernel diff between the forks revealed the gap is mostly **defaults, not
+new kernels**: their extra HIP kernels (`fp16_gemm_skinny`, `mla_multitoken`,
+`moe_m9_full`, `sparse_mqa_fp8`, `w4a8_moe_prefill`) are not referenced in the
+Mistral model code. The MoE and W4A8 kernels are byte-identical (already
+ported). The actionable differences:
+
+**Port 1 — `dense_gemv_m4_gfx906` single-pass split-K default** (commit
+`92676664bd`). Their C++ dispatch defaults to single-pass (grid.y=1,
+shards_per_block=ksplit, no out.zero_()); ours defaulted to CAS tiling. The
+kernel code was already identical — only the default lambda changed.
+`VLLM_GFX906_GEMV_M4_SPLITK=1` restores CAS. Their kernel-level measurements
+showed 0-31% on decode shapes; end-to-end the improvement compounds across
+all dense GEMM calls per step:
+
+| concurrency | before (CAS) | after (single-pass) | delta |
+|---|---|---|---|
+| c=1 | 42.7 | **~64.5** (median of 5) | **+51%** |
+| c=2 | 66.3 | **~74.0** (median of 4) | +12% |
+| c=4 | 91-94 | ~83 (median of 5) | within noise* |
+
+\* c=4 uses the M=16 W4 skinny path, not the changed M=2-4 path.
+
+**Port 2 — `dense_gemv_f32_m_gfx906` FP32-output GEMV** (commit `23858b3dbc`).
+New kernel + launcher (~160 lines) + op registration + Python dispatch in
+`LogitsProcessor._apply_head`. Enables the checkpoint's recommended fp32
+lm_head without the 4.4x `torch.mm(out_dtype=float32)` penalty:
+
+| head config | c=1 tok/s | vs old fp32 |
+|---|---|---|
+| fp32 + torch.mm (old) | 39.4 | — |
+| **fp32 + f32 kernel (new)** | **~55.9** (median of 3) | **+42%** |
+| fp16 + GEMV single-pass | ~64.5 | +64% vs old fp32 |
+
+QA probes pass under fp32+f32 kernel (Tokyo/Four/Blue correct). The f32
+kernel saves ~1.84 ms/head-call × 4 calls/step (k=3) ≈ 7.4 ms/step, matching
+the observed 25.4→17.9 ms/step almost exactly — confirming the kernel is
+active and providing the expected speedup.
+
+**Remaining port candidates** (not yet done): partial K-shard masking (K=768,
+K=384 run natively instead of padding/triton fallback — their comment: 26.0 us
+triton vs 10-11 us GEMV on 3072x768); `fp16_gemm_skinny_gfx906` evaluation
+against our lm_head path; `gate_linear.py` fp32 router dispatch.
