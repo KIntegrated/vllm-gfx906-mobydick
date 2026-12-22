@@ -495,6 +495,28 @@ class MistralGDPAttention(GatedDeltaNetAttention):
             == self.local_v_heads * (1 + self.num_householder)
         )
 
+    def _decay_beta(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        """Project hidden states to decay/beta logits.
+
+        Returns an empty tensor when the fused decode prep path is active —
+        the fused kernel computes decay/beta internally from hidden_states,
+        so the separate projection would be redundant. This method does not
+        read attention metadata beyond the fused-path check, so it is safe to
+        call from a graph-captured custom op (unlike `_forward_core`, which
+        needs the full metadata for the recurrent kernel).
+        """
+        metadata_map = get_forward_context().attn_metadata
+        metadata = (
+            metadata_map.get(self.prefix) if metadata_map is not None else None
+        )
+        if self._use_fused_decode_prep(metadata):
+            return hidden_states.new_empty(
+                hidden_states.shape[0],
+                self.local_v_heads * (1 + self.num_householder),
+            )
+        decay_beta, _ = self.w_decay_beta(hidden_states)
+        return decay_beta
+
     def _forward_fused_decodes(
         self,
         metadata: GDNAttentionMetadata,
@@ -565,7 +587,11 @@ class MistralGDPAttention(GatedDeltaNetAttention):
             output[num_tokens:].zero_()
 
     def _forward_core(
-        self, mixed_qkv: torch.Tensor, hidden_states: torch.Tensor, output: torch.Tensor
+        self,
+        mixed_qkv: torch.Tensor,
+        gate_logits: torch.Tensor,
+        hidden_states: torch.Tensor,
+        output: torch.Tensor,
     ) -> None:
         if ablate.on("gdp_mixer"):
             # Marginal-cost seam (VLLM_GFX906_ABLATE=gdp_mixer): the whole
@@ -590,7 +616,10 @@ class MistralGDPAttention(GatedDeltaNetAttention):
             self._forward_fused_decodes(metadata, mixed_qkv, hidden_states, output)
             return
 
-        gate_logits, _ = self.w_decay_beta(hidden_states)
+        # gate_logits is pre-computed by the caller via the graph-captured
+        # mistral5_amd_gdp_decay_beta op (or _decay_beta directly when eager),
+        # so the w_decay_beta projection runs inside the compiled graph
+        # rather than in this eager-break region.
         has_non_spec = bool(metadata.num_prefills or metadata.num_decodes)
         if not metadata.num_spec_decodes:
             if has_non_spec:
@@ -640,27 +669,75 @@ class MistralGDPAttention(GatedDeltaNetAttention):
         mixed_qkv, gate = qkv_gate.split(
             [(self.q_dim + self.k_dim + self.v_dim) // self.tp_size, output_dim], dim=-1
         )
+        layer_name = _encode_layer_name(self.prefix)
+        # Decay/beta projection runs in the compiled graph via its own custom
+        # op (not behind the eager break), matching the dodoist fork's
+        # mistral_large5_gdp_decay_beta split. When eager, call _decay_beta
+        # directly to avoid custom-op dispatch overhead.
+        gate_logits = (
+            torch.ops.vllm.mistral5_amd_gdp_decay_beta(
+                hidden_states,
+                layer_name=layer_name,
+                num_outputs=self.local_v_heads * (1 + self.num_householder),
+            )
+            if torch.compiler.is_compiling()
+            else self._decay_beta(hidden_states)
+        )
         output = hidden_states.new_empty(hidden_states.size(0), output_dim)
         torch.ops.vllm.mistral5_amd_gdp_attention(
             mixed_qkv,
+            gate_logits,
             hidden_states,
             output,
-            layer_name=_encode_layer_name(self.prefix),
+            layer_name=layer_name,
         )
         normed = self.o_norm(output, gate)
         output, _ = self.o_proj(normed)
         return output
 
 
+def mistral5_amd_gdp_decay_beta(
+    hidden_states: torch.Tensor,
+    layer_name: LayerNameType,
+    num_outputs: int,
+) -> torch.Tensor:
+    """Decay/beta projection as a graph-captured custom op.
+
+    Not behind `@eager_break_during_capture`: `_decay_beta` only reads the
+    fused-path flag from the forward context, not the full attention
+    metadata, so it is safe inside the compiled graph. This moves the
+    w_decay_beta projection out of the eager-break region that
+    `mistral5_amd_gdp_attention` runs in.
+    """
+    layer = get_forward_context().no_compile_layers[_resolve_layer_name(layer_name)]
+    return layer._decay_beta(hidden_states)
+
+
+def _mistral5_amd_gdp_decay_beta_fake(
+    hidden_states: torch.Tensor,
+    layer_name: LayerNameType,
+    num_outputs: int,
+) -> torch.Tensor:
+    return hidden_states.new_empty(hidden_states.shape[0], num_outputs)
+
+
+direct_register_custom_op(
+    op_name="mistral5_amd_gdp_decay_beta",
+    op_func=mistral5_amd_gdp_decay_beta,
+    fake_impl=_mistral5_amd_gdp_decay_beta_fake,
+)
+
+
 @eager_break_during_capture
 def mistral5_amd_gdp_attention(
     mixed_qkv: torch.Tensor,
+    gate_logits: torch.Tensor,
     hidden_states: torch.Tensor,
     output: torch.Tensor,
     layer_name: LayerNameType,
 ) -> None:
     layer = get_forward_context().no_compile_layers[_resolve_layer_name(layer_name)]
-    layer._forward_core(mixed_qkv, hidden_states, output)
+    layer._forward_core(mixed_qkv, gate_logits, hidden_states, output)
 
 
 direct_register_custom_op(
