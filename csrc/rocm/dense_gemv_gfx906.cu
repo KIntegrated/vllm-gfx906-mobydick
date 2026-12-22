@@ -1078,27 +1078,44 @@ torch::Tensor dense_gemv_m4_gfx906(torch::Tensor weight, torch::Tensor x,
   TORCH_CHECK(N % rpt == 0, "N (", N, ") not divisible by RPT (", rpt, ")");
 
   const int ksplit = (int)(K / kchunk);
-  // VLLM_GFX906_DETERMINISTIC=1: one block per row tile folds all ksplit
-  // shards in fixed index order (fp32 accumulate, single plain store) instead
-  // of CAS-adding the fp16 shard partials into a zeroed out[]. Same kernels,
-  // same shapes, same hit-log keys -- only the addition order is pinned, so
-  // greedy decoding stops depending on which shard block wins the race. Costs
-  // ksplit-times-the-work-per-block parallelism, which is free when grid.x
-  // already saturates the CUs (the LM head: N/RPT = 31040 blocks) and a real
-  // cost only on the small-N shapes that split-K exists to widen.
+  // How the ksplit shards are folded. Two tilings:
+  //
+  //   CAS (grid.y = ksplit): each shard block reduces its chunk in fp32, rounds
+  //     it to fp16 and CAS-adds into a pre-zeroed out[]. The addition order is
+  //     whichever block wins the race, so greedy decoding can depend on it.
+  //   single pass (grid.y = 1, shards_per_block = ksplit): one block folds every
+  //     shard in fixed index order in fp32 registers and stores once. No
+  //     out.zero_(), no per-shard fp16 rounding, and no CAS contention.
+  //
+  // The single pass is the DEFAULT because it is also the faster one at decode
+  // shapes: measured on gfx906, TP4 per-rank shapes, M=4, in a captured graph --
+  // 4608x3072 55.1 -> 47.2 us, 3072x3072 39.3 -> 33.0 us, 1536x3072 24.4 ->
+  // 18.5 us, 1024x3072 19.8 -> 14.7 us, 768x3072 15.9 -> 11.1 us, 512x3072
+  // 12.3 -> 8.6 us, 132x3072 8.5 -> 6.0 us (0-31 %), with 3072x1024 unchanged.
+  // (Ported from DodoidOfficial/project-906; their measurements overturned the
+  // earlier assumption that single pass costs ksplit-times parallelism on
+  // small-N shapes -- at these N the memset plus CAS retries cost more.)
+  // `VLLM_GFX906_GEMV_M4_SPLITK=1` restores the CAS tiling for the shapes
+  // where a wider grid does win, and VLLM_GFX906_DETERMINISTIC=1 forces the
+  // single pass regardless (it is the deterministic one).
   static const bool gemv_det = [] {
-    const char* e = getenv("VLLM_GFX906_DETERMINISTIC");
-    return e != nullptr && e[0] == '1';
+    const char* d = getenv("VLLM_GFX906_DETERMINISTIC");
+    if (d != nullptr && d[0] == '1') return true;
+    const char* s = getenv("VLLM_GFX906_GEMV_M4_SPLITK");
+    return s == nullptr || s[0] != '1';
   }();
   const int spb = gemv_det ? ksplit : 1;
   const int gy = gemv_det ? 1 : ksplit;
-  if (gemv_det) {
-    // Witness that the flag reached the C++ side and changed the tiling. The
-    // kernel hit-log key is the same either way, so "48 lines" proves the
-    // kernel ran, not which accumulation order it used.
-    TORCH_WARN_ONCE(
-        "gfx906 dense_gemv_m4: VLLM_GFX906_DETERMINISTIC=1 -- split-K folded "
-        "in fixed shard order (grid.y=1, shards_per_block=ksplit, no out.zero_)");
+  {
+    const char* d = getenv("VLLM_GFX906_DETERMINISTIC");
+    if (gemv_det && d != nullptr && d[0] == '1') {
+      // Witness that the flag reached the C++ side and changed the tiling. The
+      // kernel hit-log key is the same either way, so "48 lines" proves the
+      // kernel ran, not which accumulation order it used.
+      TORCH_WARN_ONCE(
+          "gfx906 dense_gemv_m4: VLLM_GFX906_DETERMINISTIC=1 -- split-K folded "
+          "in fixed shard order (grid.y=1, shards_per_block=ksplit, no out.zero_)");
+    }
   }
   auto out = torch::empty({M, N}, weight.options());
   if (ksplit > 1 && !gemv_det) out.zero_();
