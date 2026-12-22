@@ -2500,3 +2500,73 @@ The 6-core i7-6850K is oversubscribed by TP=4 (each worker needs ~2.4 cores,
 4 workers = ~9.6 cores demanded). This causes the TP rank imbalance (TP0
 consistently ~1.5-2x slower) and limits the effectiveness of CPU-coordinated
 optimizations like custom AR. A CPU upgrade is the highest-leverage next step.
+
+## 2026-12-23 — Beyond mistral5: host timer + gfx906_fence diagnostic tools worth porting
+
+**VERDICT:** `OPEN` — two high-value port candidates identified outside the
+mistral5 model code. **GATE:** n/a (survey).
+
+### Everything else is already a superset
+
+Outside the mistral5 model code, our fork is already ahead of dodoist in
+nearly every area:
+
+| Area | Dodoist | Ours | Status |
+|---|---|---|---|
+| csrc files | 184 | 286 | We have more |
+| `utils.py` | 1231 lines | 1560 lines | Superset, no missing functions |
+| Custom ops | 189 | 145+17 | Theirs are CPU-only/PP/XPU; ours has 17 they lack |
+| Skills | 14 | 19 | Superset |
+| docs/gfx906/ | ~150 files | ~155 files | Superset |
+| `custom_all_reduce.cuh` | 919 lines | 919 lines | Already ported (attribution header only diff) |
+| `rocm.py` | 1858 lines | 1994 lines | Version differences (v0.32 vs v0.36 base) |
+| `compilation.py` | 1587 lines | 1749 lines | Same gfx906 spec-decode config |
+
+Dodoist-only csrc files (`marlin_int4_fp8_preprocess`, `pp_handoff`,
+`selective_scan_fwd`, `topk_softplus_sqrt_kernels`, `skinny_gemms_int4`) are
+all either CPU-only, pipeline-parallel, XPU-only, or unreferenced in Python.
+
+### Port candidate 1: `VLLM_GFX906_HOST_TIMER` (402-line module)
+
+`dodoist/vllm/gfx906_host_timer.py` — EngineCore host-region timer that
+profiles schedule, exec_submit, wait_model, update_from_output, etc. Created
+specifically to diagnose a ~7ms host gap on the speculative path that no
+existing instrument could attribute. Features:
+- Per-region `time.perf_counter()` around named engine-loop regions
+- Anomaly detection: over_attribution, outside_step, open_at_close, nested
+- Coverage reporting: "attributed X of Y ms (Z%)"
+- Self-pricing: median cost of an empty region printed with results
+- Refuses to print aggregates below `VLLM_GFX906_HOST_TIMER_MIN` samples
+
+**Directly relevant to our CPU bottleneck finding** — would show exactly
+where the ~2.4 cores/worker of CPU time goes in the engine loop.
+
+Requires: the module + integration in `vllm/v1/engine/core.py` (~15 lines).
+
+### Port candidate 2: `tools/gfx906_fence/` (28 diagnostic tools)
+
+Standalone tools that need no vLLM code changes. Highest-value:
+
+- **`hip_trace.c`** (1043 lines) — LD_PRELOAD shim interposing HIP entry
+  points (launch, graph_launch, sync, memcpy, memset, event). Reports counts,
+  means, maxima, percentiles. **Works without rocprofiler-sdk** (which
+  collects zero records on this box). Kernel-name census mode via dladdr.
+  Their comment reveals: **"555,724 eager launches per rank (~1,111 per
+  decode step) inside a step that cudagraph stats insist is FULL-graphed"** —
+  exactly the kind of host-side launch overhead that would explain our CPU
+  bottleneck on a 6-core box.
+- `capture_probe.py` — boot to graph capture without loading weights
+- `hang_snapshot.py` — catch TP worker freezes in the act
+- `pcie_bw_sampler.py` — per-GPU PCIe byte counters from amdgpu sysfs
+- `decode_byte_model.py` — decode step byte attribution per module
+- `unbilled_bill.py` — price unbilled graph node population by name
+- `ceilings.py` — byte-and-cycle performance ceilings
+- Test gates: `test_hip_trace.py`, `test_graph_inventory.sh`,
+  `test_seg_timer.sh`, `run_gates.sh`
+
+### Deployment topology difference
+
+Dodoist serves Mistral Large 5 with **TP=4 × PP=2 on 8 GPUs** (pipeline
+partition `22,18`), MTP k=2, max-model-len 1048576. We use TP=4 on 4 GPUs,
+MTP k=1, max-model-len 8192. Their topology spreads CPU load across 8
+processes instead of 4 — relevant context for our CPU bottleneck finding.
