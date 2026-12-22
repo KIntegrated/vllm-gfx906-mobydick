@@ -2221,3 +2221,64 @@ prompts per concurrency level, causing high variance (sequences finished at
 292-506 tokens instead of 512). Replaced with a single consistent prompt
 repeated — all sequences now generate exactly 512 tokens, eliminating the
 variance. All future measurements use this methodology.
+
+## 2026-12-22 (evening) — GDP mixer investigation: decay/beta projection runs eager in our fork, graph-captured in dodoist
+
+**VERDICT:** `OPEN` — identified a structural difference in the GDP attention path;
+port not yet attempted. **GATE:** ms/step A/B with `VLLM_GFX906_STEP_TIMER=1`,
+`VLLM_GFX906_ABLATE=gdp_mixer` vs production, same boot config.
+
+### What was investigated
+
+Comparing our `mistral5/amd/gdp.py` against dodoist's
+`mistral_large5/nvidia/gdp.py` to find why their no-MTP c=1 (57.0 tok/s, old
+methodology) exceeds our best c=1. Ruled out as differentiators:
+
+- **Recurrent Triton kernel**: `gdn.py` is byte-identical between forks (0 diff
+  lines). Both call the same upstream `fused_recurrent_gated_delta_rule`.
+- **`@eager_break_during_capture` on the GDP op**: both forks have it.
+- **`_use_fused_decode_prep`**: both return False under PIECEWISE mode (our
+  production config is `FULL_AND_PIECEWISE`).
+- **`fp16_gemm_skinny_gfx906`**: exists in dodoist, not in our fork, but the
+  lm_head shape (m=16384/rank at TP=4, k=3072) does not qualify for their
+  dispatch at decode (needs m>=32768 for n=2..7, or k>=16384). Not actionable
+  for NemoChonk.
+
+### The structural difference: decay/beta projection placement
+
+**Dodoist** separates the decay/beta projection into its own custom op
+`mistral_large5_gdp_decay_beta` (NOT `@eager_break_during_capture`), which runs
+**inside the compiled graph**. The eager-break op
+`mistral_large5_gdp_attention` receives pre-computed `decay, beta` as arguments
+and only runs the recurrent/conv work eagerly. Their `_decay_beta` method does
+not read attention metadata, so it is graph-capture-safe.
+
+**Ours** computes `self.w_decay_beta(hidden_states)` inside `_forward_core`,
+which is called from the `@eager_break_during_capture`-decorated
+`mistral5_amd_gdp_attention` op. The projection runs **eagerly**, outside the
+CUDA graph — paying dispatch overhead and missing graph optimizations on every
+decode step.
+
+### Port plan (not yet implemented)
+
+1. Add `_decay_beta` method to `MistralGDPAttention` (wraps `self.w_decay_beta`)
+2. Add `mistral5_amd_gdp_decay_beta` custom op (NOT eager-break) with fake_impl
+   for torch.compile
+3. Modify `mistral5_amd_gdp_attention` to take `decay, beta` as additional args
+4. Modify `_forward_core` to accept pre-computed `decay, beta` instead of
+   computing `gate_logits` internally
+5. Update `forward` to call the decay_beta op first (in-graph), split into
+   decay/beta, then pass to the eager-break attention op
+
+### Other notes
+
+- Dodoist's model implementation is significantly larger: gdp.py 2.6x,
+  sparse_mqa_triton.py 3.6x, mxfp4_routed_experts.py 3.9x ours. They use
+  `MistralLarge5ForConditionalGeneration`; we use
+  `Mistral5ForConditionalGeneration` — fundamentally different model code.
+- The ablation system (`vllm/gfx906_ablate.py`) parses its mask at import time:
+  one boot per arm (~10 min each). Read ms/step
+  (`VLLM_GFX906_STEP_TIMER=1`), never tok/s — ablating changes logits, hence
+  accept length, hence t/s confounds the measurement.
+- ROADMAP D906-7 remains OPEN: how much of the GDP mixer's ~40-46 ms
+  PIECEWISE-step cost survives under FULL cudagraph mode is still unknown.
