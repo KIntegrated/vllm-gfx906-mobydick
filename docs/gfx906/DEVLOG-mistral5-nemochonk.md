@@ -2323,3 +2323,22 @@ metadata CPU work, or lm_head placement. Not yet investigated.
 **`unaccounted` (model forward) is 65-75% of wall time** — this is where the
 GDP mixer, MoE, and attention kernels run. `attn_metadata` (CPU-side) is
 2.0-4.7 ms and also significant. `prep_inputs` and `gen_draft` are negligible.
+
+### TP imbalance investigation (follow-up to step timer entry)
+
+Ruled out as causes of the TP0/TP2 vs TP1/TP3 wall-time imbalance:
+
+- **GPU clocks under load**: all four boost identically (fclk=1278, mclk=1000,
+  sclk=1800, socclk=971 MHz). The earlier reading showing GPUs 0-2 at idle
+  clocks was taken between benchmark runs — not representative.
+- **PCIe link width/speed**: all four negotiate x16 at 16.0 GT/s (sysfs
+  `current_link_width`). rocm-smi's x8 reading is the ASPM idle state, not the
+  loaded state.
+- **NUMA**: single NUMA node (12 CPUs, all on node 0).
+
+The imbalance remains unexplained. The step timer measures wall time
+independently per rank; in a collective-synchronized system the per-step wall
+time should be identical across ranks. Either the timer's measurement
+boundaries are misaligned across ranks, or there is genuine asymmetric work
+(attention metadata CPU preparation varies 2.0-4.7 ms across ranks). Not
+actionable without deeper instrumentation.
