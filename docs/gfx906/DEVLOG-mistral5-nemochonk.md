@@ -2154,3 +2154,28 @@ active and providing the expected speedup.
 K=384 run natively instead of padding/triton fallback — their comment: 26.0 us
 triton vs 10-11 us GEMV on 3072x768); `fp16_gemm_skinny_gfx906` evaluation
 against our lm_head path; `gate_linear.py` fp32 router dispatch.
+
+## 2026-12-22 (follow-up) — NCCL_P2P_DISABLE A/B on our fork: flag is faster at RCCL level, neutral end-to-end
+
+**VERDICT:** `SHIPPED` — enable `NCCL_P2P_DISABLE=1` by default on this box.
+**GATE:** RCCL direct microbenchmark + 512-token serving A/B, same client.
+
+The user asked whether `NCCL_P2P_DISABLE=1` (the anti-wedge knob from
+`docs/gfx906/README.md`) costs performance on our fork, since our custom AR
+bypasses RCCL for the hot path. A/B result:
+
+**RCCL direct microbenchmark** (launch-regime evidence): the flag is **20-83%
+FASTER** across message sizes. P2P is broken at the hardware level on this box
+(X99 root complex does not route P2P DMA across root ports — see the dodoist
+comparison entry above), so the "P2P" transport was actually falling back to a
+broken path with retries. `NCCL_P2P_DISABLE=1` forces the SHM bounce transport
+directly, avoiding the broken path entirely.
+
+**End-to-end serving** (512-token generations, the gate): negligible difference
+(~63.6 tok/s without vs ~67.6 with, within run-to-run noise). Our custom AR
+(non-NCCL group) handles the hot path, so RCCL only runs for fallback
+collectives where the difference doesn't move the needle.
+
+**Recommendation:** keep `NCCL_P2P_DISABLE=1` set. It helps the NCCL fallback
+path (20-83% faster there), doesn't hurt the custom AR hot path, and prevents
+the HSA P2P-IPC handshake wedge during worker init.

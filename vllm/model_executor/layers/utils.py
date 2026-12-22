@@ -359,6 +359,48 @@ def _llmm1_tiny_m(weight: torch.Tensor, x_view: torch.Tensor) -> torch.Tensor | 
     return out[:, :m]
 
 
+def _gemv_m4_kchunk(k: int) -> int:
+    """Pick the largest power-of-two kchunk for the GEMV M=4 kernel.
+
+    Any K % 8 == 0 shape is supported (the kernel masks lanes past K in the
+    partial last shard), so kchunk only has to be the largest power-of-two
+    shard that keeps the grid useful. This covers K=768 (ML5's routed
+    up-projection) and K=384 (GDP o_proj), which were falling to
+    `triton_matmul` at ~2.4x the GEMV's cost.
+
+    For K that divides a legal kchunk, pick the largest divisor (full shards,
+    no masking). For K that divides none (e.g. 768, 384), pick the smallest
+    kchunk >= K so ksplit=1: one block with some lanes masked beats ksplit>1
+    (multiple shards folded sequentially in one block with fewer threads --
+    on gfx906 wave64, kchunk=512 is one wavefront vs kchunk=1024's two, and
+    the extra wavefront hides L2 latency better than the masking costs).
+    """
+    legal = (512, 1024, 2048, 4096)
+    raw = os.environ.get("VLLM_GFX906_GEMVM_KC", "").strip()
+    if raw:
+        try:
+            kc = int(raw)
+        except ValueError:
+            kc = 0
+        if kc in legal:
+            return kc
+    if os.environ.get("VLLM_GFX906_GEMVM_KC_NOSPLIT", "") == "1":
+        for kc in (4096, 2048, 1024, 512):
+            if k % kc == 0:
+                return kc
+    if k % 2048 == 0:
+        return 2048
+    if k % 1024 == 0:
+        return 1024
+    if k % 512 == 0:
+        return 512
+    # Non-divisor K: smallest kchunk >= K gives ksplit=1.
+    for kc in legal:
+        if k <= kc:
+            return kc
+    return 4096
+
+
 def _gfx906_spec_gemv_m4(
     weight: torch.Tensor, x_view: torch.Tensor
 ) -> torch.Tensor | None:
@@ -418,9 +460,11 @@ def _gfx906_spec_gemv_m4(
     # below untouched.
     if m == 5120 and 2048 <= k <= 2304:
         return None
-    if k % 1024 != 0 and k % 512 != 0:
+    # Any K % 8 == 0 shape: the kernel masks the lanes past K, so kchunk only
+    # has to be the largest power-of-two shard that keeps the grid useful.
+    if k % 8 != 0:
         return None
-    kchunk = 2048 if k % 2048 == 0 else (1024 if k % 1024 == 0 else 512)
+    kchunk = _gemv_m4_kchunk(k)
     _gfx906_kernel_env_log_once()
     _gfx906_kernel_hit_log(f"dense_gemv_m4_gfx906(m={m},k={k},kchunk={kchunk})")
     return ops.dense_gemv_m4_gfx906(weight, x_view.contiguous(), kchunk)

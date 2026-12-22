@@ -318,13 +318,18 @@ __global__ void __launch_bounds__(KCHUNK / 8)
 
   for (int sh = sh_lo; sh < sh_hi; ++sh) {
     const int k0 = sh * KCHUNK;
+    // Partial last shard: K need only be a multiple of 8, so a lane's 8-half
+    // slice is either fully inside the row or fully outside it (see the
+    // launcher). It must not load the outside one.
+    const bool inb = k0 + t * 8 < K;
 #pragma unroll
     for (int m = 0; m < M; ++m)
-      xa[m].u = *(const uint4*)(x + (int64_t)m * K + k0 + t * 8);
+      xa[m].u = inb ? *(const uint4*)(x + (int64_t)m * K + k0 + t * 8)
+                    : make_uint4(0, 0, 0, 0);
 #pragma unroll
     for (int r = 0; r < RPT; ++r) {
       const int row = row0 + r;
-      if (row >= N) continue;
+      if (row >= N || !inb) continue;
       union {
         uint4 u;
         half2 h2[4];
@@ -473,13 +478,17 @@ __global__ void __launch_bounds__(KCHUNK / 8)
 
   for (int sh = sh_lo; sh < sh_hi; ++sh) {
     const int k0 = sh * KCHUNK;
+    // Masked partial last shard - see dense_gemv_m_kernel.
+    const bool inb = k0 + t * 8 < K;
 #pragma unroll
     for (int m = 0; m < 4; ++m)
-      if (m < M) xa[m].u = *(const uint4*)(x + (int64_t)m * K + k0 + t * 8);
+      if (m < M)
+        xa[m].u = inb ? *(const uint4*)(x + (int64_t)m * K + k0 + t * 8)
+                      : make_uint4(0, 0, 0, 0);
 #pragma unroll
     for (int r = 0; r < RPT; ++r) {
       const int row = row0 + r;
-      if (row >= N) continue;
+      if (row >= N || !inb) continue;
       union {
         uint4 u;
         half2 h2[4];
@@ -639,12 +648,17 @@ __global__ void __launch_bounds__(KCHUNK / 8)
 
   for (int sh = sh_lo; sh < sh_hi; ++sh) {
     const int k0 = sh * KCHUNK;
+    // Masked partial last shard - see dense_gemv_m_kernel.
+    const bool inb = k0 + t * 8 < K;
 #pragma unroll
     for (int m = 0; m < M; ++m)
-      xa[m].u = *(const uint4*)(x + (int64_t)m * K + k0 + t * 8);
-    wa.u = *(const uint4*)(w + (int64_t)row * K + k0 + t * 8);
+      xa[m].u = inb ? *(const uint4*)(x + (int64_t)m * K + k0 + t * 8)
+                    : make_uint4(0, 0, 0, 0);
+    if (inb) {
+      wa.u = *(const uint4*)(w + (int64_t)row * K + k0 + t * 8);
 #pragma unroll
-    for (int m = 0; m < M; ++m) acc[m] += dot8_f32(wa.h2, xa[m].h2);
+      for (int m = 0; m < M; ++m) acc[m] += dot8_f32(wa.h2, xa[m].h2);
+    }
   }
 
   // Full 64-lane wavefront butterfly (masks 32..1 - mask 32 is the
@@ -1191,7 +1205,12 @@ torch::Tensor dense_gemv_m4_gfx906(torch::Tensor weight, torch::Tensor x,
   TORCH_CHECK(kchunk == 512 || kchunk == 1024 || kchunk == 2048 ||
                   kchunk == 4096,
               "kchunk must be 512, 1024, 2048 or 4096");
-  TORCH_CHECK(K % kchunk == 0, "K must be divisible by kchunk");
+  // K need not be a multiple of kchunk: the last shard is partial and every
+  // kernel masks the lanes past K. Shapes whose K is not a multiple of 512
+  // (ML5's routed up-projection K=768 and GDP o_proj K=384) otherwise fall to
+  // `triton_matmul`, which measured 26.0 us against the GEMV family's 10-11 us
+  // on the same 3072x768 shape. Only K % 8 == 0 is required, because a lane
+  // owns 8 contiguous halves and must never straddle the row end.
 
   // RPT is 2 or 4 (the packed CAS epilogue needs adjacent rows); env
   // override for micro-bench sweeps, default 2 (the M=1 K=17408 winner).
@@ -1202,7 +1221,7 @@ torch::Tensor dense_gemv_m4_gfx906(torch::Tensor weight, torch::Tensor x,
   }
   TORCH_CHECK(N % rpt == 0, "N (", N, ") not divisible by RPT (", rpt, ")");
 
-  const int ksplit = (int)(K / kchunk);
+  const int ksplit = (int)((K + kchunk - 1) / kchunk);  // ceil; tail masked
   // How the ksplit shards are folded. Two tilings:
   //
   //   CAS (grid.y = ksplit): each shard block reduces its chunk in fp32, rounds
