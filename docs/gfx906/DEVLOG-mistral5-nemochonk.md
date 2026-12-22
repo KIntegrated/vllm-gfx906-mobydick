@@ -1895,3 +1895,41 @@ quantizes BF16 checkpoint weights at load time and dispatches to
 `quant_config=None` — they'd need the W4A8 method passed explicitly.
 Expected gain ~7-9% at c=1 (dense GEMMs are ~12% of step time, W4A8 is
 2.5-4.2x standalone on those shapes).
+
+### W4A8 wiring: implemented, +5% at c=4, neutral at c=1 (2026-12-22)
+
+**VERDICT:** `SHIPPED` (behind `VLLM_GFX906_W4A8=1`, default off). **GATE:**
+client tok/s at fixed concurrency, QA 12/12 strict.
+
+Implemented `Gfx906W4A8LinearMethod` (`vllm/model_executor/layers/quantization/gfx906_w4a8.py`):
+- Quantizes BF16 checkpoint weights to offset-binary int4 at load time
+- Dispatches to `w4a8_single_gemm_gfx906` via `direct_register_custom_op`
+  with a fake_impl for torch.compile tracing
+- Wired through `Mistral5QuantConfig.get_quant_method` for `LinearBase`
+  layers; model code passes `vllm_config.quant_config` instead of `None`
+- Falls back to unquantized for K%512!=0 (o_proj K=384), non-fp16, bias
+
+**Microbench vs the gfx906 GEMV kernel** (the real production baseline, not
+rocBLAS): W4A8 is **1.7-3.4x faster** at production shapes (M=1/4,
+N=4608/3072/1024, K=3072/1024). The earlier 28-47x numbers were vs rocBLAS,
+which the model already avoids via the custom GEMV dispatch.
+
+**End-to-end results** (max_num_seqs=4, capture_sizes=[4,8,16]):
+
+| concurrency | baseline tok/s | W4A8 tok/s | delta |
+|---|---|---|---|
+| c=1 | 43.5 | 42.7 | ~0% (noise) |
+| c=2 | 63.3 | 66.3 | +5% |
+| c=4 | 89.8 | **94.4** | **+5%** |
+
+QA 12/12 strict with W4A8. VRAM saved ~1.1 GiB/GPU (int4 vs fp16 weights).
+
+**Why c=1 is neutral**: dense GEMMs are only ~12% of step time at c=1, and
+the small-M penalty dominates. The microbench speedups don't transfer because
+the GEMMs aren't the bottleneck. At c=4, the small-M penalty is amortized and
+GEMMs become a larger fraction — W4A8's +5% appears.
+
+**Key lesson**: microbench speedups on individual ops don't predict
+gained end-to-end when those ops aren't the bottleneck. The op inventory +
+concurrency scaling data is what identifies the real bottleneck (small-M
+efficiency), not isolated kernel benches.
