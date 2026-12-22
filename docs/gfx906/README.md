@@ -251,6 +251,7 @@ survived.
 | ↳ same + **DFlash2 k=7** (`syvai/…-DFlash2-W4A16` drafter) | runs end-to-end, **slower than MTP k=3 on this build** | **26.6-37.4** @1k · **38.8-40.7** @8k · **31.1** @32k · **B=4 14.1/req (56.3 aggregate)** t/s — ITL 26.7-37.5/24.6-25.8/32.2 ms | TTFT 2.88 / 19.9 / 90.2 s | KV pool **273,403** tokens (drafter weights + its own KV group cost ~155k tokens vs MTP); the 2026-10-17 `DFLASH2-GATE` 73.2 t/s record was the 0.31 line at maxlen 16384 without the VL tower — like-for-like re-check is open |
 | **Qwen3.6-27B / 3.6-35B-A3B** (fp16) | **not supported** | — | — | 52/67 GB fp16 checkpoints do not fit a 32 GB card; 3.6 GGUF only used as a llama.cpp reference point |
 | small AWQ models (e.g. Qwen3.5-9B-AWQ, 0.8B) | supported | — | 590–1483 (9B, eager) | fine on ≤0.85 util; FA prefill benchmarks in top-level README |
+| **NemoChonk-Nano-95B-A7B-Preview** (Mistral-5 MoE, MXFP4, 95B/7B active) | **supported (2026-12-21), TP=4 on 4× MI50** | **c=1: 35.4 tok/s · c=4: 118.9 tok/s** (median of 3 runs, 2026-12-22, 32GB RAM) | — | TP=4, MTP k=1, fp32 lm_head, FULL_AND_PIECEWISE, capture `[4,8,16]`, maxlen 8192, bt2048, util 0.90, `VLLM_GFX906_W4A8=1`. Boot 408s (32GB RAM) vs 477s (15GB). Root cause of step time: `wait_model` = 97% of EngineCore host time — IPC+CPU scheduling overhead on 6-core i7-6850K (4 workers at ~220% CPU each). CPU upgrade is highest-leverage next step. Records: `DEVLOG-mistral5-nemochonk.md` |
 
 
 ## Contents of this directory

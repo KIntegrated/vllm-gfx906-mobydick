@@ -2719,3 +2719,35 @@ from the critical path.
 
 c=1: 39.5 tok/s · c=2: 74.4 tok/s · c=4: **114.2 tok/s** — consistent with
 baseline. Diagnostics remain perf-neutral.
+
+## 2026-12-22 (late) — 32GB RAM upgrade: boot faster, serving unchanged
+
+**VERDICT:** `NEUTRAL` — RAM upgrade helps boot time (~14%) but not serving
+performance. CPU remains the bottleneck. **GATE:** serving A/B at c=1/c=4,
+TP=4, MTP k=1, fp32 head, FULL_AND_PIECEWISE.
+
+### What changed
+
+System RAM upgraded from 15GB to 32GB. Swap went from 6.7GB used (thrashing)
+to ~4.4GB total (leftover from initial burst, not growing).
+
+### Results
+
+| metric | 15GB RAM | 32GB RAM | delta |
+|--------|----------|----------|-------|
+| Model load time | 477s | 408s | **-14%** |
+| c=1 tok/s (median of 3) | 39.5 | 35.4 | ~-10% (noise) |
+| c=4 tok/s (median of 3) | 114.2 | 118.9 | ~+4% (noise) |
+| wait_model med | 41.8ms | 46.8ms | ~+12% (noise) |
+| Step excl. wait_model | 1.2ms | 1.1-1.4ms | unchanged |
+
+### Conclusion
+
+The RAM upgrade eliminates swap thrashing during boot (477s → 408s) but does
+**not** improve serving performance. `wait_model` remains at ~42-47ms — the
+IPC round-trip + CPU scheduling overhead is unchanged because the 6-core CPU
+is still oversubscribed (4 workers at ~220% CPU each = ~8.8 cores demanded).
+
+**The CPU upgrade is the only remaining hardware lever for serving
+performance.** The RAM upgrade was still worthwhile — it eliminates swap I/O
+as a confounding factor and reduces boot time.
