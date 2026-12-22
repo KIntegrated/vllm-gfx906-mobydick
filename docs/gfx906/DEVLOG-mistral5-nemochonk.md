@@ -1845,3 +1845,19 @@ more graph sizes to pick from. At c=1 with k=3, the verify batch is M=4, which
 maps to the size-4 graph. The improvement is likely from reduced capture
 overhead or better graph selection — within boot-to-boot noise but
 consistently reproduced across two boots.
+
+### Padding hypothesis: REJECTED (capture_sizes=[8,16] test)
+
+Tested whether forcing M=4 verify to pad to M=8 (by omitting size 4 from
+capture sizes) would improve GPU utilization enough to offset the wasted
+compute:
+
+| capture sizes | c=1 tok/s | c=1 ms/step | c=2 tok/s |
+|---|---|---|---|
+| [4,8,16] | **43.5** | **47.3** | 63.3 |
+| [8,16] (pad M=4→8) | 35.3 | 58.7 | 60.4 |
+
+**Padding is worse** — the wasted compute on padding tokens outweighs any
+utilization benefit. The engine likely falls back to a less efficient path
+when the exact capture size is missing, rather than cleanly padding. Exact
+capture sizes matching the verify batch are optimal.
