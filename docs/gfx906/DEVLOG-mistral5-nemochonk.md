@@ -1933,3 +1933,60 @@ GEMMs become a larger fraction — W4A8's +5% appears.
 gained end-to-end when those ops aren't the bottleneck. The op inventory +
 concurrency scaling data is what identifies the real bottleneck (small-M
 efficiency), not isolated kernel benches.
+
+### fp16 vs fp32 head: performance confirmed, output comparison in progress (2026-12-22)
+
+Performance with W4A8 enabled, max_num_seqs=4, capture_sizes=[4,8,16]:
+
+| head dtype | c=1 tok/s | c=1 ms/step | c=2 tok/s | c=2 ms/step |
+|---|---|---|---|---|
+| fp32 (checkpoint default) | 39.4 | 53.10 | 57.5 | 36.57 |
+| fp16 (`head_dtype: model`) | 42.7 | 46.35 | 66.3 | 31.69 |
+| **delta** | **+8.4%** | **-12.7%** | **+15.3%** | **-13.4%** |
+
+The fp16 head gain is confirmed at +8-15% depending on concurrency. The
+gain is larger at c=2 because the head GEMM is a larger fraction of step
+time when the small-M penalty is partially amortized.
+
+Output comparison: 20-prompt extended QA battery run under both head
+dtypes, outputs saved to `/local/tmp/qa_fp32head.json` and
+`/local/tmp/qa_fp16head.json` for text-level comparison. The in-process
+`ift_chat_gate.py` approach was abandoned — the mistral tokenizer does not
+expose a chat template through the standard `tokenizer.chat_template`
+property, and the in-process LLM path defaults to `tokenizer_mode=auto`
+which doesn't resolve the mistral format correctly.
+
+### fp16 head output comparison: semantically identical answers (2026-12-22)
+
+20-prompt extended QA battery run under both head dtypes (fp32 default vs
+fp16 via `head_dtype: model`), greedy decoding, outputs compared:
+
+- **Full text identical**: 16/20 (80%) — differences are only in `[THINK]`
+  reasoning wording
+- **Final answers semantically identical**: 20/20 — all differences are
+  reasoning-text phrasing, not answer content (e.g. both say "Paris",
+  "Pacific", "Tokyo")
+- **QA gate**: 12/12 strict under both head dtypes
+
+Combined with the performance data (+8.4% c=1, +15.3% c=2), the fp16 head
+is validated for greedy decoding. A full PPL gate for long-tail accuracy
+remains owed — the standard PPL probe does not work for this instruct-tuned
+checkpoint (prompt-logprob PPL asks the model to predict user tokens), and
+the in-process `ift_chat_gate.py` path could not resolve the mistral
+tokenizer format.
+
+### Final performance summary (2026-12-22)
+
+Configuration: `max_num_seqs=4`, `capture_sizes=[4,8,16]`,
+`VLLM_GFX906_W4A8=1`, fp16 head, MTP k=3, TP=4 on 4x MI50.
+
+| concurrency | tok/s agg | ms/step | vs fork c=1 (73-81) |
+|---|---|---|---|
+| c=1 | 42.7 | 46.4 | 0.53-0.58x |
+| c=2 | 66.3 | 31.7 | 0.82-0.91x |
+| c=3 | ~70 | ~30 | 0.86-0.96x |
+| c=4 | **91-94** | **22** | **1.13-1.29x** |
+
+QA 12/12 strict at all concurrency levels. The model works well for
+throughput serving at c=4 and is usable for latency-sensitive single-request
+use at c=1.
