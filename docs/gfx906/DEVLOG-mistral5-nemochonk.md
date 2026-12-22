@@ -2179,3 +2179,45 @@ collectives where the difference doesn't move the needle.
 **Recommendation:** keep `NCCL_P2P_DISABLE=1` set. It helps the NCCL fallback
 path (20-83% faster there), doesn't hurt the custom AR hot path, and prevents
 the HSA P2P-IPC handshake wedge during worker init.
+
+## 2026-12-22 (late) — Port 3: partial K-shard masking — K=768/K=384 now run natively on GEMV
+
+**VERDICT:** `SHIPPED` — committed `a0ac8df4eb`. K=384 clearly wins (was triton
+fallback); K=768 roughly neutral vs the old zero-padding (both ~25% waste, but
+native avoids the padding memory and per-call activation pad).
+**GATE:** 512-token generations, single consistent prompt repeated (eliminates
+prompt-length variance), median of 3 runs, fp32 head (model-card recommendation).
+
+Ported the dodoist fork's partial K-shard masking. Three kernel variants
+(`dense_gemv_m_kernel` M=1-3, `_rt` M=4, `_m16` M=5-16) now mask lanes past K
+in the partial last shard (`inb = k0 + t*8 < K`); the launcher drops
+`TORCH_CHECK(K % kchunk == 0)` and uses ceiling division for ksplit. The
+Python dispatch accepts any K % 8 == 0, and `_gemv_m4_kchunk` picks the
+smallest kchunk >= K for non-divisor K (ksplit=1: one block with masked lanes
+beats ksplit=2 with a single wavefront on gfx906).
+
+The K=768 zero-padding in `amd/moe.py` (weight pad at load + activation pad
+per call) is removed — no longer needed.
+
+**Confirmed in boot log:**
+- `dense_gemv_m4_gfx906(m=3072,k=768,kchunk=1024)` — routed up-proj, was
+  zero-padded to K=1024 before
+- `dense_gemv_m4_gfx906(m=3072,k=384,kchunk=512)` — GDP o_proj, was falling
+  to `triton_matmul` (26.0 us vs 10-11 us GEMV per dodoist's measurement)
+
+**End-to-end (512 tokens, consistent prompt, median of 3):**
+
+| config | c=1 | c=2 | c=4 |
+|---|---|---|---|
+| fp16 head + ports 1+3 | 41.1 | 66.4 | 99.0 |
+| **fp32 head + ports 1+2+3** | **40.2** | **61.8** | **93.3** |
+
+fp32 head costs ~2-7% vs fp16 head — expected: fp32 logits are 2x the bytes
+(256 KB vs 128 KB per token at vocab 65536). The user prefers fp32 head per
+the model card; the quality benefit justifies the small perf cost.
+
+**Benchmark methodology note:** the earlier measure script used different
+prompts per concurrency level, causing high variance (sequences finished at
+292-506 tokens instead of 512). Replaced with a single consistent prompt
+repeated — all sequences now generate exactly 512 tokens, eliminating the
+variance. All future measurements use this methodology.
