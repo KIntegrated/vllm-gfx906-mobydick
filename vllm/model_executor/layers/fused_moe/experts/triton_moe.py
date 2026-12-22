@@ -383,6 +383,45 @@ class TritonExperts(LoRAExpertsMixin, mk.FusedMoEExpertsModular):
             hidden_states, w1, w2, topk_ids
         )
 
+        # gfx906 FP16 MoE GEMV fast path (ported from project-906, Apache-2.0).
+        # 2-kernel Triton replacement for the align+gemm+silu+gemm+sum chain
+        # at decode M<=4. Includes topk_ids=-1 padding guard for
+        # PaddedStandard format / CUDA-graph capture.
+        N_half = w2.shape[2]
+        if (
+            1 <= num_tokens <= 4
+            and hidden_states.dtype == torch.float16
+            and w1.dtype == torch.float16
+            and w2.dtype == torch.float16
+            and activation == MoEActivation.SILU
+            and not apply_router_weight_on_input
+            and expert_map is None
+            and self.quant_dtype is None
+            and self._lora_context is None
+            and N_half <= 512
+            and (N_half & (N_half - 1)) == 0
+            and N_half % 8 == 0
+            and K % 128 == 0
+            and K % 16 == 0
+            and w1.shape[1] == 2 * N_half
+        ):
+            from vllm.model_executor.layers.fused_moe.gfx906_fp16_moe_gemv import (
+                fp16_moe_gemv_enabled,
+                run_fp16_moe_gemv,
+            )
+
+            if fp16_moe_gemv_enabled():
+                run_fp16_moe_gemv(
+                    output,
+                    hidden_states,
+                    w1,
+                    w2,
+                    topk_weights,
+                    topk_ids,
+                    mid_buf=workspace13,
+                )
+                return
+
         if global_num_experts == -1:
             global_num_experts = E
 
