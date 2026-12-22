@@ -236,13 +236,14 @@ class MistralGDPAttention(GatedDeltaNetAttention):
             self.hidden_size,
             [*qkv_dims, self.output_dim],
             bias=False,
-            quant_config=None,
+            quant_config=vllm_config.quant_config,
             prefix=f"{prefix}.wqkv_gate",
         )
         self.w_decay_beta = MergedColumnParallelLinear(
             self.hidden_size,
             [self.num_v_heads, self.num_v_heads * self.num_householder],
             bias=False,
+            quant_config=vllm_config.quant_config,
             prefix=f"{prefix}.w_decay_beta",
         )
         self.o_proj = RowParallelLinear(
@@ -251,7 +252,7 @@ class MistralGDPAttention(GatedDeltaNetAttention):
             bias=False,
             input_is_parallel=True,
             reduce_results=reduce_results,
-            quant_config=None,
+            quant_config=vllm_config.quant_config,
             prefix=f"{prefix}.o_proj",
         )
         self.conv1d = MergedColumnParallelLinear(

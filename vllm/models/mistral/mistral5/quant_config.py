@@ -83,5 +83,19 @@ class Mistral5QuantConfig(QuantizationConfig):
         if isinstance(layer, LinearBase):
             if self.mxfp8_linears:
                 return build_linear_method(self, "MXFP8", prefix)
+            import os
+
+            if (
+                os.environ.get("VLLM_GFX906_W4A8", "0") == "1"
+                and current_platform.is_rocm()
+            ):
+                from vllm.platforms.rocm import on_gfx906
+
+                if on_gfx906():
+                    from vllm.model_executor.layers.quantization.gfx906_w4a8 import (
+                        Gfx906W4A8LinearMethod,
+                    )
+
+                    return Gfx906W4A8LinearMethod()
             return UnquantizedLinearMethod()
         return None

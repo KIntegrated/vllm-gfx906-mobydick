@@ -135,7 +135,7 @@ class MistralLatentMoE(nn.Module):
             hidden_size,
             latent_size,
             bias=False,
-            quant_config=None,
+            quant_config=quant_config,
             prefix=f"{prefix}.routed_expert_down_proj",
         )
         self.routed_expert_norm = RMSNorm(latent_size, eps=config.rms_norm_eps)
@@ -143,7 +143,7 @@ class MistralLatentMoE(nn.Module):
             latent_size,
             hidden_size,
             bias=False,
-            quant_config=None,
+            quant_config=quant_config,
             prefix=f"{prefix}.routed_expert_up_proj",
         )
         # K here is the latent (768), not a multiple of 512. The gfx906 GEMV-family
