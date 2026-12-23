@@ -80,8 +80,11 @@ vulnerability process.
   `REFRIGERATOR.md` for parked items). Read the kernel notes before
   writing or modifying gfx906 kernels or interpreting kernel benchmarks.
   **Clocks/DVFS**: read [`docs/gfx906/dvfs-mi50.md`](docs/gfx906/dvfs-mi50.md)
-  before trusting any standalone benchmark (idle mclk 350 MHz vs 1 GHz under
-  load; ATen `mm` standalone ≠ the production dispatch — see the "standalone-≠production trap").
+  before trusting any standalone benchmark or ablation-arm delta (idle mclk
+  350 MHz vs 1 GHz under load; light-load ablated boots downclock and inflate
+  their spans; ATen `mm` standalone ≠ the production dispatch — see the
+  "standalone-≠production trap"). Pin clocks with `docs/gfx906/gfx906_perf.sh`
+  for arm sessions that compare against production.
   **Profiling methods**: same doc has the official-vLLM-vs-CUDA-event-harness
   comparison + verdict (harness stays: only per-module GPU-time method on this
   host; nsys untested/absent). Full process → skill

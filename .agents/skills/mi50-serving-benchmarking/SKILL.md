@@ -87,10 +87,15 @@ Rules that make the sample comparable:
 - **Interleave arms** (A,B,B,A) or repeat the first arm last. Sequential arms
   confound order with the variable; a same-boot re-run of one build gave
   −0.37 accept (~10 %) as a pure order/elapsed effect.
-- **Sample mclk** during the window (`rocm-smi --showclocks`). Idle is 350 MHz,
-  burst 800, sustained 1000 — a 60 s decode ramps, a 5 s one may not. There is
-  no passwordless `sudo` here, so `docs/gfx906/gfx906_perf.sh on` is not
-  available to an agent: ramp with sustained load and state the clock.
+- **Sample clocks** during the window (`rocm-smi --showclocks`, or per-card
+  `pp_dpm_mclk`/`pp_dpm_sclk` per dvfs-mi50.md). Idle is mclk 350 MHz /
+  sclk 938 MHz, sustained load pegs mclk 1000 / sclk 1800 — a 60 s decode
+  ramps, a 5 s one may not, and **light-load (ablated) boots downclock**
+  (measured sclk 1556/1339 vs pegged 1800, 2026-12-23). Passwordless `sudo`
+  works on this box (verified 2026-12-23): pin with
+  `sudo docs/gfx906/gfx906_perf.sh on` (release `off`, check `status`) for
+  any measurement that compares against production, and state the clock
+  either way.
 - **State the context length and max-model-len.** Decode at 1k/8k/32k differs
   (ITL 20 → 26 ms measured on the same arm).
 
@@ -152,3 +157,42 @@ routes are closed (rocprofv3 gives no Triton records, the torch profiler is bann
 capture, so you get per-step op counts, a weight-byte-ranked GEMM shape histogram, and the
 ATen population ranked by bytes moved. Rank by bytes, then bench the shortlist with graph
 replay — its counts and bytes are *proxies for what to measure*, never times themselves.
+
+## 8. Ablation arms (`VLLM_GFX906_ABLATE`) and step-span attribution
+
+Seams live in `vllm/gfx906_ablate.py` (arm list there); boots via
+`docs/gfx906/_boot_nemochonk_tp4.sh` (encodes the anti-wedge env, fp32
+lm_head, capture sizes, and the cache hygiene below). Measured 2026-12-23 on
+NemoChonk TP=4; rules below are the ones that were violated before.
+
+1. **Clean cache per arm boot.** A torch-compile cache hit replays the
+   production graph and the seam Python never runs — the banner prints
+   ACTIVE but span == baseline (cache-inert arm). The boot wrapper clears
+   `~/.cache/vllm/torch_compile_cache` whenever `VLLM_GFX906_ABLATE` is set
+   and touches `/local/tmp/ABLATION_CACHE_DIRTY`; a production boot that
+   finds the marker clears again. Never boot production on ablated graphs.
+2. **Verify the seam fired.** The banner only proves env parsing. Run the QA
+   probe (`docs/gfx906/_qa_probe.py <port>`) against the ablated
+   server: degenerate output = seams fired. An arm that "measures" nothing
+   is worse than no arm.
+3. **Read `span=` medians, never tok/s.** Under ablation the model is
+   broken, so acceptance (and therefore tok/s) is confounded — c=4 tok/s can
+   even rise. `span=` is the device event pair; `wall=` is host dispatch
+   only under FULL cudagraph mode. Tools: `_ablate_measure.py` (one long
+   request, prefers span, falls back to wall) and `_span_phases.py`
+   (assigns span lines to alternating-concurrency bench phases via
+   timestamps — **use medians**, boundary bleed ±1 s contaminates means).
+4. **Same-session arm sets.** Boot-to-boot drift is model-specific
+   (NemoChonk same-day: ~0.1–0.2 ms; dense-27B measured ~4.8 ms —
+   DEVLOG-step-timer.md). Cross-session arm arithmetic (mixing an arm
+   measured last week with today's baseline) is unreliable at ms scale.
+5. **Pin clocks for arms compared against production.** Light-load ablated
+   boots downclock (measured sclk 1556/1339 = 74–86% of the pegged 1800,
+   mclk 800–1000 vs 1000), which inflates their spans: arm-vs-baseline
+   deltas are **underestimates**, and out-of-seam savings get masked (a
+   3.6 ms production saving showed as 0.6 ms under a `moe_experts` arm).
+   `sudo docs/gfx906/gfx906_perf.sh on` before the arm set, `off` after.
+   Without pinning, the trustworthy quantities are differences *between*
+   ablated boots (similar load → similar clocks), not vs production.
+6. **Sample clocks during every bench** (`rocm-smi --showclocks` every 2 s
+   into a log) and record the clock state with the numbers.

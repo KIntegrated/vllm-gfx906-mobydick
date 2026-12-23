@@ -13,6 +13,14 @@ prefill. ``steps`` in the report is cumulative, so filtering on it is exactly th
 Run the arm with ``VLLM_GFX906_STEP_TIMER_EVERY=20`` so a 512-token request yields
 many windows.
 
+Metric: prefers ``span=`` (the device event pair) when the timer emits it and
+falls back to ``wall=``. Under FULL cudagraph mode ``wall`` is host dispatch
+only and must not be quoted as GPU time (DEVLOG-step-timer.md). For benches
+that alternate concurrencies per rep, use ``_span_phases.py`` instead -- this
+tool assumes one long request. Sample clocks during the bench and pin them
+(``gfx906_perf.sh on``) for arms compared against production: light-load
+ablated boots downclock and inflate their spans (dvfs-mi50.md).
+
 Usage: _ablate_measure.py --log <server.log> --model <served-name> [--min-steps 60]
 [--max-tokens 512] [--url http://127.0.0.1:8000]
 
@@ -28,10 +36,13 @@ import statistics
 import time
 import urllib.request
 
-# steps=20 wall=52.34 ms/step prep_inputs=0.08 attn_metadata=2.00 gen_draft=16.45
+# steps=40 window=20 wall=6.70 ms/step span=16.48 span_p95=42.78 span_n=19 \ 
+#   mode=host-only prep_inputs=0.06 attn_metadata=1.94 gen_draft=0.65 unaccounted=4.05
+# (window=/span= are optional -- older timer lines lack them)
 LINE = re.compile(
-    r"steptimer: steps=(\d+) wall=([\d.]+) ms/step\s+"
-    r"prep_inputs=([\d.]+) attn_metadata=([\d.]+) "
+    r"steptimer: steps=(\d+)(?: window=\d+)? wall=([\d.]+) ms/step"
+    r"(?: span=([\d.]+))?"
+    r".*?prep_inputs=([\d.]+) attn_metadata=([\d.]+) "
     r"gen_draft=([\d.]+) unaccounted=(-?[\d.]+)"
 )
 RANK = re.compile(r"\((?:Worker_TP\d*|Worker|APIServer) pid=(\d+)\)")
@@ -81,21 +92,28 @@ def scrape_spec(url_base: str) -> tuple[float, float]:
 
 def collect(
     path: str, min_steps: int
-) -> dict[int, list[tuple[float, tuple[float, ...]]]]:
+) -> tuple[dict[int, list[tuple[float, tuple[float, ...]]]], bool]:
     by_rank: dict[int, list[tuple[float, tuple[float, ...]]]] = {}
+    used_span = False
     with open(path, errors="ignore") as f:
         for line in f:
             m = LINE.search(line)
             if not m:
                 continue
-            steps, wall = int(m.group(1)), float(m.group(2))
+            g = m.groups()
+            steps = int(g[0])
             if steps < min_steps:  # prefill-contaminated window
                 continue
+            wall = float(g[1])
+            # span (device event pair) is the GPU metric; wall is host dispatch.
+            used_span = used_span or g[2] is not None
+            metric = float(g[2]) if g[2] is not None else wall
+            regions = (wall, float(g[3]), float(g[4]), float(g[5]), float(g[6]))
             rank = RANK.search(line)
             by_rank.setdefault(int(rank.group(1)) if rank else 0, []).append(
-                (wall, tuple(float(g) for g in m.groups()[1:]))
+                (metric, regions)
             )
-    return by_rank
+    return by_rank, used_span
 
 
 def main() -> None:
@@ -125,10 +143,13 @@ def main() -> None:
             f"  true: {wall * 1000 / max(1, a.max_tokens):.2f} ms/token"
             " (no spec-decode counter delta)"
         )
-    by_rank = collect(a.log, a.min_steps)
+    by_rank, used_span = collect(a.log, a.min_steps)
     if not by_rank:
         print(f"  NO timer windows with cumulative steps >= {a.min_steps}")
         raise SystemExit(1)
+    metric_name = (
+        "span (device)" if used_span else "wall (host dispatch -- NOT GPU time)"
+    )
 
     all_walls: list[float] = []
     print(f"  {'rank pid':>10} {'n':>3} {'median':>8} {'min':>7} {'max':>7}")
@@ -142,7 +163,7 @@ def main() -> None:
     med = statistics.median(all_walls)
     spread = max(all_walls) - min(all_walls)
     print(
-        f"  ms/step: median {med:.2f}  (n={len(all_walls)} windows, "
+        f"  ms/step [{metric_name}]: median {med:.2f}  (n={len(all_walls)} windows, "
         f"range {min(all_walls):.2f}-{max(all_walls):.2f} = {spread:.2f} ms)"
     )
     # r[1] == (wall, prep_inputs, attn_metadata, gen_draft, unaccounted); wall is above.

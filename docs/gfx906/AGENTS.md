@@ -59,6 +59,18 @@ gate** — they have repeatedly failed to transfer to serving.
   `_bench_gfx906.py` A/B is authoritative. Keep the exact config (pp/tg,
   samples, `BENCH_MAX_SEQS`, GPU util) with every number.
 - **Never** judge a kernel change on perf alone without the serving A/B.
+- **Ablation arms** (`VLLM_GFX906_ABLATE`, seams in `vllm/gfx906_ablate.py`):
+  clear the compile cache per arm boot (a cache hit replays the production
+  graph and the seam never runs — cache-inert arms read span == baseline
+  with the banner ACTIVE); run the arm set **same-session** (cross-boot
+  arithmetic is unreliable); verify the seam actually fired (QA probe on the
+  ablated server — the banner only proves env parsing); read `span=`
+  **medians**, never tok/s (acceptance is confounded under ablation); and
+  **pin clocks** (`gfx906_perf.sh on`) or compare only between ablated boots —
+  light-load ablated boots downclock and inflate spans, so arm-vs-baseline
+  deltas are underestimates (dvfs-mi50.md). Tools: `_ablate_measure.py`,
+  `_span_phases.py`, `_boot_nemochonk_tp4.sh`; full protocol in the
+  `mi50-serving-benchmarking` skill §8.
 
 ## Entry shape (per experiment/session)
 

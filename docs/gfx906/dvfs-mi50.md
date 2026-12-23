@@ -102,6 +102,31 @@ standard — needs validation at 2–3 context lengths before that.
 
 Reference implementation: `/local/tmp/mtp1/syv3_gemv_standalone.py`.
 
+## Ablation boots downclock — arm deltas vs production are underestimates (measured 2026-12-23)
+
+Serving-bench clock sampling (NemoChonk-95B TP=4, `rocm-smi --showclocks` every 2 s
+during each bench, logs in the session record): a **production** decode bench runs
+mostly pegged (sclk 1800/1711 MHz, mclk 1000 MHz), but **light-load ablated boots**
+(`VLLM_GFX906_ABLATE` arms, roughly half the step work) run substantially at
+**sclk 1556/1339 MHz (74–86 % of max) and mclk 800–1000 MHz**. Consequences:
+
+- Arm costs derived as baseline − span_arm are **underestimates** (the ablated
+  span is clock-inflated), and **out-of-seam savings get masked**: a 3.6 ms
+  production saving (gate-GEMM port) showed as only 0.6 ms under a `moe_experts`
+  arm boot. An apparent "the code got faster inside the seam region" between
+  sessions is usually this artifact, not a code change.
+- The bias on derived quantities that mix several ablated spans (e.g. a
+  double-count correction) has an indeterminate sign — treat them as indicative.
+- **Rule:** pin clocks for arm sessions that compare against production —
+  `sudo docs/gfx906/gfx906_perf.sh on` (passwordless sudo verified 2026-12-23;
+  `off` releases, `status` checks) — or compare only *between* ablated boots
+  (similar load → similar clocks). Extend the §PROPOSED hard gate to **sclk**,
+  not just mclk: gate on the active level of `pp_dpm_sclk` too, and sample
+  clocks during every bench (record the clock state with the numbers).
+- Boot-to-boot drift is model-specific: the ~4.8 ms floor (DEVLOG-step-timer.md)
+  was dense-27B; NemoChonk same-day drift between identical production boots was
+  ~0.1–0.2 ms. Cross-session arm arithmetic stays unreliable regardless.
+
 ## Profiling methods — official vLLM vs our CUDA-event harness
 
 Compared 2026-09-04 (boot U) against the upstream docs
