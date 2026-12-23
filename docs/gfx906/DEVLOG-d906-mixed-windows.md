@@ -4,9 +4,11 @@
 > roadmap D906-5, issue #96. Source: `DodoidOfficial/project-906`
 > (Apache-2.0), changes to `vllm/v1/core/sched/scheduler.py` (~57 lines).
 
-**VERDICT:** `OPEN` — code ported, pending serving A/B. **GATE:** serving
-A/B with mixed prefill/decode workload at `VLLM_GFX906_MIXED_WINDOWS=1` vs
-`=0`. Default OFF.
+**VERDICT:** `NEUTRAL` — measured A/B shows marginal TTFT improvement
+(~7-8% short prefill, ~6% long prefill min) offset by decode throughput cost
+(~4% short, ~8.7% long). Not worth enabling by default on this workload.
+**GATE:** serving A/B with mixed prefill/decode workload at
+`VLLM_GFX906_MIXED_WINDOWS=1` vs `=0`. **Measured 2026-12-23.**
 
 ## HYPOTHESIS
 
@@ -96,5 +98,39 @@ not scheduling efficiency. This feature targets a different bottleneck.
 
 ## Evidence
 
-Code ported and syntax-verified. Serving A/B pending — requires a mixed
-prefill/decode workload to exercise the window switching.
+**Serving A/B measured 2026-12-23** on NemoChonk-Nano-95B, TP=4, MTP k=1,
+fp32 head, FULL_AND_PIECEWISE, max-num-seqs=8, 32GB RAM. Mixed windows
+config: `VLLM_GFX906_MIXED_WINDOWS=1`, `PREFILL_MS=500`, `DECODE_MS=500`,
+`WAIT_PRIORITY_MS=50`. Benchmark: `/local/tmp/mixed_bench.py` +
+`/local/tmp/mixed_bench_long.py`.
+
+### Short prefill (~10 tokens), 3 decode + prefill every 2s
+
+| Metric | Baseline OFF | Mixed ON | Delta |
+|--------|-------------|----------|-------|
+| Decode tok/s/req | 30.3 (3 runs) | 29.0 (2 runs) | **-4%** |
+| Prefill TTFT avg | 0.55s | 0.51s | **-7%** |
+| Prefill TTFT min | 0.48s | 0.44s | **-8%** |
+| Prefill TTFT max | 0.64s | 0.61s | **-5%** |
+
+### Long prefill (400 tokens), 3 decode + prefill every 3s
+
+| Metric | Baseline OFF | Mixed ON | Delta |
+|--------|-------------|----------|-------|
+| Decode tok/s/req | 30.9 | 28.2 | **-8.7%** |
+| Prefill TTFT avg | 0.69s | 0.68s | -1% (noise) |
+| Prefill TTFT min | 0.67s | 0.63s | **-6%** |
+| Prefill TTFT max | 0.75s | 0.72s | **-4%** |
+
+### Verdict: NEUTRAL
+
+The TTFT improvement is real but modest (~6-8%), and the decode throughput
+cost (~4-9%) offsets it. With long prefills, the window-switching overhead
+costs more decode throughput than the interference it avoids. This is
+consistent with our bottleneck being CPU/IPC-bound (wait_model = 97% of step
+time), not scheduling-bound. The feature targets a different bottleneck than
+the one limiting our serving performance.
+
+Dodoist uses this feature with much longer prefills (1M context,
+`--long-prefill-token-threshold 512`) where prefill/decode interference is
+more severe. Our 8K context workload doesn't exercise the same regime.
