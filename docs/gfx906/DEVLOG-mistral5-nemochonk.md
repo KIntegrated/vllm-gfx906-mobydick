@@ -1576,3 +1576,28 @@ consistent-prompt protocol, med of 3, TP=4 MTP k=1.
 VERDICT: SHIPPED — gate-GEMM port (dodoid config + tier 6a): c=1 66.4→79.5
 tok/s (beats dodoid 72.1), c=4 152.2→164.5 (dodoid 174.5), span 21.0/34.0 →
 17.1/30.4 ms, acceptance and QA intact.
+
+### Addendum 6: GDP mixer priced like-for-like — ours 7.55/10.6 ms vs theirs 6.25/9.05 ms (~1.3-1.6 ms gap)
+- Scope correction first: our `gdp_mixer` arm sits inside the mixer op (preps
+  + recurrent kernel only; qkv/norms/o_proj still run) while dodoid's
+  `gdp_mixer` seam replaces the whole `self_attn` call at the decoder-layer
+  call site. Added `gdp_full` (commit 43d1a7c363) at our call site mirroring
+  their scope exactly.
+- Our `gdp_mixer` (inner scope, log gap_our_b3_gdp.log, B3 baseline
+  17.1/30.4): span 13.6/26.8 → inner mixer = **3.5 ms c=1 / 3.6 ms c=4**.
+- dodoid `gdp_mixer` (full call scope, patched on() + clean cache, log
+  gap_d906_abl_gdp.log, 608 timer lines): span ~10.35/~17.55 vs baseline
+  16.6/26.6 → full GDP attention = **6.25 ms c=1 / 9.05 ms c=4** (34% of
+  their c=4 step).
+- Our `gdp_full` (scope-matched, log gap_our_b3_gdpfull.log): span ~9.55/
+  ~19.8 vs B3 17.1/30.4 → full GDP attention = **7.55 ms c=1 / 10.6 ms c=4**.
+- **Like-for-like GDP gap: ~1.3 ms c=1 / ~1.55 ms c=4** — ~41% of the
+  remaining 3.8 ms c=4 gap. Updated remaining-gap map (c=4): GDP ~1.55 ms,
+  family ARs ~1.4 ms (ours 3.5 vs theirs ~2.1, rough), family
+  prep/scaffolding residual ~0.4 ms (post-gate estimate), non-family rest
+  ~0.45 ms. Apply and non-family ARs measure equal between forks.
+- Their `call_row_parallel` (sp_residual.py) checked and exonerated: active
+  only in SP-residual mode, which their boot log confirms is off
+  ("SP residual (gemm_rs) off ... not an SM100-family CUDA device"); falls
+  through to `linear(x)` like ours. Shared-expert w1/w2 structure identical
+  (ColumnParallel + RowParallel, reduce_results=True both).
