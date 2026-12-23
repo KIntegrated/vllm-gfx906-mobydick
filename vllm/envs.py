@@ -1743,8 +1743,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_GFX906_W8A16_INT8": lambda: os.environ.get("VLLM_GFX906_W8A16_INT8", "0") == "1",
     # w8a16 int8 CUDA-byte-load GEMV
     "VLLM_GFX906_W8A16_INT8_CUDA": lambda: os.environ.get("VLLM_GFX906_W8A16_INT8_CUDA", "0") == "1",
-    # W4A8 MoE prefill kernel (ported from project-906, default OFF pending PPL A/B)
+    # W4A8 MoE prefill kernel (ported from dodoid project-906, default OFF pending PPL A/B)
     "VLLM_GFX906_W4A8_MOE_PREFILL": lambda: os.environ.get("VLLM_GFX906_W4A8_MOE_PREFILL", "0") == "1",
+    # FP16 MoE GEMV fast path for unquantized FP16 MoE at M<=4 (ported from dodoid project-906, default OFF)
+    "VLLM_GFX906_FP16_MOE_GEMV": lambda: os.environ.get("VLLM_GFX906_FP16_MOE_GEMV", "0") == "1",
     # EngineCore host-region timer (diagnostic only, no compile impact)
     "VLLM_GFX906_HOST_TIMER": lambda: os.environ.get("VLLM_GFX906_HOST_TIMER", "0") == "1",
     "VLLM_GFX906_HOST_TIMER_EVERY": lambda: os.getenv("VLLM_GFX906_HOST_TIMER_EVERY"),
