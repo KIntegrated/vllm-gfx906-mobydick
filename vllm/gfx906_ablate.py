@@ -92,8 +92,10 @@ production run)
     gdp_recurrent
             only the FLA recurrent kernel inside ``gated_delta_net_decode`` --
             the householder expansion and every prep around it still run.
-            Mirrors dodoid's ``gdp_kernel`` scope (their custom op is the
-            recurrent kernel alone) for the recurrent-cost comparison.
+            No dodoid equivalent: their ``gdp_kernel`` seam sits at their
+            custom-op call site and skips the whole op (our ``gdp_op`` scope);
+            an earlier revision of this note claimed otherwise and was
+            retracted (DEVLOG-mistral5-nemochonk.md, 2026-12-23 late night).
 
     moe     the whole MistralLatentMoE: gate, down-projection, routed experts, its
             all-reduce, latent norm, up-projection and shared expert, replaced by the
