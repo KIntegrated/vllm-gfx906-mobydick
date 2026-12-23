@@ -1752,6 +1752,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_GFX906_DCP_DIRECT": lambda: os.environ.get("VLLM_GFX906_DCP_DIRECT", "0") == "1",
     "VLLM_GFX906_DCP_DIRECT_LOG": lambda: os.environ.get("VLLM_GFX906_DCP_DIRECT_LOG", "0") == "1",
     "VLLM_GFX906_DCP_FUSED_COMBINE": lambda: os.environ.get("VLLM_GFX906_DCP_FUSED_COMBINE", "0") == "1",
+    # Mixed prefill/decode window scheduler (ported from dodoid project-906, default OFF)
+    "VLLM_GFX906_MIXED_WINDOWS": lambda: os.environ.get("VLLM_GFX906_MIXED_WINDOWS", "0") == "1",
+    "VLLM_GFX906_MIXED_PREFILL_MS": lambda: os.getenv("VLLM_GFX906_MIXED_PREFILL_MS"),
+    "VLLM_GFX906_MIXED_DECODE_MS": lambda: os.getenv("VLLM_GFX906_MIXED_DECODE_MS"),
+    "VLLM_GFX906_MIXED_WAIT_PRIORITY_MS": lambda: os.getenv("VLLM_GFX906_MIXED_WAIT_PRIORITY_MS"),
+    "VLLM_GFX906_PP_PHASE_PACK": lambda: os.getenv("VLLM_GFX906_PP_PHASE_PACK"),
     # EngineCore host-region timer (diagnostic only, no compile impact)
     "VLLM_GFX906_HOST_TIMER": lambda: os.environ.get("VLLM_GFX906_HOST_TIMER", "0") == "1",
     "VLLM_GFX906_HOST_TIMER_EVERY": lambda: os.getenv("VLLM_GFX906_HOST_TIMER_EVERY"),
