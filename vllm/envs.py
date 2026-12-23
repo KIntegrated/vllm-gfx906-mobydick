@@ -1688,11 +1688,19 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # var only adds it to the hash -- the read site keeps its own default.
     # MoE align-M1 tile
     "VLLM_GFX906_ALIGN_M1": lambda: os.environ.get("VLLM_GFX906_ALIGN_M1", "0") == "1",
-    # gfx906 pull-model custom all-reduce (ported from project-906). Opt-in: only the
-    # pull kernels are correct on a non-fully-connected PCIe mesh - the generic kernel
-    # declines silently there and the status is discarded, so it returns zeros - and
-    # enabling this also clears the connectivity gates. Measure before defaulting it on.
-    "VLLM_GFX906_CUSTOM_AR": lambda: os.environ.get("VLLM_GFX906_CUSTOM_AR", "0") == "1",
+    # gfx906 pull-model custom all-reduce (ported from project-906). Default ON
+    # since 2026-12-23: measured on this box (NemoChonk TP=4, med of 3) at
+    # c=1 +9% tok/s (59.1->64.6, span 23.4->21.0ms) and c=4-neutral
+    # (147.4 vs 147.2), QA probes intact — see DEVLOG-mistral5-nemochonk.md
+    # 2026-12-23 D906-9 entry. Only the pull kernels are correct on a
+    # non-fully-connected PCIe mesh (the generic kernel declines silently and
+    # returns zeros); apply_gfx906_pull_default() selects the safe pull kernel
+    # whenever this flag is on and no explicit VLLM_CUSTOM_ALLREDUCE_ALGO is
+    # set, and the platform hook fails closed to RCCL otherwise.
+    # VLLM_GFX906_CUSTOM_AR=0 puts every collective back on RCCL.
+    "VLLM_GFX906_CUSTOM_AR": lambda: os.environ.get(
+        "VLLM_GFX906_CUSTOM_AR", "1"
+    ) == "1",
     # dense GEMV kernels
     "VLLM_GFX906_DENSE_GEMV": lambda: os.environ.get("VLLM_GFX906_DENSE_GEMV", "1") != "0",
     # down-projection GEMV
