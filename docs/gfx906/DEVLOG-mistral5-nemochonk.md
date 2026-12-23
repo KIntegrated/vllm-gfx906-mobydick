@@ -2886,3 +2886,39 @@ apply body — align+GEMMs+scatter — with top-k still running in the framework
 - Logs: `/local/tmp/gap_our_abl_moeexp.log`, `/local/tmp/gap_d906_abl_moeexp.log`.
 - Next: `ar` arm on both forks (identical seam in `communication_op.py` on
   both) to price the all-reduce total — prime scaffolding suspect.
+
+### ar arm — all-reduce tax is SHARED, not the differentiator (2026-12-23, cont.)
+
+| arm | ours span | ours delta | dodoid span | dodoid delta |
+|---|---|---|---|---|
+| production | 49.5-51.1 | — | 26.8 | — |
+| ar (Python-level `tensor_model_parallel_all_reduce` only) | 37.7-38.9 | **~11.5 ms** | 16.6 | **~10.2 ms** |
+
+Both forks pay ~10-12 ms/step of all-reduce tax over the broken-P2P SHM
+bounce transport (NCCL_P2P_DISABLE=1) — the seam covers only the Python
+helper, so custom-op-internal reduces are additional on both sides. **ARs are
+not the fork gap**; they are a shared ~20-25%-of-step tax that lifting (P2P
+fix via VBIOS, or AR-count fusion — our tree carries dodoid's
+`all_reduce_wide_residual.py`, unused by the amd path) would win on BOTH
+forks. Logs: `/local/tmp/gap_our_abl_ar.log`, `/local/tmp/gap_d906_abl_ar.log`.
+
+### Gap decomposition summary (c=4 decode, device span, 2026-12-23)
+
+| component | ours | dodoid | gap |
+|---|---|---|---|
+| **total step (device span)** | **~50 ms** | **26.8 ms** | **~23 ms** |
+| Python-level all-reduces | ~11.5 ms | ~10.2 ms | ~1 ms (shared tax, not the gap) |
+| MoE family (incl. its ARs) | ~22 ms | ~10 ms | ~12 ms |
+| — expert math (+top-k in our seam) | ~12.5 ms | ~6.3 ms (+top-k in remainder) | ~4-6 ms |
+| — scaffolding (gate/proj/norm/shared/ARs) | ~9.5 ms | ~3.7 ms (incl. top-k) | ~6 ms |
+| GDP mixer | ~2-4 ms | unpriced | small |
+| non-MoE rest (sparse-MQA attention, dense FFN, drafter, lm_head, norms) | ~25 ms | ~16.8 ms | ~8-11 ms (attention unpriced; sparse_mixer arm running) |
+
+Reading: the fork gap is death-by-a-thousand-cuts across the MoE path
+(same expert op, same forward structure — the difference is aggregate
+call-context and scaffolding efficiency) plus an unpriced non-MoE remainder
+dominated by the sparse-MQA attention path (their `sparse_mqa_triton.py` is
+3.6x ours and their boot logs a HIP fp8 paged-MQA logits indexer kernel).
+The shared AR tax (~10-12 ms/step both forks) is the largest single
+actionable win available to BOTH forks and is tracked separately (P2P/VBIOS
+lead; AR fusion via the in-tree `all_reduce_wide_residual.py`).
