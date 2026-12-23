@@ -76,11 +76,7 @@ def _write_cache(
 ) -> None:
     key, value = key.reshape(-1, HEAD_SIZE), value.reshape(-1, HEAD_SIZE)
     row_width = FP8_ROW_BYTES if fp8 else 2 * HEAD_SIZE
-    if fp8:
-        assert cache.dtype == torch.uint8
-    else:
-        # bf16 or fp16 rows; the copy kernel stores in the cache's dtype.
-        assert cache.dtype in (torch.bfloat16, torch.float16)
+    assert cache.dtype == (torch.uint8 if fp8 else torch.bfloat16)
     assert cache.ndim == 3 and cache.shape[2] == row_width
     assert cache.stride(1) == row_width and cache.stride(2) == 1
     assert key.stride(-1) == value.stride(-1) == slot_mapping.stride(0) == 1
