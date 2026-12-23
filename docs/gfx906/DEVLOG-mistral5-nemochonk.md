@@ -1462,6 +1462,19 @@ gap_our_b2_moeexp.log, gap_our_b2_router.log.
   vs dodoid 12.7−6.3 = **6.4 ms** → the ~5.7 ms family gap lives in
   router+prep+AR+scaffolding, not in the expert math.
 
+### Addendum 4: dodoid `ar` arm re-run (valid) — AR tax nearly equal, not the differentiator
+- dodoid `ar` arm with patched on() + clean cache (log gap_d906_abl_ar2.log,
+  640 timer lines, both windows): span **~12.5 ms c=1 / ~19-21 ms c=4**
+  (within-rep drift from context growth at acceptance 1.0) vs their baseline
+  16.6/26.6 → **dodoid AR tax ≈ 4.1 ms c=1 / ~6-7 ms c=4** vs our 4.7/7.7.
+  Nearly equal → the broken-P2P AR tax is a shared cost, not the fork gap
+  (morning conclusion confirmed with valid numbers).
+- Remaining unknown split: our prep+AR 5.4 ms (framework prep vs the routed
+  MoE AR). A combined `ar,moe` boot solves it arithmetically:
+  span(ar,moe) = B2 − family − AR_tax + ARs_inside_family = 8.2 +
+  ARs_inside_family (all c=4 ms), because the runner's reduces go through
+  the hooked tensor_model_parallel_all_reduce (moe_runner.py:474/503/539).
+
 ### Next
 - Our `ar` arm re-price: DONE (addendum above) → 4.7 ms c=1 / 7.7 ms c=4
   with custom AR on (D906-11).
