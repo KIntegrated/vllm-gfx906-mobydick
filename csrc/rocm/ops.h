@@ -1,6 +1,7 @@
 #pragma once
 
 #include <optional>
+#include <tuple>
 
 #include <torch/all.h>
 
@@ -64,6 +65,23 @@ torch::Tensor dense_gemv_m4_gfx906(torch::Tensor weight, torch::Tensor x,
 // x [M, K] fp16, rpt 2|4. Returns out [M, N] fp32.
 torch::Tensor dense_gemv_f32_m_gfx906(torch::Tensor weight, torch::Tensor x,
                                        int64_t rpt);
+
+// Sparse MQA decode over the Mistral5 DSA KV cache, gfx906 wave64 HIP.
+// Ported from DodoidOfficial/project-906 (MIT). q [s_q, h_q, 256] fp16,
+// indices [s_q, 1, topk] int32 global row indices (-1 padded), topk_length
+// [s_q] int32 or none. fp8 variant: kv [seq_kv, 1, 528] uint8 fp8_ds_mla
+// rows; fp16 variant: kv [seq_kv, 1, 512] fp16 [K|V] rows. Returns
+// (out [s_q, h_q, 256] fp16, max_logits [s_q, h_q] fp32, lse [s_q, h_q] fp32).
+std::tuple<torch::Tensor, torch::Tensor, torch::Tensor>
+sparse_mqa_fp8_decode_gfx906(torch::Tensor q, torch::Tensor kv,
+                             torch::Tensor indices, double sm_scale,
+                             std::optional<torch::Tensor> topk_length,
+                             std::optional<torch::Tensor> out);
+std::tuple<torch::Tensor, torch::Tensor, torch::Tensor>
+sparse_mqa_fp16_decode_gfx906(torch::Tensor q, torch::Tensor kv,
+                              torch::Tensor indices, double sm_scale,
+                              std::optional<torch::Tensor> topk_length,
+                              std::optional<torch::Tensor> out);
 
 // M=1 W8A16 int8-weight dense GEMV for gfx906 (NH-2'; see
 // dense_gemv_gfx906.cu). weight [N, K] row-major pre-shifted signed int8

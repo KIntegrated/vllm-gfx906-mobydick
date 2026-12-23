@@ -2,6 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Mistral Large 5 sparse MQA layer and paged attention backend for gfx950."""
 
+import logging
+import os
 from dataclasses import dataclass, replace
 from typing import ClassVar, Protocol, cast
 
@@ -46,6 +48,8 @@ from vllm.v1.attention.backends.mla.sparse_utils import (
 from vllm.v1.attention.backends.registry import register_backend
 from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheSpec
 from vllm.v1.kv_cache_layout import KVCacheLayout
+
+logger = logging.getLogger(__name__)
 
 
 class MistralSparseMQABackend(AttentionBackend):
@@ -182,6 +186,46 @@ class _SparseMQAAttentionLayer(AttentionLayer, Protocol):
     topk_indices_buffer: torch.Tensor
 
 
+def _gfx906_sparse_mqa_fp8_fwd(
+    q: torch.Tensor,
+    kv: torch.Tensor,
+    indices: torch.Tensor,
+    sm_scale: float,
+    attn_sink: torch.Tensor | None = None,
+    topk_length: torch.Tensor | None = None,
+    out: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Native gfx906 HIP FP8 sparse MQA decode, with Triton fallback.
+
+    Ported from DodoidOfficial/project-906 (MIT): wave64 kernel with native
+    fp16 dot2 and in-kernel e4m3fn dequant, ~10x faster per call than the
+    Triton fp8 kernel on gfx906 (no bf16 arithmetic there)."""
+    if (
+        attn_sink is None
+        and q.is_cuda
+        and q.dtype == torch.float16
+        and kv.dtype == torch.uint8
+        and q.ndim == 3
+        and q.shape[2] == HEAD_SIZE
+        and q.stride(2) == 1
+        and kv.ndim == 3
+        and kv.shape[1] == 1
+        and kv.shape[2] == FP8_ROW_BYTES
+        and kv.stride(2) == 1
+        and (kv.stride(0) % 4 == 0)
+        and ((kv.data_ptr() & 3) == 0)
+        and indices.ndim == 3
+        and indices.stride(2) == 1
+        and (out is None or (out.dtype == torch.float16 and out.stride(2) == 1))
+    ):
+        return torch.ops._rocm_C.sparse_mqa_fp8_decode_gfx906(
+            q, kv, indices, float(sm_scale), topk_length, out
+        )
+    return triton_sparse_mqa_fp8_fwd(
+        q, kv, indices, sm_scale, attn_sink, topk_length, out
+    )
+
+
 class SparseMQAImpl(AttentionImpl[SparseMQAMetadata]):
     def __init__(
         self,
@@ -229,6 +273,18 @@ class SparseMQAImpl(AttentionImpl[SparseMQAMetadata]):
         self.kernel = (
             triton_sparse_mqa_fp8_fwd if self.is_fp8 else triton_sparse_mqa_fwd
         )
+        if (
+            self.is_fp8
+            and on_gfx906()
+            and os.environ.get("VLLM_GFX906_SPARSE_MQA", "1") != "0"
+            and hasattr(torch.ops, "_rocm_C")
+            and hasattr(torch.ops._rocm_C, "sparse_mqa_fp8_decode_gfx906")
+        ):
+            self.kernel = _gfx906_sparse_mqa_fp8_fwd
+            logger.info_once(
+                "SparseMQA FP8 decode backend: gfx906 HIP "
+                "(sparse_mqa_fp8_decode_gfx906)"
+            )
         if self.is_fp8:
             config = get_current_vllm_config().model_config.hf_text_config
             self.fp8_kv_cache_scale_floor = float(

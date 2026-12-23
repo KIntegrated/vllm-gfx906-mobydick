@@ -124,6 +124,22 @@ TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, rocm_ops) {
       "dense_gemv_m4_gfx906(Tensor weight, Tensor x, int kchunk) -> Tensor");
   rocm_ops.impl("dense_gemv_m4_gfx906", torch::kCUDA, &dense_gemv_m4_gfx906);
 
+  // Sparse MQA decode over the Mistral5 DSA KV cache, gfx906 wave64 HIP;
+  // ported from DodoidOfficial/project-906 (MIT). Selected at runtime on
+  // gfx906 with a Triton fallback when the input guards do not match.
+  rocm_ops.def(
+      "sparse_mqa_fp8_decode_gfx906(Tensor q, Tensor kv, Tensor indices, "
+      "float sm_scale, Tensor? topk_length=None, Tensor? out=None) -> "
+      "(Tensor, Tensor, Tensor)");
+  rocm_ops.impl("sparse_mqa_fp8_decode_gfx906", torch::kCUDA,
+                &sparse_mqa_fp8_decode_gfx906);
+  rocm_ops.def(
+      "sparse_mqa_fp16_decode_gfx906(Tensor q, Tensor kv, Tensor indices, "
+      "float sm_scale, Tensor? topk_length=None, Tensor? out=None) -> "
+      "(Tensor, Tensor, Tensor)");
+  rocm_ops.impl("sparse_mqa_fp16_decode_gfx906", torch::kCUDA,
+                &sparse_mqa_fp16_decode_gfx906);
+
   // M=1..4 W16A16 dense GEMM with FP32 output for gfx906 (fp32 lm_head).
   // Ported from DodoidOfficial/project-906.
   rocm_ops.def(
