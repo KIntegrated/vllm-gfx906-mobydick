@@ -1,4 +1,4 @@
-# Mistral 5 / NemoChonk-Nano-95B-A7B on gfx906 — serving record; the remaining gap to the dodoid fork lives inside the MoE family's non-kernel work
+# Mistral 5 / NemoChonk-Nano-95B-A7B on gfx906 — serving record; most of the remaining gap to the dodoid fork is MoE non-kernel work (~73% at c=4)
 
 > Branch `gfx906/v0.36.0-custom-ar` off `main` (1ae9fcc2db) · model
 > `/biglocal/models/NemoChonk-Nano-95B-A7B-Preview` (identical to
@@ -1366,9 +1366,10 @@ gap_our_b2_moeexp.log, gap_our_b2_router.log.
 - Decomposition at c=4 (family 18.1 ms): expert kernel **5.4 ms** (microbench
   at production shape: 192.8 µs ours vs 197.1 µs theirs — equal, ×28 layers),
   router **1.5 ms**, **prep+copies+AR ≈ 6.0 ms**, scaffolding GEMMs
-  (gate+down+norm+up+shared, no router/AR) **5.2 ms**. Non-MoE part of the
-  step: ours 15.9 ms vs theirs 16.6 ms — **ours is faster outside MoE**;
-  100% of the remaining gap is inside the MoE family's non-kernel work.
+  (gate+down+norm+up+shared, no router/AR) **5.2 ms**. (The "ours is faster
+  outside MoE" claim in the first version of this entry rested on the
+  retracted morning dodoid family number — corrected below with the valid
+  re-measurement: their non-MoE is 13.9 ms vs our 15.9 ms at c=4.)
 - `gate`/`down_proj`/`up_proj` are all ReplicatedLinear → the only MoE
   collective is one small (M,768) AR inside `self.experts()`.
 
@@ -1411,6 +1412,38 @@ gap_our_b2_moeexp.log, gap_our_b2_router.log.
 - The MoE family's prep+copies+AR residue (~6.0 ms) overlaps this total
   (the 28 small (M,768) MoE ARs are inside both arms); ARs outside MoE
   ≈ 6.5 ms at c=4.
+
+### Addendum 2: finding #2 (their `on()` print breaks torch.compile) + VALID dodoid family number
+- Clean-cache re-boot of dodoid's `moe` arm **crashed**:
+  `torch._dynamo.exc.Unsupported: Failed to trace builtin operator 'print'`
+  (log gap_d906_abl_moe2.log, rc=1). Their `gfx906_ablate.on()` contains the
+  audit `print()` + a set mutation; inside a torch.compiled region dynamo
+  cannot trace `print`, so every compiled-region arm is **unbootable on a
+  clean cache** — and was only "measurable" on a warm cache because the hit
+  skipped re-tracing entirely (seam inert, span == baseline, no crash). Their
+  morning `moe`/`sparse_mixer` numbers were cache artifacts, not measurements.
+  Our fork's pure-`on()` rule (no print in traced code) exists exactly for
+  this reason; their fork had not learned it.
+- Diagnostic patch applied to THEIR worktree (uncommitted, original backed
+  up at /local/tmp/gfx906_ablate_d906_orig.py): `on()` now skips the audit
+  print + mutation while `torch._dynamo.is_compiling()`. Eager-region seams
+  keep their audit print; compiled-region seams trace cleanly.
+- **Valid dodoid `moe` arm** (patched on(), clean cache, log
+  gap_d906_abl_moe3.log, 632 timer lines, both windows complete, acceptance
+  1.01 as expected): span **9.1 ms c=1 / 13.9 ms c=4** vs their baseline
+  16.6/26.6 → **dodoid MoE family = 7.5 ms c=1 / 12.7 ms c=4** (the morning
+  "10.2 ms" was wrong in both value and validity).
+- **Corrected like-for-like gap decomposition** (c=4, total gap 7.4 ms):
+  MoE family ours 18.1 vs theirs **12.7** → 5.4 ms of the gap; non-MoE ours
+  15.9 vs theirs **13.9** → 2.0 ms. At c=1 (gap 4.4 ms): family 10.5 vs 7.5
+  (3.0 ms), non-MoE 10.5 vs 9.1 (1.4 ms). With expert kernels microbench-
+  equal (5.4 ms both), their non-kernel family ≈ **7.3 ms** vs our **12.7 ms**
+  (router 1.5 + prep/copies/AR ~6.0 + scaffolding 5.2) — the port target is
+  that 5.4 ms non-kernel family difference plus the 2.0 ms non-MoE difference
+  (their AR tax re-run queued; our AR tax is 7.7 ms at c=4).
+- Correction to the first version of this entry: "ours is faster outside
+  MoE" was based on the retracted morning number; with the valid
+  re-measurement our non-MoE step is 2.0 ms SLOWER than theirs at c=4.
 
 ### Next
 - Our `ar` arm re-price: DONE (addendum above) → 4.7 ms c=1 / 7.7 ms c=4

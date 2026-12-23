@@ -275,8 +275,10 @@ dodoid now **1.09x c=1 / 1.14x c=4**. MoE re-price on B2 (arms nest
 monotonically, all windows complete): family **18.1 ms** at c=4 = expert
 kernel 5.4 (microbench-equal to dodoid) + router **1.5** (new `moe_router`
 seam, c574af3227; ~0 at c=1) + **prep+copies+AR ≈ 6.0** + scaffolding GEMMs
-**5.2**; non-MoE step ours 15.9 ms vs theirs 16.6 ms — **ours is faster
-outside MoE; 100% of the remaining gap is MoE non-kernel work**. Methodology
+**5.2**; non-MoE step ours 15.9 ms vs theirs 13.9 ms (valid re-measurement;
+the earlier "ours faster outside MoE" claim rested on the retracted morning
+number) — **~73% of the remaining gap is MoE non-kernel work, ~27% non-MoE**.
+Methodology
 finding: dodoid's morning `moe`/`sparse_mixer` arms were **cache-inert**
 (torch compile cache replayed the production graph; seam audit prints zero)
 — those numbers retracted; both boot scripts now clear
