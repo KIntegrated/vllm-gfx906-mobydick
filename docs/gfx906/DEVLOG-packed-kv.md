@@ -337,3 +337,39 @@ The packed cell is a **cache format** (K q8 bytes | V fp16 in one cell), not a
 is `ultraquant_4bit` / `int4_per_token_head` — `CacheDType`s — so the "first-class
 format" design belongs with P32-2/P32-5 (#61/#64), and P32-1's remaining scope is
 the `auto` decision itself, which is now correct.
+
+## 2026-12-23 — `auto` prediction is the None-sentinel for NemoChonk, not a measured zero (issue #81)
+
+**VERDICT:** OPEN — the `auto` decision is **not** correct for
+attention-dominated hybrids; it never measures anything for them. **GATE:**
+in-process geometry probe (`docs/gfx906/_packed_geom_probe.py`) + the
+forced-on served-pool A/B on NemoChonk (still missing).
+
+**HYPOTHESIS:** If `mamba_page_size_padded` is None for a model, then
+`_gfx906_packed_capacity_gain` returns its 0.0 sentinel ("nothing can be
+predicted") and `auto` leaves packed off without evaluating it — so a
+"+0.0 %" boot-log line can mean "unpredictable", not "no gain".
+
+**Evidence (probe, NemoChonk 256k boot config, 2026-12-23 20:03 UTC):**
+- off geometry `(block_size=319, mamba_page_padded=None)`, on geometry
+  `(224, None)`; predicted gain `0.0` — the sentinel, both arms pageless.
+- The aligner **did** respond to packing (attention block size 319 -> 224,
+  "attention page size >= mamba page size"), i.e. packing changes the
+  attention page geometry, yet the gain formula never sees attention page
+  bytes — it only models `mamba_page x blocks-per-request`. For NemoChonk
+  (33+ DSA layers vs a few GDP layers) the dominant KV bytes are attention,
+  structurally invisible to the predictor.
+- Boot logs show the same sentinel in every process with differing block
+  numbers (APIServer 319->224, worker 320->256, EngineCore 320->320) — the
+  dry-run state sensitivity the code comment already documents; all arms
+  pageless, all read +0.0 %.
+- Prior forced-on measurement on the Lightning class (this log, above):
+  **+18.8 % served** — packed plausibly helps NemoChonk too; the auto gate
+  simply cannot see it.
+
+**Consequence:** the earlier "the `auto` decision is now correct" line above
+is stale for attention-dominated hybrids (merge-train rule 6 catch). Next
+steps (roadmap): extend the gain model to attention page bytes, or run the
+forced-on served-pool A/B on NemoChonk and set the default from measurement.
+
+VERDICT: OPEN

@@ -253,7 +253,7 @@ __global__ void LLGemm1_kernel(const scalar_t* in_a, const scalar_t* in_b,
   auto bf4 = reinterpret_cast<const scalar2_t*>(in_b);
   auto c = reinterpret_cast<scalar2_t*>(out_c);
   __shared__ float red_smem[NUM_A_ROWS_PER_BLOCK][WARP_SIZE];
-  const int row_addr = blockIdx.x * NUM_A_ROWS_PER_BLOCK * K / 8;
+  const int64_t row_addr = (int64_t)blockIdx.x * NUM_A_ROWS_PER_BLOCK * K / 8;
   const int threadid = threadIdx.x;
   const int warp = threadIdx.x / WARP_SIZE;
   const int lane = threadIdx.x % WARP_SIZE;

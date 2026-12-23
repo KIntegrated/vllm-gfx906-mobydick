@@ -45,7 +45,7 @@ __global__ void moe_quantize_act_kernel(const half* __restrict__ x,
   if (mg < total_mg) {
     const int m = mg / ng;
     const int g = mg - m * ng;
-    const int base = m * K + g * gs;
+    const int64_t base = (int64_t)m * K + g * gs;
     const float v0 = __half2float(x[base + lane]);
     const float v1 = __half2float(x[base + lane + 64]);
     float amax = fmaxf(fabsf(v0), fabsf(v1));
@@ -72,7 +72,7 @@ __global__ void moe_quantize_act_kernel(const half* __restrict__ x,
   if (mg < total_mg && lane < 32) {
     const int m = mg / ng;
     const int g = mg - m * ng;
-    const int base = m * K + g * gs;
+    const int64_t base = (int64_t)m * K + g * gs;
     const int w = lane >> 1;
     const int off = lane & 1;
     const int8_t b0 = sq[wave][8 * w + 0 + off];
