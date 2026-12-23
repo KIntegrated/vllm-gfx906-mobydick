@@ -34,6 +34,19 @@ void moe_gptq_gemm_gfx906(torch::Tensor a, torch::Tensor c,
                           bool mul_topk_weight, int64_t output_topk,
                           int64_t zero_offset);
 
+// W4A8 MoE prefill GEMM (block_size_m=8, dynamic int8 activation quant).
+// Ported from DodoidOfficial/project-906 (Apache-2.0).
+void moe_gptq_gemm_w4a8_gfx906(torch::Tensor a, torch::Tensor c,
+                               torch::Tensor b_q_weight,
+                               torch::Tensor b_scales, torch::Tensor b_qzeros,
+                               torch::Tensor topk_weights,
+                               torch::Tensor sorted_token_ids,
+                               torch::Tensor expert_ids,
+                               torch::Tensor num_tokens_post_padded,
+                               int64_t top_k, int64_t block_size_m,
+                               bool mul_topk_weight, int64_t output_topk,
+                               int64_t zero_offset);
+
 // Test-only: returns the M=1 gemm dispatch-path marker set by the most recent
 // moe_gptq_gemm_gfx906 call (0 = legacy <1,4> gemm1 opt-out, 1 = v2 512-thread
 // gemm2, 2 = legacy <1,4> gemm2 fallback, 3 = default <1,2> gemm1) and resets

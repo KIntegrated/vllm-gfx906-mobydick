@@ -64,6 +64,17 @@ TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, rocm_ops) {
   rocm_ops.impl("moe_gptq_gemm_gfx906", torch::kCUDA,
                 &moe_gptq_gemm_gfx906);
 
+  // W4A8 MoE prefill GEMM — ported from DodoidOfficial/project-906 (Apache-2.0).
+  rocm_ops.def(
+      "moe_gptq_gemm_w4a8_gfx906(Tensor a, Tensor! c, Tensor b_q_weight, "
+      "Tensor b_scales, Tensor b_qzeros, Tensor topk_weights, "
+      "Tensor sorted_token_ids, Tensor expert_ids, "
+      "Tensor num_tokens_post_padded, "
+      "int top_k, int block_size_m, bool mul_topk_weight, "
+      "int output_topk, int zero_offset) -> ()");
+  rocm_ops.impl("moe_gptq_gemm_w4a8_gfx906", torch::kCUDA,
+                &moe_gptq_gemm_w4a8_gfx906);
+
   // Test-only: read-and-reset the M=1 gemm dispatch-path marker (see
   // csrc/rocm/moe_q_gemm_gfx906.cu). Lets tests assert which tile ran despite
   // the kernels' atomic (non-bit-reproducible) accumulation. Zero-arg op —

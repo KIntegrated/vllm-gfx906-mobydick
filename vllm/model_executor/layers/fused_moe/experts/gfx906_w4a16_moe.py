@@ -49,6 +49,31 @@ def _has_gfx906_moe_op() -> bool:
     )
 
 
+def _use_w4a8_prefill(
+    block_size_m: int,
+    size_k: int,
+    size_n: int,
+    zero_offset: int,
+    groups: int,
+) -> bool:
+    """W4A8 MoE prefill path (ported from DodoidOfficial/project-906, Apache-2.0).
+
+    Default OFF pending a PPL/logprob A/B on Qwen3.5-35B — this is W4A8
+    (dynamic int8 activation quant), not bit-equal to the W4A16 path.
+    Gate: BM=8 (prefill bucket), symmetric (zero_offset==0), group-128,
+    N % 512 == 0.
+    """
+    return (
+        os.environ.get("VLLM_GFX906_W4A8_MOE_PREFILL", "0")[:1] == "1"
+        and block_size_m == 8
+        and zero_offset == 0
+        and size_k % 128 == 0
+        and size_k // 128 == groups
+        and size_n % 512 == 0
+        and hasattr(torch.ops._rocm_C, "moe_gptq_gemm_w4a8_gfx906")
+    )
+
+
 def _has_gfx906_align_m1_op() -> bool:
     return hasattr(torch.ops, "_rocm_C") and hasattr(
         torch.ops._rocm_C, "moe_align_block_size_m1_gfx906"
@@ -374,22 +399,41 @@ class Gfx906WNA16Experts(FusedMoEExpertsModular):
         # --- gemm1: [M, K] -> [M*topk, N] (atomic into zeroed workspace) ---
         w1_out = _resize_cache(workspace13, (em, N))
         w1_out.zero_()
-        ops.moe_gptq_gemm_gfx906(
-            hidden_states,
-            w1_out,
-            w1,
-            self.quant_config.w1_scale,
-            self.quant_config.w1_zp,
-            w1_tw,
-            sorted_token_ids,
-            expert_ids,
-            num_tokens_post_padded,
-            topk,
-            block_size_m,
-            apply_router_weight_on_input,
-            0,
-            self.zero_offset,
-        )
+        w1_groups = int(self.quant_config.w1_scale.size(1))
+        if _use_w4a8_prefill(block_size_m, K, N, self.zero_offset, w1_groups):
+            torch.ops._rocm_C.moe_gptq_gemm_w4a8_gfx906(
+                hidden_states,
+                w1_out,
+                w1,
+                self.quant_config.w1_scale,
+                self.quant_config.w1_zp,
+                w1_tw,
+                sorted_token_ids,
+                expert_ids,
+                num_tokens_post_padded,
+                topk,
+                block_size_m,
+                apply_router_weight_on_input,
+                0,
+                self.zero_offset,
+            )
+        else:
+            ops.moe_gptq_gemm_gfx906(
+                hidden_states,
+                w1_out,
+                w1,
+                self.quant_config.w1_scale,
+                self.quant_config.w1_zp,
+                w1_tw,
+                sorted_token_ids,
+                expert_ids,
+                num_tokens_post_padded,
+                topk,
+                block_size_m,
+                apply_router_weight_on_input,
+                0,
+                self.zero_offset,
+            )
 
         # --- activation: [M*topk, N] -> [M*topk, N/2] ---
         act_out = _resize_cache(
@@ -401,19 +445,39 @@ class Gfx906WNA16Experts(FusedMoEExpertsModular):
         # output may alias workspace13's storage (see workspace_shapes):
         # safe because the activation above has finished reading w1_out.
         output.zero_()
-        ops.moe_gptq_gemm_gfx906(
-            act_out,
-            output,
-            w2,
-            self.quant_config.w2_scale,
-            self.quant_config.w2_zp,
-            w2_tw,
-            sorted_token_ids,
-            expert_ids,
-            num_tokens_post_padded,
-            1,
-            block_size_m,
-            not apply_router_weight_on_input,
-            topk,
-            self.zero_offset,
-        )
+        w2_k = self.adjust_N_for_activation(N, activation)
+        w2_groups = int(self.quant_config.w2_scale.size(1))
+        if _use_w4a8_prefill(block_size_m, w2_k, K, self.zero_offset, w2_groups):
+            torch.ops._rocm_C.moe_gptq_gemm_w4a8_gfx906(
+                act_out,
+                output,
+                w2,
+                self.quant_config.w2_scale,
+                self.quant_config.w2_zp,
+                w2_tw,
+                sorted_token_ids,
+                expert_ids,
+                num_tokens_post_padded,
+                1,
+                block_size_m,
+                not apply_router_weight_on_input,
+                topk,
+                self.zero_offset,
+            )
+        else:
+            ops.moe_gptq_gemm_gfx906(
+                act_out,
+                output,
+                w2,
+                self.quant_config.w2_scale,
+                self.quant_config.w2_zp,
+                w2_tw,
+                sorted_token_ids,
+                expert_ids,
+                num_tokens_post_padded,
+                1,
+                block_size_m,
+                not apply_router_weight_on_input,
+                topk,
+                self.zero_offset,
+            )
