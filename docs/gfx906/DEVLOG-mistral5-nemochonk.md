@@ -1399,14 +1399,29 @@ gap_our_b2_moeexp.log, gap_our_b2_router.log.
   AR are dormant in every production boot (theirs and our benchmarks of
   theirs). Their published numbers never included those paths.
 
+### Addendum: `ar` arm re-price on B2 with clean cache (D906-11)
+- Boot gap_our_b2_ar2.log (cache cleared per the new protocol; banner
+  ACTIVE ARMS ['ar']): span **16.3 ms c=1 / 26.3 ms c=4** vs B2 21.0/34.0
+  → Python-level all-reduce tax with custom AR ON = **4.7 ms c=1 /
+  7.7 ms c=4** (23% of the c=4 step). Acceptance cratered to 1.00 as
+  expected (tok/s confounded, ignored). Down from the PYNCCL-era ~11.5 ms
+  morning estimate — custom AR saved ~4 ms at c=4, but the broken-P2P SHM
+  bounce transport still taxes every collective; ~330 Python-level ARs per
+  step (op census) at ~20 µs each.
+- The MoE family's prep+copies+AR residue (~6.0 ms) overlaps this total
+  (the 28 small (M,768) MoE ARs are inside both arms); ARs outside MoE
+  ≈ 6.5 ms at c=4.
+
 ### Next
-- Our `ar` arm re-boot with clean cache (in progress, log
-  gap_our_b2_ar2.log) → current AR tax with custom AR on (D906-11).
-- dodoid `moe` + `ar` arms re-run with clean cache → valid like-for-like
-  family/AR numbers → then decide the next port (candidates: framework
-  prep reduction in the modular FusedMoE path, scaffolding GEMM regime,
-  router kernel swap — eager says router kernels are within 6.5 µs/call,
-  so router swap is NOT the gap).
+- Our `ar` arm re-price: DONE (addendum above) → 4.7 ms c=1 / 7.7 ms c=4
+  with custom AR on (D906-11).
+- dodoid `moe` + `ar` arms re-run with clean cache (moe re-boot in
+  progress, log gap_d906_abl_moe2.log; verify the seam audit print fires
+  4x before trusting numbers) → valid like-for-like family/AR numbers →
+  then decide the next port (candidates: framework prep reduction in the
+  modular FusedMoE path, scaffolding GEMM regime, router kernel swap —
+  eager says router kernels are within 6.5 µs/call, so router swap is NOT
+  the gap).
 
 VERDICT: SHIPPED — custom-AR default on (c=1 66.4 / c=4 152.2 tok/s, span
 21.0/34.0 ms); moe_router seam (router = 1.5 ms at c=4, ~0 at c=1); MoE
