@@ -2863,3 +2863,26 @@ path — their seam comment warns "a run with routed-MoE overlap on must not use
 this arm") and our MoE scaffolding is the gap. Logs:
 `/local/tmp/gap_our_abl_gdp.log`, `/local/tmp/gap_our_abl_moe.log`,
 `/local/tmp/gap_d906_abl_moe.log`.
+
+### moe_experts arm — experts vs scaffolding split (2026-12-23, cont.)
+
+| arm | ours span | ours delta | dodoid span | dodoid delta |
+|---|---|---|---|---|
+| production | 49.5-51.1 | — | 26.8 | — |
+| moe (whole family) | 27.9 | ~22 ms | 16.6 | ~10 ms |
+| moe_experts | 37.5 | ~12.5 ms | 20.5 | ~6.3 ms |
+
+Reading (seam asymmetry noted: our moe_experts seam skips the whole
+`self.experts()` call incl. top-k routing; theirs skips only the quant-method
+apply body — align+GEMMs+scatter — with top-k still running in the framework):
+
+- **Expert math: ours ~12.5 ms (incl. top-k) vs theirs ~6.3 ms (excl. top-k)** —
+  same `mxfp4_moe_decode_gfx906` op on both forks, so the residual difference
+  is call context or top-k cost, not the kernel.
+- **MoE scaffolding (gate, down/up proj, latent norm, shared expert, ARs):
+  ours ~9.5 ms vs theirs ~3.7 ms (theirs incl. top-k).**
+- Their moe_experts seam firing confirms `Gfx906Mxfp4MoEMethod` is their active
+  quant method on gfx906 (same as ours).
+- Logs: `/local/tmp/gap_our_abl_moeexp.log`, `/local/tmp/gap_d906_abl_moeexp.log`.
+- Next: `ar` arm on both forks (identical seam in `communication_op.py` on
+  both) to price the all-reduce total — prime scaffolding suspect.
