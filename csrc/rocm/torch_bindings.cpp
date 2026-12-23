@@ -140,6 +140,13 @@ TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, rocm_ops) {
   rocm_ops.impl("sparse_mqa_fp16_decode_gfx906", torch::kCUDA,
                 &sparse_mqa_fp16_decode_gfx906);
 
+  // Skinny-M fp16 GEMM for gfx906; ported from DodoidOfficial/project-906
+  // (MIT). Selected at runtime on gfx906 for qualifying small-M shapes.
+  rocm_ops.def(
+      "fp16_gemm_skinny_gfx906(Tensor x, Tensor w, Tensor? out=None) -> Tensor");
+  rocm_ops.impl("fp16_gemm_skinny_gfx906", torch::kCUDA,
+                &fp16_gemm_skinny_gfx906);
+
   // M=1..4 W16A16 dense GEMM with FP32 output for gfx906 (fp32 lm_head).
   // Ported from DodoidOfficial/project-906.
   rocm_ops.def(

@@ -83,6 +83,13 @@ sparse_mqa_fp16_decode_gfx906(torch::Tensor q, torch::Tensor kv,
                               std::optional<torch::Tensor> topk_length,
                               std::optional<torch::Tensor> out);
 
+// Skinny-M (1..9 rows) fp16 GEMM out[M,N] = x[M,K] @ w[N,K].T, gfx906 wave64.
+// Ported from DodoidOfficial/project-906 (MIT). Weight-stream bound at small M;
+// deterministic (fixed reduction order, no atomics) so graph replay is
+// bit-identical. Optional out buffer.
+torch::Tensor fp16_gemm_skinny_gfx906(
+    torch::Tensor x, torch::Tensor w, std::optional<torch::Tensor> out_opt);
+
 // M=1 W8A16 int8-weight dense GEMV for gfx906 (NH-2'; see
 // dense_gemv_gfx906.cu). weight [N, K] row-major pre-shifted signed int8
 // (CompressedTensorsW8A16ChannelDequant convention: w = weight * scale),
