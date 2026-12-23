@@ -26,6 +26,8 @@ from typing import Any
 import torch
 import torch.nn.functional as F
 
+from vllm import gfx906_ablate as ablate
+
 from vllm.model_executor.layers.fused_moe.config import FusedMoEConfig
 from vllm.model_executor.layers.fused_moe.fused_moe_method_base import (
     FusedMoEMethodBase,
@@ -173,6 +175,15 @@ class Gfx906Mxfp4MoEMethod(FusedMoEMethodBase):
         **kwargs: Any,
     ) -> torch.Tensor:
         num_tokens, hidden_size = x.shape
+        if ablate.on("moe_apply"):
+            # Marginal-cost seam (VLLM_GFX906_ABLATE=moe_apply): the apply call
+            # alone -- input casts/copies, align (prefill), the MXFP4 kernel and
+            # the scatter -- as zeros, mirroring dodoid's moe_experts seam
+            # semantics exactly so both forks' arms compare like-for-like.
+            # Router, framework prep, finalize and the all-reduce still run.
+            return torch.zeros(
+                (num_tokens, hidden_size), dtype=x.dtype, device=x.device
+            )
         w1_p, w1_s = layer.w13_weight, layer.w13_weight_scale
         w2_p, w2_s = layer.w2_weight, layer.w2_weight_scale
 

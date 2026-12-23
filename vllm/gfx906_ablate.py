@@ -61,6 +61,13 @@ production run)
             copies, expert kernels, all-reduce -- still runs, so ``moe_experts``
             minus this prices prep + copies + kernels + all-reduce.
 
+    moe_apply
+            the ``Gfx906Mxfp4MoEMethod.apply`` call alone (input casts/copies,
+            align on prefill, the MXFP4 kernel, the scatter), replaced by zeros.
+            Mirrors dodoid's ``moe_experts`` seam semantics exactly so both
+            forks' arms compare like-for-like; router, framework prep, finalize
+            and the all-reduce still run.
+
     gdp_mixer
             the whole GDP mixer inner work in ``MistralGDPAttention._forward_core``:
             conv, decay/beta/gate preps, the FLA recurrent kernel, the norms and o_proj.
@@ -110,6 +117,7 @@ ARMS: tuple[str, ...] = (
     "ar",
     "moe",
     "moe_experts",
+    "moe_apply",
     "moe_router",
     "gdp_mixer",
     "wide_residual",
