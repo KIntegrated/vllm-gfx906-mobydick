@@ -2954,3 +2954,49 @@ lead; AR fusion via the in-tree `all_reduce_wide_residual.py`).
   scaffolding/experts call-context (~12 ms with caveats), then the shared AR tax.
 - Verdict for the measurement phase: `SHIPPED` (methodology + instrument + decomposition
   all recorded); the port phase opens under D906-8.
+
+## 2026-12-23 — Cross-model diagnostic: Qwen3.5-35B-A3B-AWQ on both forks (foundation vs model-code gap)
+
+**VERDICT:** `SHIPPED` — the fork gap is mostly Mistral-5-model-code-specific, but a
+~1.25x foundational drag exists on standard models too; our worker host dispatch is
+~2.5x heavier (not pacing today, becomes the ceiling after GPU ports). **GATE:**
+same protocol both forks (TP=4, plain decode, no MTP, FULL_AND_PIECEWISE [4,8,16],
+max-len 8192, consistent 512-token prompt, median of 3), device span + host timer +
+client tok/s. Logs: `/local/tmp/diag_q35_our.log`, `/local/tmp/diag_q35_d906.log`.
+
+### Why this experiment
+Hypothesis under test: "our fork is inherently defective in kernel launches / the
+foundation" vs "the NemoChonk gap is Mistral-5-model-code-specific". Qwen3.5-35B-A3B-AWQ
+exercises standard attention + GDN linear attention (FLA kernel family) + standard
+AWQ MoE + AR + lm_head — none of the latent-MoE / sparse-MQA / GDP-wrapper paths.
+
+### Results (plain decode, TP=4, identical protocol)
+
+| metric | ours | dodoid | ratio |
+|---|---|---|---|
+| tok/s c=1 (med of 3) | 68.7 | 83.7 | 1.22x |
+| tok/s c=4 (med of 3) | 241.0 | 298.8 | 1.24x |
+| worker span (device) | 14.2 ms | 11.1 ms | 1.28x |
+| worker wall (host) | 6.4-7.2 ms | 2.4-3.1 ms | ~2.5x |
+| EngineCore wait_model | 13.3 ms | 10.7 ms | 1.24x |
+| step excl. wait_model | 1.29 ms | 1.16 ms | ~1.1x |
+
+### Reading
+1. **Both forks are GPU-paced on the standard model too** (span >> wall; wait_model
+   ≈ span on both: 13.3≈14.2 ours, 10.7≈11.1 theirs). The "inherently defective
+   kernel launches" hypothesis is refuted as the primary explanation — our EngineCore/
+   IPC path is nearly identical (1.29 vs 1.16 ms excl. wait_model).
+2. **The gap shrinks from 1.64-2.05x (NemoChonk) to 1.22-1.28x (Qwen3.5)** — most of
+   the NemoChonk gap lives in the Mistral-5-specific paths (sparse-MQA mixer, latent
+   MoE), confirming the D906-8 port direction.
+3. **A ~1.25x foundational drag remains** on standard models (span 14.2 vs 11.1 ms) —
+   unlocalized; candidates: attention backend (our custom GFX906_FA vs theirs), AWQ
+   kernel dispatch, compile config. Follow-up: per-family ablation on Qwen3.5.
+4. **Our worker host dispatch is ~2.5x heavier** (wall 6.4-7.2 vs 2.4-3.1 ms, mostly
+   unaccounted host time) — not pacing today (span >> wall on both models) but it
+   becomes the ceiling once GPU-side ports land. Track as a post-port risk.
+5. Confounds noted: Qwen3.5 is a VL+GDN hybrid (exercises the FLA kernel family and
+   standard AWQ MoE, not latent MoE/sparse-MQA); AWQ dispatch may differ between
+   forks; model code differs by v0.36-vs-v0.32 upstream drift (qwen3_5.py 122 diff
+   lines, structural). A gap here proves "gap outside Mistral-5 code", not
+   specifically "kernel launches"; parity would have cleared the foundation.
