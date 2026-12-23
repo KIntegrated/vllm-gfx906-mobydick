@@ -11,7 +11,7 @@ at decode M≤4 with `VLLM_GFX906_FP16_MOE_GEMV=1` vs `=0`.
 
 ## HYPOTHESIS
 
-If the dodoist 2-kernel FP16 MoE GEMV is ported and enabled for unquantized
+If the dodoid 2-kernel FP16 MoE GEMV is ported and enabled for unquantized
 FP16 MoE layers at decode M≤4, then decode throughput improves because the
 kernel reads each selected expert's weights once (bandwidth-optimal) vs the
 padded/aligned GEMM chain's redundant work.
@@ -19,7 +19,7 @@ padded/aligned GEMM chain's redundant work.
 ## What was done
 
 1. **`vllm/model_executor/layers/fused_moe/gfx906_fp16_moe_gemv.py`** (156
-   lines, new file) — copied from dodoist with one **critical correctness
+   lines, new file) — copied from dodoid with one **critical correctness
    fix**: added `e = tl.maximum(e, 0)` guard in both kernels (K1
    `_fp16_moe_w1_silu_kernel` and K2 `_fp16_moe_w2_reduce_kernel`) to handle
    `topk_ids=-1` padding rows under `FusedMoEActivationFormat.PaddedStandard`
@@ -39,7 +39,7 @@ padded/aligned GEMM chain's redundant work.
 - **Portable, near-mechanical.** Pure Triton + torch, no C++/HIP build deps.
   No `tl.dot`, TMA, or cluster features — nothing version-sensitive.
 - **Critical fix applied**: `topk_ids=-1` padding guard. The fork uses
-  `FusedMoEActivationFormat.PaddedStandard` (dodoist: `Standard`); under
+  `FusedMoEActivationFormat.PaddedStandard` (dodoid: `Standard`); under
   CUDA-graph capture and DP/all2all paths, inactive rows get `topk_ids=-1`.
   K1 dereferences `e` unchecked → `w1_ptr + (-1)*stride_we` reads before the
   weight buffer. Fix: clamp `e = max(e, 0)` — pad-row outputs are discarded

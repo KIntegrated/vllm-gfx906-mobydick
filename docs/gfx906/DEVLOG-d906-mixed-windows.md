@@ -19,7 +19,7 @@ mixing them in one batch causes padding waste and cache thrashing.
 
 ## What was done
 
-Ported from dodoist (`DodoidOfficial/project-906`, Apache-2.0):
+Ported from dodoid (`DodoidOfficial/project-906`, Apache-2.0):
 
 1. **`vllm/v1/core/sched/scheduler.py`** — core file, ~57 lines changed:
    - `_mixed_window_prefill_stalled()` helper (module level): detects when
@@ -77,12 +77,12 @@ Ported from dodoist (`DodoidOfficial/project-906`, Apache-2.0):
 - **Core file change**: `scheduler.py` is a core file per the contribution
   policy. Changes are env-gated (default OFF) and additive — no existing
   code paths modified when the feature is disabled.
-- **Version divergence**: dodoist is based on v0.32.0+1189, ours is v0.36.0.
+- **Version divergence**: dodoid is based on v0.32.0+1189, ours is v0.36.0.
   The scheduler structure differs (our waiting loop uses `while True:` with
-  internal breaks vs dodoist's `while token_budget > 0`). The port adapts
+  internal breaks vs dodoid's `while token_budget > 0`). The port adapts
   the decode-mode guard to our loop structure.
 - **`gfx906_skew_log` dependency**: Used for diagnostic logging only. Not
-  wired into the scheduler (the dodoist `_skew.log_sched()` call was not
+  wired into the scheduler (the dodoid `_skew.log_sched()` call was not
   ported — it's diagnostic-only).
 
 ## Model benefit analysis
@@ -131,6 +131,6 @@ consistent with our bottleneck being CPU/IPC-bound (wait_model = 97% of step
 time), not scheduling-bound. The feature targets a different bottleneck than
 the one limiting our serving performance.
 
-Dodoist uses this feature with much longer prefills (1M context,
+Dodoid uses this feature with much longer prefills (1M context,
 `--long-prefill-token-threshold 512`) where prefill/decode interference is
 more severe. Our 8K context workload doesn't exercise the same regime.

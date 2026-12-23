@@ -1991,7 +1991,7 @@ QA 12/12 strict at all concurrency levels. The model works well for
 throughput serving at c=4 and is usable for latency-sensitive single-request
 use at c=1.
 
-## 2026-12-22 — Dodoist fork (project-906) built and benchmarked: their kernels are 1.3-1.9x faster than ours
+## 2026-12-22 — Dodoid fork (project-906) built and benchmarked: their kernels are 1.3-1.9x faster than ours
 
 **VERDICT:** `SHIPPED` — the comparison is done and the result is decisive.
 **GATE:** 512-token generation tok/s at c=1/2/4, same client methodology both sides.
@@ -2077,9 +2077,9 @@ TP=4, same client methodology both sides:
 
 | config | c=1 | c=2 | c=4 |
 |---|---|---|---|
-| **Dodoist: compile+capture, NO MTP** | **57.0** | **99.5** | **155.9** |
-| **Dodoist: MTP k=1** | **82.2** | **110.9** | **140.8** |
-| Dodoist: MTP k=2 (reduced mem) | 82.5 | 104.9 | 45.7* |
+| **Dodoid: compile+capture, NO MTP** | **57.0** | **99.5** | **155.9** |
+| **Dodoid: MTP k=1** | **82.2** | **110.9** | **140.8** |
+| Dodoid: MTP k=2 (reduced mem) | 82.5 | 104.9 | 45.7* |
 | **Our fork: MTP k=3 + W4A8 + fp16** | 42.7 | 66.3 | 91-94 |
 
 `*` c=4 k=2 unreliable — memory thrashing during measurement.
@@ -2166,7 +2166,7 @@ bypasses RCCL for the hot path. A/B result:
 
 **RCCL direct microbenchmark** (launch-regime evidence): the flag is **20-83%
 FASTER** across message sizes. P2P is broken at the hardware level on this box
-(X99 root complex does not route P2P DMA across root ports — see the dodoist
+(X99 root complex does not route P2P DMA across root ports — see the dodoid
 comparison entry above), so the "P2P" transport was actually falling back to a
 broken path with retries. `NCCL_P2P_DISABLE=1` forces the SHM bounce transport
 directly, avoiding the broken path entirely.
@@ -2188,7 +2188,7 @@ native avoids the padding memory and per-call activation pad).
 **GATE:** 512-token generations, single consistent prompt repeated (eliminates
 prompt-length variance), median of 3 runs, fp32 head (model-card recommendation).
 
-Ported the dodoist fork's partial K-shard masking. Three kernel variants
+Ported the dodoid fork's partial K-shard masking. Three kernel variants
 (`dense_gemv_m_kernel` M=1-3, `_rt` M=4, `_m16` M=5-16) now mask lanes past K
 in the partial last shard (`inb = k0 + t*8 < K`); the launcher drops
 `TORCH_CHECK(K % kchunk == 0)` and uses ceiling division for ksplit. The
@@ -2203,7 +2203,7 @@ per call) is removed — no longer needed.
 - `dense_gemv_m4_gfx906(m=3072,k=768,kchunk=1024)` — routed up-proj, was
   zero-padded to K=1024 before
 - `dense_gemv_m4_gfx906(m=3072,k=384,kchunk=512)` — GDP o_proj, was falling
-  to `triton_matmul` (26.0 us vs 10-11 us GEMV per dodoist's measurement)
+  to `triton_matmul` (26.0 us vs 10-11 us GEMV per dodoid's measurement)
 
 **End-to-end (512 tokens, consistent prompt, median of 3):**
 
@@ -2222,7 +2222,7 @@ prompts per concurrency level, causing high variance (sequences finished at
 repeated — all sequences now generate exactly 512 tokens, eliminating the
 variance. All future measurements use this methodology.
 
-## 2026-12-22 (evening) — GDP mixer investigation: decay/beta projection runs eager in our fork, graph-captured in dodoist
+## 2026-12-22 (evening) — GDP mixer investigation: decay/beta projection runs eager in our fork, graph-captured in dodoid
 
 **VERDICT:** `OPEN` — identified a structural difference in the GDP attention path;
 port not yet attempted. **GATE:** ms/step A/B with `VLLM_GFX906_STEP_TIMER=1`,
@@ -2230,7 +2230,7 @@ port not yet attempted. **GATE:** ms/step A/B with `VLLM_GFX906_STEP_TIMER=1`,
 
 ### What was investigated
 
-Comparing our `mistral5/amd/gdp.py` against dodoist's
+Comparing our `mistral5/amd/gdp.py` against dodoid's
 `mistral_large5/nvidia/gdp.py` to find why their no-MTP c=1 (57.0 tok/s, old
 methodology) exceeds our best c=1. Ruled out as differentiators:
 
@@ -2239,14 +2239,14 @@ methodology) exceeds our best c=1. Ruled out as differentiators:
 - **`@eager_break_during_capture` on the GDP op**: both forks have it.
 - **`_use_fused_decode_prep`**: both return False under PIECEWISE mode (our
   production config is `FULL_AND_PIECEWISE`).
-- **`fp16_gemm_skinny_gfx906`**: exists in dodoist, not in our fork, but the
+- **`fp16_gemm_skinny_gfx906`**: exists in dodoid, not in our fork, but the
   lm_head shape (m=16384/rank at TP=4, k=3072) does not qualify for their
   dispatch at decode (needs m>=32768 for n=2..7, or k>=16384). Not actionable
   for NemoChonk.
 
 ### The structural difference: decay/beta projection placement
 
-**Dodoist** separates the decay/beta projection into its own custom op
+**Dodoid** separates the decay/beta projection into its own custom op
 `mistral_large5_gdp_decay_beta` (NOT `@eager_break_during_capture`), which runs
 **inside the compiled graph**. The eager-break op
 `mistral_large5_gdp_attention` receives pre-computed `decay, beta` as arguments
@@ -2272,7 +2272,7 @@ decode step.
 
 ### Other notes
 
-- Dodoist's model implementation is significantly larger: gdp.py 2.6x,
+- Dodoid's model implementation is significantly larger: gdp.py 2.6x,
   sparse_mqa_triton.py 3.6x, mxfp4_routed_experts.py 3.9x ours. They use
   `MistralLarge5ForConditionalGeneration`; we use
   `Mistral5ForConditionalGeneration` — fundamentally different model code.
@@ -2299,7 +2299,7 @@ fp32 head, `FULL_AND_PIECEWISE`, same client methodology.
 
 k=1 matches k=3 at c=1 (latency-bound, draft overhead amortized) but wins
 clearly at c=2 and c=4 (throughput-bound, fewer draft passes = more verify
-width per step). This mirrors the dodoist fork's finding that k=1 is their
+width per step). This mirrors the dodoid fork's finding that k=1 is their
 sweet spot. **Action: change the production boot config from
 `num_speculative_tokens: 3` to `1`.**
 
@@ -2353,7 +2353,7 @@ prompt, median of 3 runs, MTP k=1, fp32 head.
 
 Separated the `w_decay_beta` projection from the `@eager_break_during_capture`
 region into its own graph-captured custom op `mistral5_amd_gdp_decay_beta`,
-matching the dodoist fork's `mistral_large5_gdp_decay_beta` design. The
+matching the dodoid fork's `mistral_large5_gdp_decay_beta` design. The
 eager-break op `mistral5_amd_gdp_attention` now receives pre-computed
 `gate_logits` and only runs the recurrent/conv work. QA probes pass
 (2+2=4, capital=Paris, sky=blue).
@@ -2452,7 +2452,7 @@ stays OFF** (PYNCCL only) until a CPU upgrade allows a fair test.
 TP0's `attn_metadata` is consistently ~2x TP2's — the CPU scheduling
 imbalance is independent of the all-reduce backend.
 
-## 2026-12-23 — Dodoist fork port candidate survey: remaining candidates exhausted
+## 2026-12-23 — Dodoid fork port candidate survey: remaining candidates exhausted
 
 **VERDICT:** `OPEN` — one remaining candidate (fused wide residual); most paths
 evaluated and rejected. **GATE:** n/a (survey, not a measurement).
@@ -2463,9 +2463,9 @@ evaluated and rejected. **GATE:** n/a (survey, not a measurement).
 |---|---|---|
 | `fp16_gemm_skinny_gfx906` | REJECTED | lm_head shape (m=16384/rank, k=3072) doesn't meet dispatch thresholds at decode (needs m>=32768 for n=2..7, or k>=16384) |
 | `sparse_mqa_fp8_gfx906` (HIP) | REJECTED | ROADMAP: ours is already faster per layer; both forks use Triton for Mistral anyway |
-| `mla_multitoken_gfx906` | REJECTED | Not referenced in dodoist's Mistral model code |
-| `moe_m9_full_gfx906` | REJECTED | Not referenced in dodoist's Mistral model code |
-| `w4a8_moe_prefill_gfx906` | REJECTED | Not referenced in dodoist's Mistral model code |
+| `mla_multitoken_gfx906` | REJECTED | Not referenced in dodoid's Mistral model code |
+| `moe_m9_full_gfx906` | REJECTED | Not referenced in dodoid's Mistral model code |
+| `w4a8_moe_prefill_gfx906` | REJECTED | Not referenced in dodoid's Mistral model code |
 | Cake path (`gated_delta_net_decode_fp32_state`) | REJECTED | Requires `current_platform.is_cuda()` — NVIDIA-only FlashInfer kernel, not available on ROCm/gfx906 |
 | Custom AR at TP=4 | NEUTRAL | CPU coordination overhead offsets GPU gains on 6-core oversubscribed system |
 | GDP decode prep extra kernels | NOT ACTIONABLE | Fused path disabled under PIECEWISE (our production mode) |
@@ -2474,7 +2474,7 @@ evaluated and rejected. **GATE:** n/a (survey, not a measurement).
 
 ### Remaining candidate: fused wide residual write+read+norm
 
-Dodoist's `wide_residual.py` (590 lines vs our 289) has
+Dodoid's `wide_residual.py` (590 lines vs our 289) has
 `_fused_wide_write_read_rms_norm` — a single kernel that fuses the wide
 residual write from layer N with the read+RMSNorm from layer N+1. Our
 implementation uses separate `_wide_write_kernel` and
@@ -2484,9 +2484,9 @@ Potential saving: ~1 kernel launch per layer per step × 72 layers ≈ 72 fewer
 launches/step. At ~5-10us/launch ≈ 0.4-0.7 ms/step (~5% of a 7-12 ms step).
 Requires understanding the cross-layer execution flow to implement correctly.
 
-### Root cause of remaining gap vs dodoist
+### Root cause of remaining gap vs dodoid
 
-The dodoist fork uses `MistralLarge5ForConditionalGeneration` — a fundamentally
+The dodoid fork uses `MistralLarge5ForConditionalGeneration` — a fundamentally
 different model implementation from our `Mistral5ForConditionalGeneration`.
 Their model code is 2-4x larger (gdp.py 2.6x, sparse_mqa_triton.py 3.6x,
 mxfp4_routed_experts.py 3.9x) with more sophisticated optimizations throughout.
@@ -2508,10 +2508,10 @@ mistral5 model code. **GATE:** n/a (survey).
 
 ### Everything else is already a superset
 
-Outside the mistral5 model code, our fork is already ahead of dodoist in
+Outside the mistral5 model code, our fork is already ahead of dodoid in
 nearly every area:
 
-| Area | Dodoist | Ours | Status |
+| Area | Dodoid | Ours | Status |
 |---|---|---|---|
 | csrc files | 184 | 286 | We have more |
 | `utils.py` | 1231 lines | 1560 lines | Superset, no missing functions |
@@ -2522,13 +2522,13 @@ nearly every area:
 | `rocm.py` | 1858 lines | 1994 lines | Version differences (v0.32 vs v0.36 base) |
 | `compilation.py` | 1587 lines | 1749 lines | Same gfx906 spec-decode config |
 
-Dodoist-only csrc files (`marlin_int4_fp8_preprocess`, `pp_handoff`,
+Dodoid-only csrc files (`marlin_int4_fp8_preprocess`, `pp_handoff`,
 `selective_scan_fwd`, `topk_softplus_sqrt_kernels`, `skinny_gemms_int4`) are
 all either CPU-only, pipeline-parallel, XPU-only, or unreferenced in Python.
 
 ### Port candidate 1: `VLLM_GFX906_HOST_TIMER` (402-line module)
 
-`dodoist/vllm/gfx906_host_timer.py` — EngineCore host-region timer that
+`dodoid/vllm/gfx906_host_timer.py` — EngineCore host-region timer that
 profiles schedule, exec_submit, wait_model, update_from_output, etc. Created
 specifically to diagnose a ~7ms host gap on the speculative path that no
 existing instrument could attribute. Features:
@@ -2566,7 +2566,7 @@ Standalone tools that need no vLLM code changes. Highest-value:
 
 ### Deployment topology difference
 
-Dodoist serves Mistral Large 5 with **TP=4 × PP=2 on 8 GPUs** (pipeline
+Dodoid serves Mistral Large 5 with **TP=4 × PP=2 on 8 GPUs** (pipeline
 partition `22,18`), MTP k=2, max-model-len 1048576. We use TP=4 on 4 GPUs,
 MTP k=1, max-model-len 8192. Their topology spreads CPU load across 8
 processes instead of 4 — relevant context for our CPU bottleneck finding.
@@ -2579,7 +2579,7 @@ TP=4, MTP k=1, fp32 head, FULL_AND_PIECEWISE.
 
 ### What was done
 
-Ported and validated two diagnostic tools from dodoist, then ran a full
+Ported and validated two diagnostic tools from dodoid, then ran a full
 diagnostic boot with all instruments enabled simultaneously:
 
 1. **`tools/gfx906_fence/`** — LD_PRELOAD HIP interposition shim. Required

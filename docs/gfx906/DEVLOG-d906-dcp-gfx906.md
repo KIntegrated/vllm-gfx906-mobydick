@@ -19,7 +19,7 @@ custom all-reduce pull kernel is ~10x cheaper per exchange.
 ## What was done
 
 1. **`vllm/v1/attention/ops/dcp_gfx906.py`** (488 lines, new file) — copied
-   verbatim from dodoist. Pure Python, no build deps. Rewrites
+   verbatim from dodoid. Pure Python, no build deps. Rewrites
    `all_gather`/`reduce_scatter`/`all_reduce` as sum all-reduces through
    `ca_comm` (the in-tree custom all-reduce). All rewrites are value-exact
    except the optional fused LSE combine (fp32 summation-order change).
@@ -57,7 +57,7 @@ The review identified ~6 call sites in `dcp.py` and `sparse_attn_indexer.py`
 (mostly 1-line swaps). Wiring deferred because:
 - Our deployment uses DCP=1 — these paths never fire
 - The AITER blocker must be resolved first
-- Target `dcp.py` has diverged from dodoist's (1926 vs 1697 lines)
+- Target `dcp.py` has diverged from dodoid's (1926 vs 1697 lines)
 
 Integration points documented in the agent review:
 - `dcp.py:463` — `cp_group.all_gather(cp_attn_lse, dim=0)` → `maybe_all_gather`

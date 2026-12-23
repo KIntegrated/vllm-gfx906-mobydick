@@ -10,14 +10,14 @@ serving A/B on Qwen3.5-35B-A3B-AWQ (pp2048 prefill) with
 
 ## HYPOTHESIS
 
-If the dodoist W4A8 MoE prefill kernel (`moe_gptq_gemm_w4a8_gfx906`) is
+If the dodoid W4A8 MoE prefill kernel (`moe_gptq_gemm_w4a8_gfx906`) is
 ported and enabled for Qwen3.5-35B-A3B-AWQ, then prefill throughput improves
 because activations are dynamically quantized to int8 (halving activation
 bytes vs fp16) while weights stay int4.
 
 ## What was done
 
-Ported from dodoist (`DodoidOfficial/project-906`, Apache-2.0):
+Ported from dodoid (`DodoidOfficial/project-906`, Apache-2.0):
 
 1. **`csrc/rocm/w4a8_moe_prefill_gfx906.cu`** (363 lines, new file) — copied
    verbatim. W4A8 grouped GEMM with `block_size_m=8`, `v_dot4_i32_i8` ILP4
@@ -33,7 +33,7 @@ Ported from dodoist (`DodoidOfficial/project-906`, Apache-2.0):
 5. **`vllm/model_executor/layers/fused_moe/experts/gfx906_w4a16_moe.py`** —
    added `_use_w4a8_prefill()` gate + conditional call sites at gemm1 and
    gemm2. Default **OFF** (`VLLM_GFX906_W4A8_MOE_PREFILL=0`) pending PPL A/B —
-   dodoist ships default-on but this is W4A8 (dynamic int8 activation
+   dodoid ships default-on but this is W4A8 (dynamic int8 activation
    quant), not bit-equal to the W4A16 path.
 
 ## Gate conditions
@@ -58,7 +58,7 @@ The w4a8 path fires only when ALL hold:
 
 - **Portable, low-risk, ~4 small file changes.** The .cu is self-contained;
   `gfx906_dot4.h` dependency verified present and functionally identical.
-- **No symbol collision**: dodoist defines its quantizer locally as
+- **No symbol collision**: dodoid defines its quantizer locally as
   `moe_quantize_act_kernel` in `namespace vllm::w4a8_moe_gfx906`; our
   `.cuh` names its own `static w4a8_quantize_act_kernel`.
 - **Correctness**: our `apply()` unconditionally zeroes `w1_out` and

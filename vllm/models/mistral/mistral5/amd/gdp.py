@@ -671,7 +671,7 @@ class MistralGDPAttention(GatedDeltaNetAttention):
         )
         layer_name = _encode_layer_name(self.prefix)
         # Decay/beta projection runs in the compiled graph via its own custom
-        # op (not behind the eager break), matching the dodoist fork's
+        # op (not behind the eager break), matching the dodoid fork's
         # mistral_large5_gdp_decay_beta split. When eager, call _decay_beta
         # directly to avoid custom-op dispatch overhead.
         gate_logits = (
