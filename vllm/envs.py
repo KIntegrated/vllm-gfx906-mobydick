@@ -1764,6 +1764,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Per-worker step timer (diagnostic only, no compile impact)
     "VLLM_GFX906_STEP_TIMER": lambda: os.environ.get("VLLM_GFX906_STEP_TIMER", "0") == "1",
     "VLLM_GFX906_STEP_TIMER_EVERY": lambda: os.getenv("VLLM_GFX906_STEP_TIMER_EVERY"),
+    "VLLM_GFX906_STEP_TIMER_SYNC": lambda: os.environ.get("VLLM_GFX906_STEP_TIMER_SYNC", "0") == "1",
+    "VLLM_GFX906_STEP_TIMER_SPAN": lambda: os.environ.get("VLLM_GFX906_STEP_TIMER_SPAN", "1") == "1",
+    "VLLM_GFX906_STEP_TIMER_SECONDS": lambda: os.getenv("VLLM_GFX906_STEP_TIMER_SECONDS"),
     "VLLM_DISABLE_COMPILE_CACHE": disable_compile_cache,
     # If set to "0", disable LayerName opaque type for layer_name
     # parameters in custom ops.
