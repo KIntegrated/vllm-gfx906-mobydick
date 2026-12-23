@@ -1601,3 +1601,44 @@ tok/s (beats dodoid 72.1), c=4 152.2→164.5 (dodoid 174.5), span 21.0/34.0 →
   ("SP residual (gemm_rs) off ... not an SM100-family CUDA device"); falls
   through to `linear(x)` like ours. Shared-expert w1/w2 structure identical
   (ColumnParallel + RowParallel, reduce_results=True both).
+
+### Addendum 7: GDP gap localized — recurrent kernel exonerated (ours is cheaper); gap is per-layer small-kernel overhead in the eager op region
+- New seams: `gdp_op` (46845b7a79, whole custom op at its call site) and
+  `gdp_recurrent` (fd2f0d4f08, only the FLA recurrent call inside
+  `gated_delta_net_decode`; householder expansion and all preps still run).
+- Measured (B3 baseline ours 17.1/30.4 ms; dodoid 16.6/26.6 ms; all clean
+  cache, complete windows, span only):
+
+| GDP component | ours c=1 / c=4 | dodoid c=1 / c=4 |
+|---|---|---|
+| full self_attn call (gdp_full / gdp_mixer) | 7.55 / 10.6 ms | 6.25 / 9.05 ms |
+| custom op (gdp_op / gdp_kernel) | 3.7 / 3.7 ms | 2.25 / 2.05 ms |
+| FLA recurrent kernel only (gdp_recurrent / gdp_kernel) | **1.45 / 1.55 ms** | 2.25 / 2.05 ms |
+| everything except recurrent (derived) | 6.1 / 9.05 ms | 4.0 / 7.0 ms |
+
+- **Our recurrent kernel is 0.5–0.8 ms CHEAPER than dodoid's** (same vendored
+  FLA `fused_recurrent_gated_delta_rule`, same fp32 state dtype, same arg
+  structure — verified statically). The entire ~1.55 ms c=4 GDP gap (and
+  ~1.3 ms at c=1) is in the non-recurrent work around it.
+- The non-recurrent gap (~2.1 ms at both concurrencies) is mostly FIXED
+  per-step overhead: the M-scaled slope is identical between forks (both
+  +~3 ms from c=1 to c=4), so the difference is per-layer small-kernel
+  count in the eager op region (~66 µs/layer across 32 GDP layers), not
+  GEMM dispatch — a wqkv_gate [4608,3072] and gate [512,3072] dispatch
+  microbench through both forks' `rocm_unquantized_gemm` shows equal times
+  (standalone, idle clocks: wqkv 158–174 vs 143–174 µs; gate 117–122 vs
+  108–123 µs; /local/tmp/wqkv_dispatch_bench.py).
+- Static code reading points at our pure-spec decode path processing FULL
+  PADDED tensors with extra small kernels (`output.copy_(self._decode(...))`
+  on unpadded-bounded work, `arange` + comparison + `masked_fill` per layer,
+  `out=torch.empty_like` allocation in the conv call) while dodoid slices to
+  real tokens with plain slice views (`spec_rows = slice(...)`), writes into
+  a preallocated buffer, and zeroes only padding rows once. Their
+  `call_row_parallel`, state dtype (both fp32 auto), eager-break regime
+  (both ops `@eager_break_during_capture`) and conv call
+  (`validate_data=False` is our default too) were checked and exonerated.
+- PORT CANDIDATE (not yet attempted): make our pure-spec decode path slice
+  to real tokens like dodoid (slice views instead of full-padded processing,
+  preallocated output buffer, drop the per-layer arange/masked_fill/copy_),
+  keeping graph-padding rows zeroed for replay. Correctness-sensitive;
+  needs the serving A/B + QA gate. Estimated win up to ~1.5–2 ms/step.
