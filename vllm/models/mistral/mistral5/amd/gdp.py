@@ -178,7 +178,9 @@ def gated_delta_net_decode(
     """Process ragged decode windows and store each token's state in its slot.
 
     Each window starts at slot `num_accepted_tokens - 1` (or slot zero in its
-    block table when not speculating). Rows beyond the packed offsets are zero.
+    block table when not speculating). Callers pass exactly the batch's real
+    tokens (the packed offsets bound the kernels' work) and own zeroing any
+    graph-padding rows of their output buffer.
     """
     tokens, heads, updates, value_dim = v.shape
     if not tokens or not state_indices.size(0):
@@ -187,12 +189,10 @@ def gated_delta_net_decode(
     if ablate.on("gdp_recurrent"):
         # Marginal-cost seam (VLLM_GFX906_ABLATE=gdp_recurrent): only the FLA
         # recurrent kernel itself -- the householder expansion and every prep
-        # around it still run. Mirrors dodoid's gdp_kernel scope (their custom
-        # op is the recurrent kernel alone). Read span, never tok/s.
-        live = torch.arange(tokens, device=q.device) < query_start_loc[-1]
-        return q.new_zeros(tokens, heads, value_dim).masked_fill(
-            ~live[:, None, None], 0
-        )
+        # around it still run. No dodoid equivalent: their gdp_kernel seam
+        # sits at their custom-op call site (our gdp_op scope). Read span,
+        # never tok/s.
+        return q.new_zeros(tokens, heads, value_dim)
     # Reuse the token's slot for each step; the last update leaves its snapshot.
     # The recurrent op supports padded pool strides and must update the original.
     output, _ = fused_recurrent_gated_delta_rule(
@@ -210,9 +210,7 @@ def gated_delta_net_decode(
         ),
         use_qk_l2norm_in_kernel=True,
     )
-    output = output[0, updates - 1 :: updates]
-    live = torch.arange(tokens, device=q.device) < query_start_loc[-1]
-    return output.masked_fill(~live[:, None, None], 0)
+    return output[0, updates - 1 :: updates]
 
 
 class MistralGDPAttention(GatedDeltaNetAttention):
@@ -421,7 +419,19 @@ class MistralGDPAttention(GatedDeltaNetAttention):
         starts = metadata.non_spec_query_start_loc
         assert slots is not None and starts is not None
         if not metadata.num_prefills:
-            output.copy_(self._decode(mixed_qkv, gate_logits, slots[:, None], starts))
+            # One token per decode sequence; run only the real rows and zero
+            # graph padding once, as the fused path does.
+            num_seqs = metadata.num_decodes
+            output[:num_seqs].copy_(
+                self._decode(
+                    mixed_qkv[:num_seqs],
+                    gate_logits[:num_seqs],
+                    slots[:num_seqs, None],
+                    starts[: num_seqs + 1],
+                )
+            )
+            if num_seqs < output.shape[0]:
+                output[num_seqs:].zero_()
             return
 
         prefill_slots = metadata.prefill_state_indices
@@ -642,15 +652,33 @@ class MistralGDPAttention(GatedDeltaNetAttention):
         accepted = metadata.num_accepted_tokens
         assert slots is not None and starts is not None and accepted is not None
         if not has_non_spec:
-            # Keep full padded shapes for graph replay; offsets bound real work.
-            output.copy_(self._decode(mixed_qkv, gate_logits, slots, starts, accepted))
+            # Run only the real windows, as the fused path does; zero graph
+            # padding once. Mirrors the dodoid fork's _forward_core.
+            num_seqs = metadata.num_spec_decodes
+            num_tokens = metadata.num_spec_decode_tokens
+            output[:num_tokens].copy_(
+                self._decode(
+                    mixed_qkv[:num_tokens],
+                    gate_logits[:num_tokens],
+                    slots[:num_seqs],
+                    starts[: num_seqs + 1],
+                    accepted[:num_seqs],
+                )
+            )
+            if num_tokens < output.shape[0]:
+                output[num_tokens:].zero_()
             return
 
         spec_rows = metadata.spec_token_indx
         non_spec_rows = metadata.non_spec_token_indx
         assert spec_rows is not None and non_spec_rows is not None
+        num_spec_seqs = metadata.num_spec_decodes
         output[spec_rows] = self._decode(
-            mixed_qkv[spec_rows], gate_logits[spec_rows], slots, starts, accepted
+            mixed_qkv[spec_rows],
+            gate_logits[spec_rows],
+            slots[:num_spec_seqs],
+            starts[: num_spec_seqs + 1],
+            accepted[:num_spec_seqs],
         )
         non_spec_output = output.new_empty(
             len(non_spec_rows), self.local_v_heads, self.head_v_dim
