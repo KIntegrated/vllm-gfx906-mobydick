@@ -2922,3 +2922,19 @@ dominated by the sparse-MQA attention path (their `sparse_mqa_triton.py` is
 The shared AR tax (~10-12 ms/step both forks) is the largest single
 actionable win available to BOTH forks and is tracked separately (P2P/VBIOS
 lead; AR fusion via the in-tree `all_reduce_wide_residual.py`).
+
+### sparse_mixer arm (dodoid) + seam-asymmetry notes (2026-12-23, cont.)
+
+- **dodoid sparse_mixer: span 16.6 ms vs 26.8 ms production → their whole
+  sparse-MQA DSA mixer (indexer + paged MQA kernel + o_proj, incl. its AR)
+  costs ~10.2 ms** — their largest family, tied with MoE. Log:
+  `/local/tmp/gap_d906_abl_sparse.log`.
+- **Seam asymmetry correction — our `gdp_mixer` seam understates the GDP
+  family.** Ours sits inside `_forward_core` (prices only the recurrent/conv
+  inner work; the qkv projection and o_proj run outside it). Their
+  `gdp_mixer` seam sits at model level and prices the WHOLE mixer (qkv +
+  preps + recurrent + o_proj). Our "GDP ≈ 2-4 ms" is therefore a lower
+  bound on the family, not the family price. Same class of asymmetry as
+  moe_experts (ours skips top-k, theirs does not).
+- Added a matching `sparse_mixer` seam to our amd model (commit
+  `46a0b909ec`) to price our attention family the same way.
