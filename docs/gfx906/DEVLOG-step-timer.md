@@ -61,7 +61,20 @@ remainder.
 - **The boot-to-boot drift floor is ~4.8 ms.** Two baseline boots, identical code: 53.89
   and 58.70 ms/step. One boot per arm cannot resolve anything smaller, so arms must be
   interleaved (workspace `AGENTS.md`: "Sequential arms confound order with the thing you
-  are testing").
+  are testing"). Measured on dense-27B; on NemoChonk-95B the same-day drift between
+  identical production boots was only ~0.1–0.2 ms (2026-12-23) — the floor is
+  model/load-specific, do not import it blindly, but cross-session arm arithmetic
+  stays unreliable.
+- **Ablation-arm spans are clock-distorted vs production (measured 2026-12-23,
+  NemoChonk TP=4).** `rocm-smi` sampled during benches: production runs mostly at
+  sclk 1800/1711 + mclk 1000 (pegged); ablated (lighter-load) boots run substantially
+  at sclk 1556/1339 (74–86% of max) + mclk 800–1000. Arm costs derived as
+  baseline − span_arm are therefore underestimates, and out-of-seam savings get
+  masked under ablation (a 3.6 ms production saving showed as 0.6 ms under a
+  `moe_experts` arm). Differences BETWEEN ablated boots (similar load → similar
+  clocks) are the trustworthy quantities; pin clocks (`sudo rocm-smi
+  --setsclk/--setmclk`) for arm sessions that must compare against production, and
+  sample clocks during every bench.
 
 ## The measurement (dense 27B, MTP k=3, ladder `[4,8,12,16]`, maxlen 8192, B=1)
 

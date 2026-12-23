@@ -1712,3 +1712,70 @@ bitwise-identical real-row outputs.
   ~0.45 ms.
 
 VERDICT: SHIPPED
+
+## 2026-12-23 (night 2) — Family-AR split attempt: routed AR ~1.3–1.5 ms (caveated); ablation-arm spans are clock-distorted vs production; same-day boot drift only ~0.1–0.2 ms
+
+**VERDICT:** OPEN (split indicative) · **GATE:** none passed — methodology session; any port from this needs a serving A/B · logs `/local/tmp/gap_our_b4_{prod2,armoeexp,moeexp,ar}.log`
+
+## HYPOTHESIS
+If the ~3.5 ms family-AR cost (B2 `ar,moe` boot) splits into a small routed AR and a
+large shared AR, the port target is shared-AR deferral/fusion; if the routed AR
+dominates, it is routed-AR overlap. Measured with a same-session arm set
+(`ar,moe_experts` combined + `moe_experts` + `ar` + production re-baseline, all clean
+cache, time-series span medians via `/local/tmp/span_phases.py`).
+
+## What was done / Evidence (all c=1 / c=4 ms, span medians, today ~17:30–18:15 UTC)
+- Production re-baseline (S0): **16.43 / 29.75** (tok/s 82.8 / 168.6) vs yesterday's
+  16.54 / 29.91 → **same-day boot-to-boot drift only ~0.1–0.2 ms for this model**
+  (the ~4.8 ms floor in `DEVLOG-step-timer.md` was measured on dense-27B; do not
+  import it blindly, but cross-session arm arithmetic remains unreliable).
+- Arm spans: `ar,moe_experts` **9.08 / 14.03**; `moe_experts` **12.46 / 20.48**;
+  `ar` **11.76 / 21.80**. QA probe on the combined-ablated server: 0/4 degenerate
+  output → seams verified firing (tok/s under ablation is acceptance-confounded,
+  ignored per protocol).
+- Derived: E (inside `experts()`) = S0 − span_me = **3.97 / 9.27**; A (all ARs) =
+  **4.67 / 7.95** (matches B2's 4.7/7.7 → AR tax invariant, methodology cross-check
+  passes); **R (routed AR inside `experts()`) = E + A − drop = 1.29 / 1.50**
+  (28 collectives ≈ 46–54 µs each); E−R (router+prep+kernels) = **2.68 / 7.77**;
+  A−R (shared + non-family ARs) = **3.38 / 6.45**. With B2's non-family ~4.2 ms
+  invariant, shared AR ≈ 2.0–2.3 ms (c=4) — family ARs pay ~4–5× the non-family
+  per-collective price (~15 µs) on tiny tensors (12 KB routed / 49 KB shared at
+  c=4) → latency/rendezvous-bound, not bandwidth.
+- Static: both forks issue the same family AR count (routed AR inside `experts()`
+  via FusedMoE reduce_results=True + shared AR inside `shared_experts()` = 2/layer
+  × 28 = 56); dodoid's explicit-AR `routed_epilogue` is SP-residual-only (off here).
+
+## FINDING 1 — ablation-arm spans are clock-distorted vs production (measured)
+- `rocm-smi` sampled every 2 s during each bench: production bench runs mostly at
+  **sclk 1800/1711, mclk 1000 (pegged)**; ablated benches run substantially at
+  **sclk 1556/1339 (74–86% of max), mclk 800–1000** (logs `/local/tmp/clocks_*.txt`).
+- Consequence: arm costs derived as S0 − span_arm are **underestimates**, and
+  out-of-seam savings get masked under ablation — the gate port's ~3.6 ms saving is
+  visible in production (B2→B3: 34.0→30.4) but only ~0.6 ms under `moe_experts`
+  ablation (21.1→20.48). This explains the apparent "E shrink" (B2 12.9 → today
+  9.27): the gate port verifiably touched only `self.gate` (outside `experts()`),
+  so E cannot have really shrunk; the ablated-boot downclocking inflates span_me
+  and hides the saving. R's bias direction is indeterminate (inflated spans enter
+  with signs −,−,+) → treat R as indicative, not precise.
+- Protocol implication: future arm sessions should pin clocks
+  (`sudo rocm-smi --setsclk/--setmclk`) or treat arm-vs-S0 deltas as lower bounds;
+  differences BETWEEN ablated boots (similar load → similar clocks) are the most
+  trustworthy quantities (E−R, A−R above are S0-free).
+
+## FINDING 2 — measurement protocol additions (this session)
+- Time-series span assignment: `/local/tmp/span_phases.py <log> <bench.txt>
+  <benchstart> 1,4` — bench output wrapped with `date -u +%H:%M:%S` per JSON line;
+  **use medians** (phase-boundary bleed ±1 s contaminates means/p10/p90; rep0-c1
+  bundles into the excluded warmup phase).
+- QA probe against an ablated server verifies seam firing (degenerate output =
+  fired); banner alone only proves env parsing.
+- Clock sampling (`rocm-smi --showclocks` every 2 s) during every bench from now on.
+
+## Port implications (queued, need serving A/B gates)
+- Family ARs are latency-bound: candidates are (a) overlap family ARs with
+  subsequent compute (dodoid's overlap pipeline is the design reference but is
+  untracked/dormant in their repo), (b) defer/fuse the shared-expert AR (the routed
+  AR cannot move — the latent norm is nonlinear and must see the reduced sum),
+  (c) reduce rank skew after the big expert kernel. None attempted yet.
+
+VERDICT: OPEN
