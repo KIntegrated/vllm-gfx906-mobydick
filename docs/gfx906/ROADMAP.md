@@ -255,6 +255,19 @@ are refuted (acceptance 0.649 vs 0.656). Full table in
 `DEVLOG-mistral5-nemochonk.md` (2026-12-23). Priority order: **D906-8 (attention
 path) → MoE scaffolding/experts call-context → shared AR tax (helps both forks)**.
 
+**Progress 2026-12-23 (same methodology, med of 3, TP=4 MTP k=1):** D906-8 SHIPPED
+(HIP fp8 sparse-MQA kernel, bitwise parity): c=4 106.1→147.2 tok/s, span ~50→35.3ms.
+D906-9 skinny-GEMM port SHIPPED (`fp16_gemm_skinny_gfx906`, their verbatim guard,
+bitwise parity): c=4 147.2→**153.4 tok/s**, span 35.3→**33.6ms**; dodoid 174.5 /
+26.6ms → remaining gap **1.14x tok/s, 7.0ms span**. Custom AR measured
+(`VLLM_GFX906_CUSTOM_AR=1`, their default): c=1 +9% (59.1→64.6, span 23.4→21.0ms),
+c=4 neutral — default flip recommended, pending review. Widened skinny guard
+DEAD-END (c=1 +1.9ms span regression, reverted; eager ratios did not transfer —
+DVFS). MoE code-localization found the forks near-identical (GEMMs, router, apply,
+framework forwards all equivalent); the MoE residual needs a re-price of the
+moe/moe_experts arms on the current build before further ports. Details:
+`DEVLOG-mistral5-nemochonk.md` 2026-12-23 entries.
+
 ### D906-6 — make NemoChonk produce coherent text · [#96](../../issues/96) — **DONE 2026-12-21**
 
 Resolved: our own gfx906 fp16 staging in `_run_sparse_mqa` replaced the caller's

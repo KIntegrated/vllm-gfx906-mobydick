@@ -3164,3 +3164,90 @@ timing 110.1us vs their 110.7us at M=8/ctx=2048.
 VERDICT: SHIPPED — HIP fp8 sparse-MQA decode kernel ported, bitwise parity
 with dodoid, c=4 106.1→147.2 tok/s (dodoid 174.5), span 47-51→35.3ms
 (dodoid 26.6ms); ~60% of the span gap closed; acceptance and QA intact.
+
+## 2026-12-23 — D906-9: MoE-gap localization, skinny-GEMM port (c=4 147→153 tok/s), custom-AR measurement, widened-guard DEAD-END
+
+**VERDICT:** `SHIPPED` (skinny port, their verbatim guard) · `DEAD-END`
+(widened guard) · `OPEN` (MoE scaffolding residual). **GATE:** serving
+wall-clock A/B + device span, consistent-prompt protocol, med of 3.
+
+### Localization: the MoE code is near-identical; the differences are dispatch defaults
+- Model: 32 GDP + 28 MoE + 8 sparse-attn layers (+1 MoE drafter); MoE = 512
+  experts top-10, latent 768, intermediate 4096, 1 shared expert,
+  routed_scale 3.16, router_bias_space=score, clamp 16.0.
+- moe.py forward, experts apply (gfx906_mxfp4.py), router (both Triton),
+  RoutedExperts.forward_modular, MoERunner forward: equivalent both forks for
+  this config. Eager microbench (/local/tmp/moe_ops_bench.py): router 81.1 vs
+  74.6us/call (M=8, E=512, topk=10); all raw ops within noise. Our router
+  kernel's _MAX_TOKENS=1/_MAX_TOPK=8 bounds are only in
+  can_use_sigmoid_bias_flat_topk — amd/moe.py's guard bypasses them, so
+  production (M=8, topk=10) runs it anyway (81us, constant in M); not the gap
+  (6.5us x 28 layers = 0.18ms).
+- Op census (VLLM_GFX906_OP_INVENTORY=1, log /local/tmp/gap_our_opinv.log):
+  all linears route through vllm.rocm_unquantized_gemm; top weight stream is
+  K=3072 N=4608 (GDP wqkv_gate, 32 calls/step, 3456 MiB/trace); MoE shapes
+  gate K=3072 N=512, down K=3072 N=768, up K=768 N=3072, shared K=3072 N=1024
+  / K=1024 N=3072; all_reduce vllm.all_reduce.default x1000 (shapes (8,3072)
+  x288, (4,3072) x288); ATen elementwise population negligible (89 MiB/trace).
+- TWO dispatch-default differences vs dodoid:
+  1. Their rocm_unquantized_gemm_impl has a default-on VLLM_GFX906_SKINNY_FP16
+     tier (fp16_gemm_skinny_gfx906) that ours lacked.
+  2. Their production boots with CUSTOM all-reduce first in dispatch order
+     ("Using ['CUSTOM', 'PYNCCL'] ... for group 'tp:0'"); ours PYNCCL only.
+
+### Experiment 1: VLLM_GFX906_CUSTOM_AR=1 (no code change; their default, our D906-2 port)
+- c=1: 59.1→**64.6 tok/s (+9%)**, span 23.4→**21.0ms**. c=4: **neutral**
+  (147.4 vs 147.2 tok/s clean re-bench after build contention cleared; span
+  35.5 vs 35.3ms). QA probes intact; acceptance within noise. Log
+  /local/tmp/gap_our_customar.log.
+- Recommendation: flip our default on to match theirs (c=1 win, c=4 neutral,
+  correctness verified) — left OFF pending user review of the default.
+
+### Experiment 2: port fp16_gemm_skinny_gfx906 + dispatch tier — SHIPPED
+- csrc/rocm/fp16_gemm_skinny_gfx906.cu (MIT, 715 lines, attribution header,
+  body byte-identical): wave64 skinny-M fp16 GEMM (out[M,N]=x[M,K]@w[N,K].T),
+  LDS-staged activations, native v_dot2_f32_f16, deterministic (fixed
+  reduction order, no atomics → graph-replay bit-identical). Generic:
+  M in [1,9], K%8==0, any N; the cfg picker is a piecewise rule tuned on
+  their models (falls through to default cfgs for NemoChonk shapes).
+- Wired: VLLM_ROCM_EXT_SRC + ops.h + torch_bindings + the dispatch tier in
+  rocm_unquantized_gemm_impl verbatim (env VLLM_GFX906_SKINNY_FP16 default
+  "1"; fp16, 1<=n<=9, k%8==0, k>=16384 or (n>=2 and m>=32768) or (n>=8 and
+  m>=4096)). On NemoChonk only K=3072 N=4608 @ M>=8 qualifies.
+- Parity: **bitwise-identical** vs their prebuilt .so on 7 shapes
+  (/local/tmp/skinny_parity.py; skinny_parity_{ours,theirs}.pt).
+- Serving A/B (custom AR off, log /local/tmp/gap_our_skinny.log): c=4
+  147.2→**153.4 tok/s**, span c=4 35.3→**33.6ms (-1.7ms)**; c=1 ~neutral
+  (61.0 vs 59.1 — the guard does not fire at M=2 for our fp32 lm_head); QA
+  intact; acceptance 0.661 vs 0.665. Remaining gap: c=4 **1.14x** tok/s
+  (153.4 vs 174.5, was 1.19x), span 33.6 vs 26.6ms (7.0ms, was 8.7ms).
+
+### Experiment 3: widened skinny guard — DEAD-END
+- Eager matrix (/local/tmp/skinny_matrix.py, chain-vs-skinny, M=2/4/8 x 13
+  shapes incl. edge shapes N=132/256, K=128): skinny won everywhere measured
+  (1.2-7x; two noise-level ties) — MoE shapes gate 58→38, down 62→47, up
+  62→17, shared 63→47/62→32us; GDP o_proj K=384 N=3072 60→9us.
+- Widened the guard to all bias-free fp16 M<=9 GEMMs (+ [N,K]-convention
+  check) and booted (log /local/tmp/gap_our_skinny2.log): **c=1 REGRESSED**
+  (61.0→55.2 tok/s, span 23.4→25.3ms +1.9ms) and **c=4 did not improve**
+  (154.6 vs 153.4 tok/s noise; span 33.9 vs 33.6ms). Reverted to their
+  verbatim guard (committed state).
+- Lesson (matches the standalone-≠-production trap in dvfs-mi50.md): eager
+  chain numbers at M<=4 sit on a DVFS-depressed ~62us floor, so the eager
+  ratios overstated skinny's win; in the production clock regime our M<=4
+  GEMV leg is faster than skinny. Their conservative guard is correct for
+  this model. VERDICT: DEAD-END — do not widen without a serving A/B per
+  shape family.
+
+### MoE scaffolding residual — OPEN
+- The pre-D906-8 decomposition (moe ~22ms vs ~10ms) carried seam asymmetries
+  (our moe_experts seam skips router+AR+framework prep; theirs skips only
+  apply). GEMM kernels, router, apply and framework forwards all measure
+  equivalent both forks; custom AR is c=4-neutral; the ATen elementwise
+  population is negligible. Next: re-price the moe/moe_experts arms on the
+  current build (post-D906-8 + skinny) before porting anything else into MoE.
+
+VERDICT: SHIPPED — skinny GEMM port (their guard) c=4 147.2→153.4 tok/s,
+span 35.3→33.6ms, bitwise parity, QA/acceptance intact; custom AR measured
+(c=1 +9%, c=4 neutral, default flip recommended); widened guard DEAD-END
+(c=1 +1.9ms span regression, reverted); MoE residual OPEN pending re-price.
