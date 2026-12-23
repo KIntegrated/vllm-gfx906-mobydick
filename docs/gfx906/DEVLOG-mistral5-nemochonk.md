@@ -2842,3 +2842,24 @@ Measured: span is 49.5-51.1 ms — the gap is device time, not IPC.
   the step.
 - "c=1 gap decomposes into ~1.4x step time and ~1.8x acceptance" — the
   acceptance half is refuted by finding 1.
+
+### Served ablation pricing (span delta, same session, drift floor ~4.8 ms)
+
+Baseline span 49.5-51.1 ms (production boot above). Each arm one boot,
+`VLLM_GFX906_ABLATE=<arm>`, read **span** (device ms/step) — never tok/s
+(ablating changes logits → acceptance craters → tok/s confounded; measured:
+gdp_mixer arm tok/s 71.7 vs 106 baseline despite *less* work).
+
+| arm | span (device) | delta vs baseline | family cost |
+|---|---|---|---|
+| `gdp_mixer` | 46.4-49.6 ms | ~2-4 ms | GDP mixer ≈ 2-4 ms — **not the gap** (the old ~40-46 ms estimate was tok/s-confounded) |
+| `moe` | **27.9 ms** | **~22 ms** | **latent MoE ≈ 22 ms — the dominant family** |
+
+Our span minus MoE (~28 ms) ≈ dodoid's *entire* step (26.8 ms). Two readings,
+to be disambiguated by pricing `moe` on the dodoid fork (its ablate system has
+the same arm): (a) their MoE costs the same ~22 ms and our *non-MoE* work is
+inflated (~28 ms vs their ~5 ms), or (b) their MoE is nearly free (overlap
+path — their seam comment warns "a run with routed-MoE overlap on must not use
+this arm") and our MoE scaffolding is the gap. Logs:
+`/local/tmp/gap_our_abl_gdp.log`, `/local/tmp/gap_our_abl_moe.log`,
+`/local/tmp/gap_d906_abl_moe.log`.
