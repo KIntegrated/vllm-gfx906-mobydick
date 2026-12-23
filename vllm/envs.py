@@ -1747,6 +1747,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_GFX906_W4A8_MOE_PREFILL": lambda: os.environ.get("VLLM_GFX906_W4A8_MOE_PREFILL", "0") == "1",
     # FP16 MoE GEMV fast path for unquantized FP16 MoE at M<=4 (ported from dodoid project-906, default OFF)
     "VLLM_GFX906_FP16_MOE_GEMV": lambda: os.environ.get("VLLM_GFX906_FP16_MOE_GEMV", "0") == "1",
+    # DCP fast exchange via custom all-reduce (ported from dodoid project-906, default OFF)
+    # Blocker: requires VLLM_ROCM_USE_AITER_CUSTOM_AR=0 (AITER precedence means ca_comm is None)
+    "VLLM_GFX906_DCP_DIRECT": lambda: os.environ.get("VLLM_GFX906_DCP_DIRECT", "0") == "1",
+    "VLLM_GFX906_DCP_DIRECT_LOG": lambda: os.environ.get("VLLM_GFX906_DCP_DIRECT_LOG", "0") == "1",
+    "VLLM_GFX906_DCP_FUSED_COMBINE": lambda: os.environ.get("VLLM_GFX906_DCP_FUSED_COMBINE", "0") == "1",
     # EngineCore host-region timer (diagnostic only, no compile impact)
     "VLLM_GFX906_HOST_TIMER": lambda: os.environ.get("VLLM_GFX906_HOST_TIMER", "0") == "1",
     "VLLM_GFX906_HOST_TIMER_EVERY": lambda: os.getenv("VLLM_GFX906_HOST_TIMER_EVERY"),
