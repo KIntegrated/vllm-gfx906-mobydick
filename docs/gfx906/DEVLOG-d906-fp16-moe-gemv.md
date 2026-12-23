@@ -5,9 +5,9 @@
 > (Apache-2.0), file `vllm/model_executor/layers/fused_moe/gfx906_fp16_moe_gemv.py`
 > (156 lines).
 
-**VERDICT:** `OPEN` — code ported with correctness fix, pending serving A/B.
-**GATE:** serving A/B on an unquantized FP16 MoE model at decode M≤4 with
-`VLLM_GFX906_FP16_MOE_GEMV=1` vs `=0`.
+**VERDICT:** `OPEN` — code ported with correctness fix, default **OFF**
+pending serving A/B. **GATE:** serving A/B on an unquantized FP16 MoE model
+at decode M≤4 with `VLLM_GFX906_FP16_MOE_GEMV=1` vs `=0`.
 
 ## HYPOTHESIS
 
@@ -30,8 +30,9 @@ padded/aligned GEMM chain's redundant work.
    All d906 gates kept verbatim (M≤4, fp16, SiLU-only, no router-weight-on-
    input, no expert_map, no quant, no LoRA, N_half≤512 power-of-2, N_half%8==0,
    K%128==0, K%16==0, w1.shape[1]==2*N_half).
-3. **`vllm/envs.py`** — registered `VLLM_GFX906_FP16_MOE_GEMV` (default on,
-   matching dodoist).
+3. **`vllm/envs.py`** — registered `VLLM_GFX906_FP16_MOE_GEMV` (default
+   **OFF** — changed from dodoid's default-on since this is an unvalidated
+   code path on our fork; dodoid's default was for their tested deployment).
 
 ## Code review findings (agent review, 2026-12-22)
 

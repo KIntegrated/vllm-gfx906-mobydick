@@ -17,7 +17,9 @@ _ENV = "VLLM_GFX906_FP16_MOE_GEMV"
 
 
 def fp16_moe_gemv_enabled() -> bool:
-    return os.environ.get(_ENV, "1") == "1"
+    # Default OFF: new code path, not yet serving-A/B'd on this fork.
+    # dodoid ships default-on for their tested deployment; ours is unvalidated.
+    return os.environ.get(_ENV, "0") == "1"
 
 
 @triton.jit
