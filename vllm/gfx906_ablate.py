@@ -102,6 +102,7 @@ ARMS: tuple[str, ...] = (
     "moe_experts",
     "gdp_mixer",
     "wide_residual",
+    "sparse_mixer",
 )
 
 _RAW = os.environ.get("VLLM_GFX906_ABLATE", "") or ""

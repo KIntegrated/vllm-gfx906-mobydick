@@ -10,6 +10,7 @@ import torch
 from torch import nn
 from transformers import PreTrainedConfig
 
+from vllm import gfx906_ablate as ablate
 from vllm.compilation.decorators import support_torch_compile
 from vllm.config import VllmConfig
 from vllm.distributed import get_pp_group
@@ -312,6 +313,12 @@ class Mistral5DecoderLayer(nn.Module):
 
         if isinstance(self.self_attn, MistralGDPAttention):
             update = self.self_attn(positions, normed)
+        elif ablate.on("sparse_mixer"):
+            # Marginal-cost seam (VLLM_GFX906_ABLATE=sparse_mixer): the whole
+            # sparse-MQA DSA mixer -- indexer, paged MQA kernel and o_proj --
+            # as the shape-correct zeros it would have written. Step shape
+            # unchanged; read span, never tok/s.
+            update = torch.zeros_like(normed)
         else:
             update = self.self_attn(normed, normed_hidden_states=normed)
         residual_streams = self.attention_wide_residual.write(residual_streams, update)
