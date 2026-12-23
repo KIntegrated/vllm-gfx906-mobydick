@@ -89,6 +89,12 @@ production run)
             sits at their op call site); wqkv_gate, decay/beta, norms and o_proj
             still run on both sides.
 
+    gdp_recurrent
+            only the FLA recurrent kernel inside ``gated_delta_net_decode`` --
+            the householder expansion and every prep around it still run.
+            Mirrors dodoid's ``gdp_kernel`` scope (their custom op is the
+            recurrent kernel alone) for the recurrent-cost comparison.
+
     moe     the whole MistralLatentMoE: gate, down-projection, routed experts, its
             all-reduce, latent norm, up-projection and shared expert, replaced by the
             zeros it would have written. The MoE's own all-reduce goes with it, which is
@@ -136,6 +142,7 @@ ARMS: tuple[str, ...] = (
     "gdp_mixer",
     "gdp_full",
     "gdp_op",
+    "gdp_recurrent",
     "wide_residual",
     "sparse_mixer",
 )

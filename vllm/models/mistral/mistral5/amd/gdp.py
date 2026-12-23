@@ -184,6 +184,15 @@ def gated_delta_net_decode(
     if not tokens or not state_indices.size(0):
         return q.new_zeros(tokens, heads, value_dim)
     q, k, v, g, beta = _expand_householder_updates(q, k, v, g, beta)
+    if ablate.on("gdp_recurrent"):
+        # Marginal-cost seam (VLLM_GFX906_ABLATE=gdp_recurrent): only the FLA
+        # recurrent kernel itself -- the householder expansion and every prep
+        # around it still run. Mirrors dodoid's gdp_kernel scope (their custom
+        # op is the recurrent kernel alone). Read span, never tok/s.
+        live = torch.arange(tokens, device=q.device) < query_start_loc[-1]
+        return q.new_zeros(tokens, heads, value_dim).masked_fill(
+            ~live[:, None, None], 0
+        )
     # Reuse the token's slot for each step; the last update leaves its snapshot.
     # The recurrent op supports padded pool strides and must update the original.
     output, _ = fused_recurrent_gated_delta_rule(
