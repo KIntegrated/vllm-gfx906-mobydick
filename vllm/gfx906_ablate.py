@@ -75,6 +75,13 @@ production run)
             ``@eager_break_during_capture`` and still runs its layer lookup -- this arm
             prices the mixer's work and its inner ops' dispatch, not that shell.
 
+    gdp_full
+            the whole ``self.self_attn(...)`` GDP attention call in the decoder layer
+            (qkv projection, preps, recurrent kernel, norms, o_proj), replaced by
+            zeros. Mirrors dodoid's ``gdp_mixer`` seam scope exactly (their seam sits
+            at the call site) for like-for-like comparison; ``gdp_mixer`` prices only
+            the inner mixer work.
+
     moe     the whole MistralLatentMoE: gate, down-projection, routed experts, its
             all-reduce, latent norm, up-projection and shared expert, replaced by the
             zeros it would have written. The MoE's own all-reduce goes with it, which is
@@ -120,6 +127,7 @@ ARMS: tuple[str, ...] = (
     "moe_apply",
     "moe_router",
     "gdp_mixer",
+    "gdp_full",
     "wide_residual",
     "sparse_mixer",
 )

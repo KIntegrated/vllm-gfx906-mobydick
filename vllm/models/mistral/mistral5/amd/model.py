@@ -312,7 +312,16 @@ class Mistral5DecoderLayer(nn.Module):
             )
 
         if isinstance(self.self_attn, MistralGDPAttention):
-            update = self.self_attn(positions, normed)
+            if ablate.on("gdp_full"):
+                # Marginal-cost seam (VLLM_GFX906_ABLATE=gdp_full): the whole
+                # GDP attention call -- qkv projection, preps, recurrent
+                # kernel, norms and o_proj -- as the shape-correct zeros it
+                # would have written. Mirrors dodoid's gdp_mixer seam scope
+                # exactly (their seam sits at this call site) for like-for-like
+                # comparison; our gdp_mixer arm prices only the inner mixer.
+                update = torch.zeros_like(normed)
+            else:
+                update = self.self_attn(positions, normed)
         elif ablate.on("sparse_mixer"):
             # Marginal-cost seam (VLLM_GFX906_ABLATE=sparse_mixer): the whole
             # sparse-MQA DSA mixer -- indexer, paged MQA kernel and o_proj --
