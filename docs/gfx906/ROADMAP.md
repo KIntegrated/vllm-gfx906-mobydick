@@ -474,31 +474,33 @@ kernel before porting it.
 ~4× KV capacity over plain TP4, but it edits `vllm/v1/core/*` and the scheduler.
 Decide scope after D906-2/3, and do not start from their pre-0.34 diff.
 
-### D906 porting session 2026-12-22 — four features ported
+### D906 porting session 2026-12-22 — four features ported and MERGED
 
-Four features ported from project-906, each in its own branch with its own
-devlog. **None benefit NemoChonk** (MXFP4 path, DCP=1, CPU/IPC-bound) — they
+Four features ported from dodoid project-906, each with its own devlog.
+**All merged to `gfx906/v0.36.0-custom-ar` on 2026-12-23.** All default OFF.
+**None benefit NemoChonk** (MXFP4 path, DCP=1, CPU/IPC-bound) — they
 target other models or deployment scenarios.
 
-| Feature | Branch | Status | Benefits |
+| Feature | Status | Default | Benefits |
 |---|---|---|---|
-| W4A8 MoE prefill | `gfx906/port-w4a8-moe-prefill` | Built, op registered | Qwen3.5-35B-AWQ (flagship) |
-| FP16 MoE GEMV | `gfx906/port-fp16-moe-gemv` | Syntax-verified | Unquantized FP16 MoE models |
-| DCP gfx906 | `gfx906/port-dcp-gfx906` | Module copied, wiring deferred | Future DCP>1 (AITER blocker) |
-| Mixed windows | `gfx906/port-mixed-windows` | Syntax-verified | Mixed prefill/decode workloads |
+| W4A8 MoE prefill | **MERGED**, build verified | OFF | Qwen3.5-35B-AWQ (flagship) |
+| FP16 MoE GEMV | **MERGED**, syntax-verified | OFF (fixed from dodoid's ON) | Unquantized FP16 MoE models |
+| DCP gfx906 | **MERGED**, module only | OFF | Future DCP>1 (AITER blocker) |
+| Mixed windows | **MERGED**, A/B measured | OFF | Mixed workloads (NEUTRAL) |
 
 Devlogs: `DEVLOG-d906-w4a8-moe-prefill.md`, `DEVLOG-d906-fp16-moe-gemv.md`,
 `DEVLOG-d906-dcp-gfx906.md`, `DEVLOG-d906-mixed-windows.md`.
 
 **Key findings:**
 - W4A8 prefill: benefits Qwen3.5-35B-AWQ (all gates pass: group-128, N%512==0,
-  BM=8). Default OFF pending PPL A/B. Build verified.
+  BM=8). Build verified — symbol in `_rocm_C.abi3.so`.
 - FP16 MoE GEMV: critical `topk_ids=-1` padding guard fix applied (IMA
-  prevention). Does NOT benefit NemoChonk (MTP draft is MXFP4, not FP16).
+  prevention). Default changed from dodoid's ON to OFF — unvalidated on our fork.
 - DCP gfx906: **AITER precedence blocker** — `ca_comm` is None when AITER
   custom AR is enabled (default on ROCm). Needs `VLLM_ROCM_USE_AITER_CUSTOM_AR=0`.
-- Mixed windows: core scheduler.py change, env-gated default OFF. Does NOT
-  address our CPU/IPC wait_model bottleneck.
+  Call-site wiring deferred (DCP=1 in our deployment).
+- Mixed windows: A/B measured **NEUTRAL** — ~7% TTFT improvement offset by
+  ~4-9% decode throughput cost. Consistent with CPU/IPC-bound bottleneck.
 
 ## Next — 0.30-post and 0.31
 
