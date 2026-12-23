@@ -134,11 +134,16 @@ class MistralLatentMoE(nn.Module):
         self.shortcut_norm = (
             RMSNorm(hidden_size, eps=config.rms_norm_eps) if has_shortcut else None
         )
+        # fp32 accumulation from an fp16 weight: the checkpoint stores router
+        # weights in BF16, so fp16 storage is exact, and on gfx906 this is the
+        # difference between the hipBLAS fp32 fallback and the row-parallel
+        # dense_gemv_f32_m_gfx906 kernel (GateLinear tier 6a).
         self.gate = GateLinear(
             hidden_size,
             num_experts,
             out_dtype=torch.float32,
-            force_fp32_compute=True,
+            params_dtype=torch.float16,
+            force_fp32_compute=False,
             prefix=f"{prefix}.gate",
         )
         self.router_biases = (
