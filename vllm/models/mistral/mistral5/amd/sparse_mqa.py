@@ -53,6 +53,7 @@ class MistralSparseMQABackend(AttentionBackend):
     supported_kv_cache_dtypes: ClassVar[list[CacheDType]] = [
         "auto",
         "bfloat16",
+        "float16",
         "fp8_ds_mla",
     ]
     forward_includes_kv_cache_update: bool = False
