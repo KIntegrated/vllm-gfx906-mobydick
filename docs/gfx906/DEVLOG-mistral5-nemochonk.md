@@ -1794,6 +1794,8 @@ documented load lottery. Two mitigations that work:
 - The c=1 gap to the fork (37.5 vs 73-81 tok/s) decomposes into ~1.4x step
   time and ~1.8x acceptance. The acceptance gap is draft-model quality, not
   kernel efficiency — not addressable without changing the checkpoint.
+  > SUPERSEDED 2026-12-23 (device-span entry at tail): acceptance measured
+  > identical on both forks (0.649 vs 0.656) — the entire gap is step time.
 
 ## 2026-12-21 (late) — CONCURRENCY SCALING: c=4 hits 89.8 tok/s aggregate, exceeding the fork's c=1 target
 
@@ -2401,9 +2403,11 @@ change (old: variable-length prompts; new: consistent 512-token prompt).
 
 ## 2026-12-23 — CPU bottleneck identified: 6 cores oversubscribed by TP=4; custom AR neutral at TP=4
 
-**VERDICT:** `OPEN` — CPU upgrade recommended. Custom AR `NEUTRAL` at TP=4.
+**VERDICT:** `SUPERSEDED` (2026-12-23, device-span entry at tail) — CPU upgrade recommended. Custom AR `NEUTRAL` at TP=4.
 **GATE:** per-core CPU load (mpstat), per-process CPU (ps), step timer
 per-rank breakdown, 512-token tok/s A/B.
+> SUPERSEDED: worker host wall (6.9-12.9 ms) is far below device span
+> (~50 ms) — the CPU does not pace the step; the GPU does.
 
 ### CPU is the bottleneck
 
@@ -2676,9 +2680,11 @@ measurably impact serving throughput.
 
 ## 2026-12-22 (evening) — wait_model is 97% of EngineCore host step time
 
-**VERDICT:** `OPEN` — root cause of the EngineCore↔worker gap identified as
+**VERDICT:** `SUPERSEDED` (2026-12-23, device-span entry at tail) — root cause of the EngineCore↔worker gap identified as
 IPC + CPU scheduling overhead in `wait_model`. **GATE:** serving A/B at c=4,
 TP=4, MTP k=1, fp32 head, FULL_AND_PIECEWISE.
+> SUPERSEDED: device span shows wait_model ≈ GPU device time on both forks
+> (51.4≈50 ms ours, 24.4≈26.8 ms dodoid); the gap is GPU-side, not IPC.
 
 ### Sub-region breakdown of step_with_batch_queue (n=900 steps)
 
@@ -2751,3 +2757,88 @@ is still oversubscribed (4 workers at ~220% CPU each = ~8.8 cores demanded).
 **The CPU upgrade is the only remaining hardware lever for serving
 performance.** The RAM upgrade was still worthwhile — it eliminates swap I/O
 as a confounding factor and reduces boot time.
+
+## 2026-12-23 — Device-span triangulation: the gap to dodoid is GPU-side, not CPU/IPC; the acceptance gap is refuted
+
+**VERDICT:** `OPEN` — root cause of the gap identified (our device step is 1.85x
+dodoid's; ~23 ms/step of extra GPU work is the entire gap). Fix pending.
+**GATE:** served triangulation (worker span + wall, EngineCore wait_model,
+/metrics acceptance, client tok/s) on BOTH forks, same day, same methodology:
+TP=4, MTP k=1, single consistent 512-token prompt, `usage.completion_tokens`,
+median of 3, interleaved c=1/c=4, 32 GB RAM. Logs: `/local/tmp/gap_d906_mtp1_f32.log`,
+`/local/tmp/gap_our_mtp1.log`.
+
+### HYPOTHESIS (refuted) — "wait_model 41.8 ms vs worker 7-12 ms = IPC round-trip + CPU scheduling; the CPU upgrade is the lever"
+
+If the EngineCore↔worker gap were host-side, the worker **device** span would
+match the host wall (~10 ms) and wait_model would exceed it by ~30 ms of IPC.
+Measured: span is 49.5-51.1 ms — the gap is device time, not IPC.
+
+### What was done
+
+1. **Ported dodoid's full step-timer capabilities** into our module (commit
+   `7863b402b3`): CUDA-event **device span** around the step bracket
+   (`VLLM_GFX906_STEP_TIMER_SPAN`, default on, async harvest, skips during
+   capture), `VLLM_GFX906_STEP_TIMER_SYNC=1` mode, wall-clock report cadence,
+   atexit `final=1` flush. Our previous port was a stripped 167-line
+   host-only version of their 509-line original — and the host-only `wall`
+   was what the "worker GPU time 7-12 ms" quotes rested on. Their module docs
+   document exactly this trap (a 33.9 ms host-only reading against a ~107 ms
+   actual GPU step).
+2. **Re-baselined both forks same day, same methodology.** The old dodoid
+   numbers (c=1=82.2, c=4=140.8) used the variable-prompt script; the new
+   consistent-prompt numbers below supersede them.
+3. Captured on both forks: client tok/s, `/metrics` spec-decode acceptance
+   counters, worker step timer (wall **and** span), EngineCore host timer.
+
+### Evidence — the triangulation table
+
+| metric | dodoid (v0.32.0+1189) | ours (v0.36.0) | ratio |
+|---|---|---|---|
+| tok/s c=1 (med of 3) | **72.1** (73.0/71.0/72.1) | **35.1** (35.1/38.1/33.7) | 2.05x |
+| tok/s c=4 (med of 3) | **174.5** (174.5/181.1/172.9) | **106.1** (106.1/104.7/107.7) | 1.64x |
+| acceptance (accepted/drafted) | 3065/4671 = **0.656** | 3043/4692 = **0.649** | ~1.00x |
+| worker wall (host submission) | 3.6-6.4 ms | 6.9-12.9 ms | ~1.7x |
+| **worker span (device)** | **26.8 ms** (all ranks identical) | **49.5-51.1 ms** | **1.85x** |
+| EngineCore wait_model | 24.4 ms | 51.4 ms | 2.1x |
+| step excl. wait_model | 0.58 ms | 1.56 ms | — |
+| implied c=1 step (tok/s ÷ accept len) | 23.0 ms | 47.0 ms | 2.0x |
+
+### Findings
+
+1. **The "~1.8x acceptance gap, draft-model quality, not fixable" claim is
+   REFUTED.** Acceptance is 0.649 vs 0.656 — identical, as expected for the
+   same checkpoint at k=1. The entire gap is step time.
+2. **Both forks are GPU-paced.** `span >> wall` on both; `wait_model ≈ span`
+   on both (24.4≈26.8 theirs, 51.4≈50 ours). The EngineCore is pure
+   GPU-waiting on both forks; IPC overhead is small on both (step excluding
+   wait_model: 0.58 vs 1.56 ms).
+3. **The "CPU bottleneck / IPC round-trip root cause" conclusion is
+   REFUTED** (supersedes the 2026-12-22 evening and 2026-12-23 CPU entries
+   below). Our host wall (6.9-12.9 ms) is far below our span (~50 ms) — the
+   CPU would need to be ~4x slower to pace the step. This also explains the
+   old 12-core/64 GB rig observation (same busy-wait spinning, no perf
+   impact): the GPU paced the step all along; the spinning never mattered.
+4. **The gap is ~23 ms/step of extra GPU work** (50 vs 27 ms device time at
+   identical batch shapes, checkpoint, and k). Where it goes is the open
+   question — served ablation pricing via span delta is next (gdp_mixer arm
+   first; baseline span 49.5-51.1 ms this session, drift floor ~4.8 ms).
+5. **Head-dtype confound, now measured:** dodoid's `ParallelLMHead` ignores
+   `hf_overrides head_dtype` (boot log: lm_head loads into fp16 param
+   regardless) — their fork structurally cannot run the fp32 head our model
+   card recommends. The fp32 head costs us ~2-7% (own A/B, 2026-12-22) —
+   small against the 2x gap, but note it in any parity claim.
+6. **Methodology supersession:** old dodoid c=1=82.2/c=4=140.8 (variable
+   prompts) → new c=1=72.1/c=4=174.5 (consistent prompt). All future
+   comparisons use the consistent-prompt script
+   (`/local/tmp/gap_bench.py`).
+
+### Superseded entries (markers added in place)
+
+- "wait_model is 97% of EngineCore host step time" (2026-12-22 evening) —
+  IPC/CPU root cause refuted by finding 3.
+- "CPU bottleneck identified: 6 cores oversubscribed" (2026-12-23) — refuted
+  by finding 3; the TP rank imbalance in host wall is real but does not pace
+  the step.
+- "c=1 gap decomposes into ~1.4x step time and ~1.8x acceptance" — the
+  acceptance half is refuted by finding 1.
