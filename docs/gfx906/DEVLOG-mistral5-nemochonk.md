@@ -1475,6 +1475,22 @@ gap_our_b2_moeexp.log, gap_our_b2_router.log.
   ARs_inside_family (all c=4 ms), because the runner's reduces go through
   the hooked tensor_model_parallel_all_reduce (moe_runner.py:474/503/539).
 
+### Addendum 5: combined `ar,moe` arm — 3.5 ms of our 7.7 ms AR tax sits inside the MoE family
+- Boot gap_our_b2_armoe.log (VLLM_GFX906_ABLATE=ar,moe, clean cache, banner
+  ACTIVE ARMS ['ar','moe']): span **8.0 ms c=1 / 11.7 ms c=4**.
+- Arithmetic (all c=4 ms): span(ar,moe) = B2 − family − AR_tax +
+  ARs_inside_family = 34.0 − 18.1 − 7.7 + X = 8.2 + X → **X = 3.5 ms** of
+  AR cost inside the MoE family (routed latent-768 AR + shared-expert
+  hidden-3072 AR, 56 collectives over 28 layers ≈ 62 µs each) vs ~15 µs
+  each for the ~277 non-family ARs (4.2 ms). At c=1: X = 8.0 − (21.0 −
+  10.5 − 4.7) = **2.2 ms**.
+- So the family's collectives pay ~4x the per-AR price of the rest of the
+  step (rendezvous stall absorbed after the big expert kernel is the
+  suspected mechanism). Split of routed vs shared AR and the like-for-like
+  comparison against dodoid's family-AR cost (their combined ar,moe boot
+  running) decide the port target: AR latency/count/overlap vs framework
+  prep + scaffolding.
+
 ### Next
 - Our `ar` arm re-price: DONE (addendum above) → 4.7 ms c=1 / 7.7 ms c=4
   with custom AR on (D906-11).
