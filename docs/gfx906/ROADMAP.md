@@ -245,15 +245,15 @@ in the recon doc. **NemoChonk now boots** on this rig (TP=4, 4x MI50, 26 GB/GPU)
 D906-3 for the MXFP4 MoE kernels that made it possible. **D906-6 is DONE** — the
 model now produces coherent text; see `DEVLOG-mistral5-nemochonk.md`.
 
-**Gap decomposition 2026-12-23 (device-span ablation, both forks same day/methodology):**
-our step ~50 ms device vs dodoid 26.8 ms — the ~23 ms gap is **attention mixer ~9 ms**
-(ours ~19 vs theirs ~10.2) + **MoE family ~12 ms** (ours ~22 vs theirs ~10; experts math
-~4-6 + scaffolding ~6) + small remainder. All-reduces cost ~10-12 ms/step on **both**
-forks (shared broken-P2P tax, not the fork gap). Both forks are GPU-paced
-(`wait_model ≈ span`); the earlier CPU/IPC-bottleneck and acceptance-gap explanations
-are refuted (acceptance 0.649 vs 0.656). Full table in
+**Gap decomposition 2026-12-23 (device-span ablation; CORRECTED same day — the
+morning dodoid arm numbers were cache-inert, see devlog afternoon entry):** our
+step ~50 ms device vs dodoid 26.8 ms at session start. All-reduces cost
+~10-12 ms/step on both forks per the morning arms — **that dodoid number is
+retracted** (seam never fired); re-measurement queued. Both forks are GPU-paced
+(`wait_model ≈ span`); the earlier CPU/IPC-bottleneck and acceptance-gap
+explanations are refuted (acceptance 0.649 vs 0.656). Full table in
 `DEVLOG-mistral5-nemochonk.md` (2026-12-23). Priority order: **D906-8 (attention
-path) → MoE scaffolding/experts call-context → shared AR tax (helps both forks)**.
+path) → MoE non-kernel residual → shared AR tax (helps both forks)**.
 
 **Progress 2026-12-23 (same methodology, med of 3, TP=4 MTP k=1):** D906-8 SHIPPED
 (HIP fp8 sparse-MQA kernel, bitwise parity): c=4 106.1→147.2 tok/s, span ~50→35.3ms.
@@ -267,6 +267,24 @@ DVFS). MoE code-localization found the forks near-identical (GEMMs, router, appl
 framework forwards all equivalent); the MoE residual needs a re-price of the
 moe/moe_experts arms on the current build before further ports. Details:
 `DEVLOG-mistral5-nemochonk.md` 2026-12-23 entries.
+
+**Progress 2026-12-23 afternoon (B2 baseline = new defaults):** custom-AR
+default flipped ON (da623dc750, user-approved; no-env boot dispatch identical
+to dodoid): c=1 **66.4** / c=4 **152.2** tok/s, span **21.0/34.0 ms** → gap to
+dodoid now **1.09x c=1 / 1.14x c=4**. MoE re-price on B2 (arms nest
+monotonically, all windows complete): family **18.1 ms** at c=4 = expert
+kernel 5.4 (microbench-equal to dodoid) + router **1.5** (new `moe_router`
+seam, c574af3227; ~0 at c=1) + **prep+copies+AR ≈ 6.0** + scaffolding GEMMs
+**5.2**; non-MoE step ours 15.9 ms vs theirs 16.6 ms — **ours is faster
+outside MoE; 100% of the remaining gap is MoE non-kernel work**. Methodology
+finding: dodoid's morning `moe`/`sparse_mixer` arms were **cache-inert**
+(torch compile cache replayed the production graph; seam audit prints zero)
+— those numbers retracted; both boot scripts now clear
+`~/.cache/vllm/torch_compile_cache` per ablation boot. Also: dodoid's
+`routed_moe_overlap.py`/`all_reduce_wide_residual.py` are untracked in their
+own repo → their overlap pipeline is dormant in all production boots. Next:
+our `ar` arm re-price (D906-11) + dodoid `moe`/`ar` re-runs with clean cache,
+then port at the prep/scaffolding residue.
 
 ### D906-6 — make NemoChonk produce coherent text · [#96](../../issues/96) — **DONE 2026-12-21**
 
