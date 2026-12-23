@@ -2938,3 +2938,19 @@ lead; AR fusion via the in-tree `all_reduce_wide_residual.py`).
   moe_experts (ours skips top-k, theirs does not).
 - Added a matching `sparse_mixer` seam to our amd model (commit
   `46a0b909ec`) to price our attention family the same way.
+
+### sparse_mixer arm (ours) — attention is the largest family gap (2026-12-23, final)
+
+- **ours sparse_mixer: span 30.9 ms vs ~50 ms baseline → our whole sparse-MQA DSA
+  mixer costs ~19 ms** vs dodoid ~10.2 ms (16.6 vs 26.8) — a **~9 ms gap, the single
+  largest family gap**. Matching model-level seams both forks (ours added in
+  `46a0b909ec`). Log: `/local/tmp/gap_our_abl_sparse.log`.
+- **Final decomposition (c=4 decode, device span):** total ~50 vs 26.8 ms
+  (~23 ms gap) = attention ~9 ms + MoE ~12 ms (experts math ~4-6 + scaffolding ~6,
+  seam-asymmetry caveats apply) + small remainder. Python-level ARs ~11.5 vs ~10.2 ms
+  are a **shared** broken-P2P tax, not the fork gap — lifting them (P2P/VBIOS or AR
+  fusion via the in-tree `all_reduce_wide_residual.py`) wins on BOTH forks.
+- **Port priority (ROADMAP D906-8):** attention path first (~9 ms), then MoE
+  scaffolding/experts call-context (~12 ms with caveats), then the shared AR tax.
+- Verdict for the measurement phase: `SHIPPED` (methodology + instrument + decomposition
+  all recorded); the port phase opens under D906-8.

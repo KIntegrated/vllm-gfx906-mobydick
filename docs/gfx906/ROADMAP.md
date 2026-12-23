@@ -245,6 +245,16 @@ in the recon doc. **NemoChonk now boots** on this rig (TP=4, 4x MI50, 26 GB/GPU)
 D906-3 for the MXFP4 MoE kernels that made it possible. **D906-6 is DONE** — the
 model now produces coherent text; see `DEVLOG-mistral5-nemochonk.md`.
 
+**Gap decomposition 2026-12-23 (device-span ablation, both forks same day/methodology):**
+our step ~50 ms device vs dodoid 26.8 ms — the ~23 ms gap is **attention mixer ~9 ms**
+(ours ~19 vs theirs ~10.2) + **MoE family ~12 ms** (ours ~22 vs theirs ~10; experts math
+~4-6 + scaffolding ~6) + small remainder. All-reduces cost ~10-12 ms/step on **both**
+forks (shared broken-P2P tax, not the fork gap). Both forks are GPU-paced
+(`wait_model ≈ span`); the earlier CPU/IPC-bottleneck and acceptance-gap explanations
+are refuted (acceptance 0.649 vs 0.656). Full table in
+`DEVLOG-mistral5-nemochonk.md` (2026-12-23). Priority order: **D906-8 (attention
+path) → MoE scaffolding/experts call-context → shared AR tax (helps both forks)**.
+
 ### D906-6 — make NemoChonk produce coherent text · [#96](../../issues/96) — **DONE 2026-12-21**
 
 Resolved: our own gfx906 fp16 staging in `_run_sparse_mqa` replaced the caller's
@@ -413,17 +423,33 @@ Instrumentation: `amd/_dbg.py` + probes in `amd/model.py`, `amd/gdp.py` and
 cannot kill the run. **REMOVED 2026-12-21** (`a09ef5b3c1`; a dead `_NAN_PROBE` line and
 its `import os` were missed then and removed in `4dac1c1bc5`'s follow-up). D906-6 is DONE.
 
-### D906-7 — the decode step is dominated by the GDP mixer's eager break · [#96](../../issues/96) — **OPEN 2026-12-21**
+### D906-7 — the decode step is dominated by the GDP mixer's eager break · [#96](../../issues/96) — **SUPERSEDED 2026-12-23 (device-span ablation)**
 
-Measured by ablation (interleaved serve A/B/A, `_ablate_measure.py --min-steps 60`): the GDP
+~~Measured by ablation (interleaved serve A/B/A, `_ablate_measure.py --min-steps 60`): the GDP
 mixer is **~40-46 ms of a ~57-64 ms PIECEWISE step** (~70 %); removing all 28-29 MoE layers
 moved ~0-2.6 ms and 200 all-reduces moved nothing, so the step is not set by captured kernel
-throughput. **UNRESOLVED and decided first:** `eager_break_during_capture` short-circuits under
-FULL, and production is `FULL_AND_PIECEWISE`, so how much of that 40 ms survives under FULL is
-unknown -- one `gdp_mixer` run under FULL with spec decode off settles it (`ms/token = 1000/tps`).
-If it holds, split with a `gdp_kernel`-style sub-arm before choosing between shrinking the break
-and fusing the mixer's ops. Do **not** reach for the fork's sparse-MQA HIP kernel: ours is
-already faster per layer. See `DEVLOG-mistral5-nemochonk.md` (gdp_mixer entry + verdict index).
+throughput.~~ **REFUTED 2026-12-23**: that ablation read tok/s, which acceptance changes
+confound (ablating the mixer craters acceptance, so tok/s falls even when the step gets
+cheaper). Re-priced with the device-span step timer (CUDA-event bracket, commit
+`7863b402b3`): the `gdp_mixer` arm moves span only **~2-4 ms** (46.4-49.6 vs 49.5-51.1 ms
+baseline). Caveat: our seam sits inside `_forward_core` and prices only the recurrent/conv
+inner work — the whole-mixer price (qkv+o_proj incl.) is unpriced on our side; dodoid's
+model-level seam prices the whole mixer. The step is GPU-paced but **not** by the GDP mixer:
+the dominant families are the MoE (~22 ms ours vs ~10 ms dodoid) and the sparse-MQA
+attention mixer (~19 ms ours vs ~10.2 ms dodoid) — see D906-8. See
+`DEVLOG-mistral5-nemochonk.md` (2026-12-23 entries).
+
+### D906-8 — port the sparse-MQA attention path (largest family gap) · [#96](../../issues/96) — **OPEN 2026-12-23**
+
+Device-span ablation (matching model-level `sparse_mixer` seams both forks, commit
+`46a0b909ec` on ours): our attention mixer costs **~19 ms/step** (span 30.9 vs ~50 ms
+baseline) vs dodoid **~10.2 ms** (16.6 vs 26.8) — a **~9 ms gap, the single largest
+family gap**. Their implementation is 3.6x our file size (`sparse_mqa_triton.py`) and
+their boot logs a HIP fp8 paged-MQA logits indexer kernel
+(`fp8_paged_mqa_logits_gfx906_v2` via `rocm_aiter_mla_sparse.py`) that ours lacks.
+Scope the port: indexer kernel, paged MQA kernel dispatch, o_proj arrangement. Gate:
+serving A/B at c=1/c=4 with the consistent-prompt script + span delta. See
+`DEVLOG-mistral5-nemochonk.md` (2026-12-23).
 
 ### D906-2 — port the custom all-reduce (one-shot / two-shot pull) · [#96](../../issues/96) — **DONE 2026-12-20**
 
