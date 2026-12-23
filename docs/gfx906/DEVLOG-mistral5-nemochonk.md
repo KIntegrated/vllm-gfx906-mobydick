@@ -1642,3 +1642,73 @@ tok/s (beats dodoid 72.1), c=4 152.2→164.5 (dodoid 174.5), span 21.0/34.0 →
   preallocated output buffer, drop the per-layer arange/masked_fill/copy_),
   keeping graph-padding rows zeroed for replay. Correctness-sensitive;
   needs the serving A/B + QA gate. Estimated win up to ~1.5–2 ms/step.
+
+## 2026-12-23 (late night) — Dodoid slice-to-real-tokens port: numerics SOUND; 4-kernel eager tail dropped from the GDP decode wrapper (c=1 79.5→81.4, c=4 164.5→166.9 tok/s)
+
+**VERDICT:** SHIPPED · **GATE:** serving A/B vs B3 (79.5/164.5 tok/s, 17.1/30.4 ms span) + QA + acceptance; NemoChonk TP=4 MTP k=1, med of 3, fresh compile (log /local/tmp/gap_our_sliceline.log)
+
+## HYPOTHESIS
+If dodoid's slice-to-real-tokens decode path is numerically sound and our fixed GDP
+gap is per-call eager wrapper overhead (not padding compute), porting their
+caller-side slicing and dropping our arange/masked_fill tail closes part of the
+op-level gap (our gdp_op 3.7/3.7 ms vs their gdp_kernel 2.25/2.05 ms) with
+bitwise-identical real-row outputs.
+
+## What was done
+- Numerics review of dodoid's approach (their `nvidia/gdp.py` `_forward_core`,
+  `_forward_spec`, `gated_delta_net_decode`): SOUND. Their callee tail is pure views
+  (`output[0].unflatten(0, (-1, num_householder))[:, -1]`); callers pre-slice inputs
+  to real tokens and zero graph-padding rows once per layer. Slicing removes only
+  rows the offset-bounded kernels never read (conv bounded by query_start_loc,
+  recurrent grid by cu_seqlens, state updates per-window slots, gate/expand preps
+  row-wise); our old tail (`live = arange(tokens) < query_start_loc[-1]`;
+  `masked_fill(~live)`) only ever modified padding rows. Metadata slices stay
+  consistent (state_indices[:num_seqs], qsl[:num_seqs+1], accepted[:num_seqs]).
+- CORRECTION to Addendum 7 above: dodoid's `gdp_kernel` seam sits at their
+  custom-op CALL SITE and skips the WHOLE op (their gdp.py:1584) — not
+  recurrent-only. Addendum 7's "our recurrent is 0.5–0.8 ms cheaper than dodoid's"
+  compared mismatched scopes and is RETRACTED. Valid like-for-like pairs: whole op
+  ours 3.7/3.7 vs theirs 2.25/2.05 ms (+1.45/+1.65 ms); mixer region 7.55/10.6 vs
+  6.25/9.05 ms (+1.3/+1.55 ms). Our recurrent-only seam (1.45/1.55 ms) has no
+  dodoid equivalent.
+- Root cause found: per-call kernel inventory of the fused decode path is IDENTICAL
+  between forks (prep 1 fused launch, gdp_gates 1, expand 4, qsl*updates 1,
+  repeat_interleave 1, accepted*updates 1, FLA recurrent 1, copy_ 1, zero_ 1 if
+  padding) except our `gated_delta_net_decode` tail — arange + lt + logical_not +
+  masked_fill = 4 extra eager launches per GDP layer-call plus one extra
+  full-tensor materialization before the copy_. The op is
+  `@eager_break_during_capture`, so every wrapper kernel is a real per-step launch.
+  Gap equal at c=1 and c=4 while graph padding exists only at c=1 (capture sizes
+  [4,8,16]; c=4 draft/verify exact) → launch overhead, not padding compute.
+- Port (amd/gdp.py, +42/−14): tail removed (`return output[0, updates-1::updates]`,
+  a strided view — no materialization, no kernels); pure-spec branch, mixed branch
+  and non-spec decode-only branch now slice inputs to real tokens (same metadata
+  fields the fused path uses) and zero padding rows once per layer; fused path and
+  prefill-path decode call were already sliced. Padding-zero invariant for graph
+  replay preserved (caller-side zero_, same as dodoid). Cake fast path exonerated
+  as a port candidate: CUDA-only (`_cake_supports_windows` requires `is_cuda()`);
+  `verify_glue` (VLLM_MISTRAL_GDN_VERIFY_GLUE) off by default, unset in their boot
+  script — their production runs the same FLA path as us.
+- Side finding (queued, not ported): their `gdn_decode_prep` conv casts products to
+  fp32 (`s0.to(tl.float32) * w0.to(tl.float32)`), ours multiplies in native dtype —
+  both comments claim bitwise match to `_causal_conv1d_update_kernel`; one is
+  wrong. Numerics review item; not the fixed-gap driver (gap is row-count
+  independent).
+
+## Evidence
+- A/B vs B3 (fresh compile both sides): c=1 **81.4 tok/s** (reps 81.4/81.2/81.4),
+  span cluster **16.54 ms** (n=200) vs B3 17.10 (n=228) → **−0.56 ms**; c=4
+  **166.9 tok/s** (166.6/167.4/166.9), span **29.91 ms** weighted (clusters 29.82
+  n=127 + 30.12 n=57) vs B3 30.44 (n=188) → **−0.53 ms**. tok/s +2.4% / +1.5%;
+  acceptance flat (tok/s gain ≈ span gain at both c). QA 3/4 raw = 4/4 semantic
+  (the one BAD is the known `Seven` vs `7` string-match artifact, same as baseline).
+- Measured tail cost ~0.5 ms/step → eager launch here is ~5 µs (4 kernels × ~26
+  GDP layer-calls), not the 15–25 µs previously assumed; the residual GDP gap
+  (~1.0 ms) is therefore NOT launch count alone.
+- New state vs dodoid (same rig/protocol): c=1 span 16.54 vs 16.6 ms — PARITY (and
+  81.4 vs 72.1 tok/s, we lead); c=4 span 29.9 vs 26.6 ms → **~3.3 ms remaining**,
+  tok/s 166.9 vs 174.5. Updated c=4 gap map: GDP wrapper residual ~1.0 ms (was
+  ~1.55), family ARs ~1.4 ms, family prep/scaffolding ~0.4 ms, non-family rest
+  ~0.45 ms.
+
+VERDICT: SHIPPED
