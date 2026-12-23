@@ -3000,3 +3000,54 @@ AWQ MoE + AR + lm_head — none of the latent-MoE / sparse-MQA / GDP-wrapper pat
    forks; model code differs by v0.36-vs-v0.32 upstream drift (qwen3_5.py 122 diff
    lines, structural). A gap here proves "gap outside Mistral-5 code", not
    specifically "kernel launches"; parity would have cleared the foundation.
+
+## 2026-12-23 — Kernel microbench: our production MQA decode kernel is 31-40x slower per call than dodoid's HIP kernel
+
+**VERDICT:** `OPEN` — the single largest identified gap item; port scoped. **GATE:**
+standalone microbench at NemoChonk decode shapes (their prebuilt `_rocm_C.abi3.so`
+vs our Triton wrappers, identical ABI), then serving A/B. Scripts:
+`/local/tmp/bench_d906_kernels.py`, `/local/tmp/bench_d906_decode.py`.
+
+### Why the earlier survey rejection was wrong
+The port-candidate survey rejected `sparse_mqa_fp8_gfx906` with "ours is already
+faster per layer; both forks use Triton for Mistral anyway". Both claims are false:
+their boot log shows `SparseMQA FP16 decode backend: gfx906 HIP
+(sparse_mqa_fp16_decode_gfx906)` and `gfx906 paged indexer logits backend: HIP v2
+(fp8_paged_mqa_logits_gfx906_v2, block_size=256)`; ours runs Triton
+(`MISTRAL_SPARSE_MQA_AMD`, "decode/prefill path is Triton").
+
+### Microbench results (M=8 = c=4 k=1 decode shape, H=4 local heads, D=256, blk=64)
+
+| kernel | us/call (M=8) |
+|---|---|
+| dodoid HIP `sparse_mqa_fp16_decode_gfx906` | **27-35** |
+| ours Triton `triton_sparse_mqa_fwd` (fp16 variant) | 705-734 |
+| ours Triton `triton_sparse_mqa_fp8_fwd` (**production path**, fp8_ds_mla cache) | **1078-1083** |
+| dodoid `fp8_paged_mqa_logits_gfx906_v2` (indexer logits) | 12-25 (ctx 512-8192) |
+| dodoid `SparseIndexerTopk._per_row` | ~112 (constant; reads full max_model_len width) |
+| upstream `top_k_per_row_decode` | 10-82 (ctx-dependent) |
+
+- Indexer logits/topk kernels are **not** the gap (µs-scale both sides; their topk
+  is actually slower than upstream at short context). The gap is the **MQA decode
+  attention kernel**.
+- Root causes visible in source: our Triton kernel is "bf16 by construction" and
+  gfx906 (CDNA1) has **no native bf16 arithmetic**; it also runs generic split-k
+  scheduling with fp32 split stores. Their kernel is hand-written wave64 HIP with
+  native fp16 dot2. The fp8 variant additionally dequantizes fp8→bf16 in-kernel.
+- Their wrapper ABI is **identical** to ours — `(q, kv, indices, sm_scale,
+  attn_sink, topk_length, out)` — so the port can be a drop-in kernel swap at our
+  call site, not a backend-machinery port (their 6667-line ops/backend files are
+  NOT needed for the decode kernel).
+- Their production runs the **fp16** HIP kernel (boot log line prints under
+  `not self.is_fp8`); our production runs the fp8 Triton variant
+  (`is_fp8 = kv_cache_dtype == "fp8_ds_mla"`).
+
+### Arithmetic against serving
+~9 sparse-layer decode calls/step (8 target layers at M=8 + 1 drafter layer):
+ours ~9ms/step in decode kernels alone vs theirs ~0.3ms — **~8-9ms of the ~23ms
+total gap is this one kernel**. Port plan: (1) immediate A/B `--kv-cache-dtype
+bfloat16` (our config.py applies fp8_ds_mla only when cache_dtype=="auto" and the
+comment says "pass --kv-cache-dtype to override") — expect 1080→705us/call;
+(2) port `sparse_mqa_fp16_decode_gfx906` (MIT-licensed file — preserve SPDX +
+attribution) + op registration + dispatch swap at our call site, adding "float16"
+to our backend's supported_kv_cache_dtypes — expect 705→~30us/call.
