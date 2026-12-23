@@ -439,7 +439,7 @@ the dominant families are the MoE (~22 ms ours vs ~10 ms dodoid) and the sparse-
 attention mixer (~19 ms ours vs ~10.2 ms dodoid) — see D906-8. See
 `DEVLOG-mistral5-nemochonk.md` (2026-12-23 entries).
 
-### D906-8 — port the sparse-MQA attention path (largest family gap) · [#96](../../issues/96) — **OPEN 2026-12-23**
+### D906-8 — port the sparse-MQA attention path (largest family gap) · [#96](../../issues/96) — **DONE 2026-12-23 (HIP fp8 decode kernel shipped)**
 
 Device-span ablation (matching model-level `sparse_mixer` seams both forks, commit
 `46a0b909ec` on ours): our attention mixer costs **~19 ms/step** (span 30.9 vs ~50 ms
@@ -450,6 +450,19 @@ their boot logs a HIP fp8 paged-MQA logits indexer kernel
 Scope the port: indexer kernel, paged MQA kernel dispatch, o_proj arrangement. Gate:
 serving A/B at c=1/c=4 with the consistent-prompt script + span delta. See
 `DEVLOG-mistral5-nemochonk.md` (2026-12-23).
+
+**Resolution:** the gap was ONE kernel, not the backend machinery. Ported dodoid's
+`csrc/rocm/sparse_mqa_fp8_gfx906.cu` (MIT, wave64 HIP, native fp16 dot2 + in-kernel
+e4m3fn dequant) with op registration and a guarded dispatch wrapper in
+`amd/sparse_mqa.py` (env `VLLM_GFX906_SPARSE_MQA`, default on, per-call Triton
+fallback) — a drop-in at our existing fp8_ds_mla call site, no cache-default change.
+Bitwise-identical outputs vs their prebuilt .so; serving: c=4 **106.1→147.2 tok/s**
+(dodoid 174.5), c=1 35.1→59.1 (dodoid 72.1), span c=4 ~47-51→**35.3ms** (dodoid
+26.6ms) — ~60% of the span gap closed; acceptance 0.649→0.665, QA intact. The indexer
+kernels were measured and rejected (µs-scale both sides; their topk is slower than
+upstream at short ctx). Their fp16 HIP variant is compiled in but unwired (needs a
+float16 cache; fp8 HIP ≈ fp16 HIP so not worth the footprint). Full entry:
+`DEVLOG-mistral5-nemochonk.md` 2026-12-23 "Microbench v2 correction + D906-8 port".
 
 ### D906-2 — port the custom all-reduce (one-shot / two-shot pull) · [#96](../../issues/96) — **DONE 2026-12-20**
 

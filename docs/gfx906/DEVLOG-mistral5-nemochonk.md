@@ -3003,7 +3003,12 @@ AWQ MoE + AR + lm_head — none of the latent-MoE / sparse-MQA / GDP-wrapper pat
 
 ## 2026-12-23 — Kernel microbench: our production MQA decode kernel is 31-40x slower per call than dodoid's HIP kernel
 
-**VERDICT:** `OPEN` — the single largest identified gap item; port scoped. **GATE:**
+**VERDICT:** `SUPERSEDED` — the per-kernel numbers in this entry came from a
+flawed microbench geometry (kv had one row per page while indices were token
+positions, so ~98% of indices were out of range; their HIP kernel skips OOB
+rows, ours ran the dots anyway). Corrected numbers, the port, and the serving
+A/B are in the next entry ("Microbench v2 correction + D906-8 port"). The
+port direction itself was confirmed. Original gate note: **GATE:**
 standalone microbench at NemoChonk decode shapes (their prebuilt `_rocm_C.abi3.so`
 vs our Triton wrappers, identical ABI), then serving A/B. Scripts:
 `/local/tmp/bench_d906_kernels.py`, `/local/tmp/bench_d906_decode.py`.
@@ -3051,3 +3056,111 @@ comment says "pass --kv-cache-dtype to override") — expect 1080→705us/call;
 (2) port `sparse_mqa_fp16_decode_gfx906` (MIT-licensed file — preserve SPDX +
 attribution) + op registration + dispatch swap at our call site, adding "float16"
 to our backend's supported_kv_cache_dtypes — expect 705→~30us/call.
+
+## 2026-12-23 — Microbench v2 correction + D906-8 port: gfx906 HIP fp8 sparse-MQA decode kernel shipped (bitwise parity; c=4 106→147 tok/s)
+
+**VERDICT:** `SHIPPED` — the ported HIP kernel is bitwise-identical to dodoid's
+prebuilt and closes ~60% of the device-span gap. **GATE:** serving wall-clock
+A/B (consistent-prompt protocol, med of 3) + device span; standalone numbers
+below are launch-regime evidence only. Logs: `/local/tmp/gap_our_hip1.log`
+(port on), `/local/tmp/gap_our_hip0.log` (env-gated off arm).
+
+### Correction: the v1 microbench geometry was wrong
+v1 (`/local/tmp/bench_d906_decode.py`) built kv with one row per PAGE while
+indices were token positions → ~98% of indices were >= seq_kv. Their HIP
+kernel `continue`s on out-of-range rows (it measured mostly loop overhead,
+27-35us); our Triton kernel masked the loads but still ran the dots (its
+numbers were approximately valid). v2 (`/local/tmp/bench_d906_decode2.py`)
+mimics production exactly: kv = flat row view `[num_rows, 1, W]` (one row per
+token position), indices = valid global rows in `[0, ctx)`, topk_length =
+min(2048, ctx).
+
+### v2 results (M=8, ctx=2048, topk=2048, H=4 local, D=256 — production decode)
+
+| kernel | us/call | correctness rel (M=2, ctx=256) |
+|---|---|---|
+| dodoid HIP fp8 `sparse_mqa_fp8_decode_gfx906` | **117.9** | 3.5e-04 |
+| dodoid HIP fp16 `sparse_mqa_fp16_decode_gfx906` | 108.9 | 3.3e-04 |
+| ours Triton fp8 (PRODUCTION) | 1123.2 | 1.8e-03 |
+| ours Triton fp16 | 774.7 | 2.6e-03 |
+
+Prefill chunk shape (M=512, ctx=2048): theirs-fp8 3712us vs ours-fp8 36826us —
+the HIP kernel is ~10x faster there too, so no decode-only gate was needed.
+~9 sparse-layer calls/step x (1123-118)us ≈ **9.0ms/step** predicted; the
+measured span drop was larger (below) because prefill chunks and the drafter
+layer speed up too.
+
+### float16-cache experiment: root cause + abandonment
+Booting with `--kv-cache-dtype float16` (to select the faster fp16 Triton
+variant) faulted all 4 GPUs in warmup: `at::native::direct_copy_kernel_cuda`
+with a bf16 destination, grid.x=211340416 (~216GB of copies). Root cause:
+`_run_sparse_mqa` (amd/sparse_mqa_triton.py) does `kv = kv.to(torch.bfloat16)`
+on the `flat_kv_row_view` as_strided view, which under the BLHNC layout spans
+ALL layers' rows between this layer's blocks — the copy materializes the
+entire shared cache per call and runs OOB. (Both fp8 and float16 boots use
+BLHNC; layout was not the differentiator.) Since fp8 HIP (117.9us) ≈ fp16 HIP
+(108.9us), switching cache dtype buys ~8% and doubles KV footprint — not worth
+it. Reverted the two float16-enabling commits (e795c6b1ff, 63a31db05f); the
+float16 cache path is rejected at validation again.
+
+### Cache-dtype defaults divergence (why the forks ran different kernels)
+Ours (model_executor/models/config.py:2151): auto → fp8_ds_mla on ALL
+platforms ("halve KV-cache footprint"). Dodoid (config.py:1169): auto →
+fp8_ds_mla only on CUDA; on gfx906 auto stays 16-bit → their production runs
+the fp16 HIP kernel. We keep our fp8 default and ported the **fp8** HIP
+kernel — a drop-in at our existing production call site, no default change.
+
+### The port
+- `csrc/rocm/sparse_mqa_fp8_gfx906.cu` copied from dodoid (MIT; attribution
+  header added; body byte-identical; contains both fp8+fp16 launchers;
+  `v_dot2_f32_f16` asm guarded by `#if defined(__gfx906__)` → portable).
+- CMakeLists `VLLM_ROCM_EXT_SRC` + `csrc/rocm/ops.h` declarations +
+  `csrc/rocm/torch_bindings.cpp` registrations (schema mirrors dodoid;
+  unguarded like the other gfx906 ops).
+- `amd/sparse_mqa.py`: `_gfx906_sparse_mqa_fp8_fwd` wrapper (input guards
+  mirror dodoid's; per-call Triton fallback), selected in `SparseMQAImpl`
+  when is_fp8 and on_gfx906() and `VLLM_GFX906_SPARSE_MQA != "0"` (default
+  on) and the op exists; logs "SparseMQA FP8 decode backend: gfx906 HIP".
+- Build: MAX_JOBS=6, PYTORCH_ROCM_ARCH=gfx906, rc=0 (~4 min incremental).
+
+### Parity (standalone, launch-regime evidence)
+`/local/tmp/parity_sparse_mqa.py` run as two processes (both extensions
+register into `torch.ops._rocm_C`, so they cannot coexist in one process): our
+built op vs dodoid's prebuilt .so on identical fixed-seed inputs —
+**bitwise-identical** out/max_logits/lse at M=2/8/64/512; correctness vs a
+dense fp32 reference rel ~4e-04 (the fp8 quantization floor) at every M;
+timing 110.1us vs their 110.7us at M=8/ctx=2048.
+
+### Serving A/B (THE gate) — NemoChonk TP=4, MTP k=1, consistent 512-token prompt, med of 3
+
+| metric | ours baseline (Triton fp8) | ours + HIP port | dodoid |
+|---|---|---|---|
+| tok/s c=1 | 35.1 | **59.1** (1.68x) | 72.1 |
+| tok/s c=4 | 106.1 | **147.2** (1.39x) | 174.5 |
+| device span c=4 window | ~47-51 ms | **35.3 ms** | 26.6 ms |
+| device span c=1 window | ~33.4 ms | **23.4 ms** | 16.6 ms |
+| spec-decode acceptance | 0.649 | 0.665 | 0.656 |
+
+- Remaining gap to dodoid: c=1 1.22x (was 2.05x), c=4 1.19x (was 1.64x);
+  span gap at c=4: 8.7ms (was ~21ms) — **~60% of the span gap closed** by this
+  one kernel.
+- QA probes (96-token budget; the model emits [THINK] blocks): 2+2→"Four",
+  capital of France→"Paris", sky→"Blue", days/week→"Seven" — all correct.
+- Acceptance unchanged (0.665 vs 0.649 baseline) — the kernel swap does not
+  perturb spec decode.
+- Env-gated off arm (`VLLM_GFX906_SPARSE_MQA=0`, log gap_our_hip0.log): c=4
+  **105.5/108.9 tok/s** (2 reps) — back to the 106.1 baseline — and zero
+  "SparseMQA FP8 decode backend" log lines. Attribution proven: the entire
+  win comes from the HIP kernel, and the env knob is a working kill switch.
+
+### Remaining gap items (updated priority)
+1. **MoE family ~12ms/step** (experts ~4-6ms + scaffolding ~6ms) — D906-9, now
+   the largest single family gap.
+2. **Foundational ~1.25x drag** on plain models (Qwen3.5 diagnostic) —
+   unlocalized; our worker host dispatch is ~2.5x heavier (post-port ceiling
+   risk once GPU-side gaps close).
+3. Shared Python-level AR tax ~11.5ms/step (broken P2P, both forks) — D906-11.
+
+VERDICT: SHIPPED — HIP fp8 sparse-MQA decode kernel ported, bitwise parity
+with dodoid, c=4 106.1→147.2 tok/s (dodoid 174.5), span 47-51→35.3ms
+(dodoid 26.6ms); ~60% of the span gap closed; acceptance and QA intact.
