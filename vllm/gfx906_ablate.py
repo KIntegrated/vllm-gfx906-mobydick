@@ -82,6 +82,13 @@ production run)
             at the call site) for like-for-like comparison; ``gdp_mixer`` prices only
             the inner mixer work.
 
+    gdp_op
+            the whole ``mistral5_amd_gdp_attention`` custom op at its call site
+            (conv, gate preps, FLA recurrent kernel, state plumbing), output
+            zeroed. Mirrors dodoid's ``gdp_kernel`` seam scope exactly (their seam
+            sits at their op call site); wqkv_gate, decay/beta, norms and o_proj
+            still run on both sides.
+
     moe     the whole MistralLatentMoE: gate, down-projection, routed experts, its
             all-reduce, latent norm, up-projection and shared expert, replaced by the
             zeros it would have written. The MoE's own all-reduce goes with it, which is
@@ -128,6 +135,7 @@ ARMS: tuple[str, ...] = (
     "moe_router",
     "gdp_mixer",
     "gdp_full",
+    "gdp_op",
     "wide_residual",
     "sparse_mixer",
 )

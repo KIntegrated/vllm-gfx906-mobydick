@@ -684,13 +684,22 @@ class MistralGDPAttention(GatedDeltaNetAttention):
             else self._decay_beta(hidden_states)
         )
         output = hidden_states.new_empty(hidden_states.size(0), output_dim)
-        torch.ops.vllm.mistral5_amd_gdp_attention(
-            mixed_qkv,
-            gate_logits,
-            hidden_states,
-            output,
-            layer_name=layer_name,
-        )
+        if ablate.on("gdp_op"):
+            # Marginal-cost seam (VLLM_GFX906_ABLATE=gdp_op): the whole
+            # mistral5_amd_gdp_attention custom op -- conv, gate preps, FLA
+            # recurrent kernel, state plumbing -- skipped, output zeroed.
+            # Mirrors dodoid's gdp_kernel seam scope exactly (their seam sits
+            # at their op call site); wqkv_gate, decay/beta, norms and o_proj
+            # still run on both sides. Read span, never tok/s.
+            output.zero_()
+        else:
+            torch.ops.vllm.mistral5_amd_gdp_attention(
+                mixed_qkv,
+                gate_logits,
+                hidden_states,
+                output,
+                layer_name=layer_name,
+            )
         normed = self.o_norm(output, gate)
         output, _ = self.o_proj(normed)
         return output
