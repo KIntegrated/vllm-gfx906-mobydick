@@ -534,15 +534,17 @@ the time of writing; see the util-0.95 entry below).
   signature). Fixed with a one-word rename, commit `07ef02eac0` (core file;
   no other stale callers; pre-existing lint only). Engine had died on the
   request; the fix was never re-tested with an image before the session was
-  aborted — re-verification rode along on the util-0.95 boot below.
+  aborted — re-verification rode along on the util-0.90 re-boot (v3 log,
+  `_vision_smoke_nemochonk.py`).
 
 VERDICT: SHIPPED
 
 ## 2026-12-23 (night 3) — Extensible KV cache sizing on the 256k boot (issue #81, util 0.90 record)
 
-**VERDICT:** OPEN (boundary arithmetic done; 0.95 probe boot running) ·
-**GATE:** boot logs `/local/tmp/boot_nemochonk_256k_v2.log` (util 0.90) and
-`boot_nemochonk_256k_u095.log` (util 0.95).
+**VERDICT:** OPEN (sizer margins documented; util boundary measured — see the
+follow-up entry: 0.95 fails, bracket [0.90, 0.95)) · **GATE:** boot logs
+`/local/tmp/boot_nemochonk_256k_v2.log` (util 0.90) and
+`boot_nemochonk_256k_u095.log` (util 0.95, failed).
 
 **Numbers (util 0.90, 32 GB cards, 2026-12-23 19:47 UTC):** available KV
 memory 10.71 GiB/GPU (pre-warmup profiler line); extensible sizer after
@@ -567,3 +569,70 @@ nothing unmeasured shares the GPU. `serving_transient_gib` is unrelated (amd
 kernel-route transient declaration, not the sizer reserve).
 
 VERDICT: OPEN
+
+## 2026-12-23 (night 3, late) — util 0.95 boot FAILS: OOM boundary bracketed [0.90, 0.95) (issue #81)
+
+**VERDICT:** DEAD-END (for raising gpu_memory_utilization past 0.90 on this
+config) · **GATE:** boot log `/local/tmp/boot_nemochonk_256k_u095.log`
+(2026-12-23 20:02-20:10 UTC).
+
+**HYPOTHESIS:** If the extensible sizer sizes purely from measured
+post-warmup memory, then util 0.95 should boot and gain the ~0.6 GiB the
+arithmetic says the 0.90 cap withholds.
+
+**Evidence AGAINST:** the boot dies at `determine_available_memory`
+(20:10:10) — model load completed fine (15.12 GiB, 393 s), then worker
+VllmWorker-0 suffers a **silent signal death** (exit code None, no worker
+traceback; EngineCore side is only the cascade `RuntimeError: cancelled`
+via shm_broadcast). Ruled out with evidence: host OOM (no oom-kill in
+dmesg, ~25 GB free), GPU page fault (last `VM_L2_PROTECTION_FAULT` at
+dmesg 54325 s ≈ 10:56 UTC, nine hours earlier; none during the boot),
+wedge (rocm-smi healthy afterwards, VRAM fully released).
+
+**Mechanism (inferred, not proven):** the profile/warmup run inside
+`determine_available_memory` still scales with `gpu_memory_utilization`;
+at 0.95 its allocation request exceeds physical free VRAM and the worker
+aborts inside native code before any Python exception can be logged. The
+sizer's "no headroom needed below 1.0" guarantee covers the final sizing,
+not the profile run that precedes it.
+
+**Consequence:** keep `--gpu-memory-utilization 0.90` in
+`_boot_nemochonk_256k_vision.sh`; the ~0.6 GiB theoretical util headroom is
+not reachable by raising the knob. Boundary bracket [0.90 works, 0.95
+fails]; 0.92/0.93 untested. The 3.1 GiB gap between the 10.71 GiB profiler
+line and the 7.57 GiB commit remains the sizer's deliberate margins
+(2 GiB ROCm floor + 1 GiB non-torch reserve + 4.0 GiB torch reservation
+growth kept free), not the util cap.
+
+VERDICT: DEAD-END
+
+## 2026-12-23 (night 3, late) — v3 re-boot on the rebuilt extension: vision fix VERIFIED, KV identical, kernel gate scoped
+
+**VERDICT:** SHIPPED (vision fix verified end-to-end; rebuilt extension
+healthy) · **GATE:** `/local/tmp/boot_nemochonk_256k_v3.log` +
+`docs/gfx906/_vision_smoke_nemochonk.py` output (2026-12-23 20:25 UTC).
+
+- Boot at util 0.90 on the extension rebuilt with the #88 fixes: startup
+  complete 20:24:58. KV sizing **identical** to the pre-fix v2 boot —
+  1,354,094 tokens, 5.17x @ 262144, 14.19 GiB free / 4.0 GiB kept /
+  2.26 GiB peak — the width-only kernel changes did not perturb memory
+  behavior.
+- **Vision re-verification** (owed from the aborted session): text control
+  http 200 in 0.9 s ("Paris"); **image request http 200 in 2.6 s with 575
+  prompt tokens** — the encoder + encoder-cache path runs and the pre-fix
+  `AttributeError: 'EncoderCache' object has no attribute
+  'update_encoder_input_updates'` is gone. Caveat, honestly recorded: the
+  sample image's completion was degenerate repetitive text — the
+  request-level fix is verified, vision *quality* is not (needs a proper
+  eval with an in-distribution image).
+- **Kernel serving gate, scoped honestly:** prefill + decode ran on all 4
+  workers, steptimer `span=15.90 ms` (matches the known ~16 ms c=1 decode
+  step). NemoChonk's experts are MXFP4 (`Gfx906Mxfp4MoEMethod`, 29 layers),
+  so the **w4a8 actquant fix is not on this model's path** — its validation
+  remains rebuild + value-identity-below-overflow + the 64 LLMM1 tests, and
+  it gets its own serving gate on the next w4a8-quantized model boot. The
+  lm_head path did run (logits every decode step).
+- Server left running on port 8320 for inspection; kill with
+  `pkill -9 -f "VLLM::[E]ngineCore"; pkill -9 -f "VLLM::[W]orker"`.
+
+VERDICT: SHIPPED

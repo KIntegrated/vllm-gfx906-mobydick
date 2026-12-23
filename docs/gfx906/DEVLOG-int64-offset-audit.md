@@ -85,9 +85,12 @@ someone raises max-num-batched-tokens toward unchunked 256k prefill, which the
   instantiated in the wvsplitk TU, so the edit cannot alter its code.
   (The test process also aborts inside torch's error-message formatting after
   the assert fails — secondary oddity, unchanged by this work.)
-- Serving gate for the w4a8 actquant fix: the util-0.95 NemoChonk boot
-  (2026-12-23 evening) runs prefill through the changed kernel; see the
-  mistral5 log entry for that boot.
+- Serving gate for the w4a8 actquant fix: the util-0.90 NemoChonk re-boot
+  (2026-12-23 night, log `/local/tmp/boot_nemochonk_256k_v3.log`) runs
+  prefill through the changed kernel; see the mistral5 log entry for that
+  boot. (The first probe boot at util 0.95 died at
+  `determine_available_memory` before any prefill — boundary record in the
+  mistral5 log.)
 
 ## Residual risk / notes
 
