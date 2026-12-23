@@ -45,11 +45,21 @@ production run)
             UNDERSTATES the collective cost.
 
     moe_experts
-            the routed MXFP4 expert kernels alone, in MistralLatentMoE.forward. The
-            gate, latent down-projection, latent norm, up-projection, shared expert and
-            the MoE's own all-reduce all still run -- so ``moe`` minus this prices the
-            non-expert scaffolding, which the reference fork found to be the *larger*
-            half of its MoE cost (3.4 of 5.5 ms).
+            everything inside the ``self.experts()`` call in
+            MistralLatentMoE.forward: the router, the framework prep, the routed
+            MXFP4 expert kernels and -- because ``reduce_results=True`` -- the MoE
+            all-reduce. The gate, latent down-projection, latent norm, up-projection
+            and shared expert still run, so ``moe`` minus this prices the
+            scaffolding GEMMs alone (no router, no all-reduce).
+
+    moe_router
+            the router inside ``sigmoid_bias_routing`` (bias add, sigmoid, top-k,
+            renormalization, guards, allocs), replaced by constant weights and
+            token-strided expert ids. The ids stride across all experts on purpose:
+            collapsing every token onto one expert would move the dispatch and
+            silently shrink the experts kernel. Everything downstream -- prep,
+            copies, expert kernels, all-reduce -- still runs, so ``moe_experts``
+            minus this prices prep + copies + kernels + all-reduce.
 
     gdp_mixer
             the whole GDP mixer inner work in ``MistralGDPAttention._forward_core``:
@@ -100,6 +110,7 @@ ARMS: tuple[str, ...] = (
     "ar",
     "moe",
     "moe_experts",
+    "moe_router",
     "gdp_mixer",
     "wide_residual",
     "sparse_mixer",

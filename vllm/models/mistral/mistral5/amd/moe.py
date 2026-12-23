@@ -45,6 +45,21 @@ def sigmoid_bias_routing(
     if bias_space not in ("logit", "score"):
         raise ValueError(f"Unknown ML5 router bias space: {bias_space}")
 
+    if ablate.on("moe_router"):
+        # Marginal-cost seam (VLLM_GFX906_ABLATE=moe_router): the router -- bias
+        # add, sigmoid, top-k, renormalization, guards and allocs -- is replaced by
+        # constant weights and token-strided expert ids. The ids stride across all
+        # experts on purpose: collapsing every token onto one expert would move the
+        # dispatch and silently shrink the experts kernel this seam must leave
+        # untouched.
+        m, num_experts = gating_output.shape
+        ids = (torch.arange(m, device=gating_output.device)[:, None] * topk
+               + torch.arange(topk, device=gating_output.device)[None, :]
+               ) % num_experts
+        weights = torch.full((m, topk), routed_scale / topk,
+                             device=gating_output.device, dtype=torch.float32)
+        return weights, ids.to(torch.int32)
+
     if is_padding is None:
         is_padding = get_moe_padding_mask(gating_output.shape[0])
     if (
@@ -209,10 +224,11 @@ class MistralLatentMoE(nn.Module):
         router_logits, _ = self.gate(router_input)
         routed_input, _ = self.routed_expert_down_proj(down_proj_input)
         if ablate.on("moe_experts"):
-            # Marginal-cost seam (VLLM_GFX906_ABLATE=moe_experts): the routed MXFP4
-            # expert kernels alone. Gate, down-proj, latent norm, up-proj, shared expert
-            # and the MoE all-reduce all still run, so `moe` minus this prices the
-            # scaffolding.
+            # Marginal-cost seam (VLLM_GFX906_ABLATE=moe_experts): everything inside
+            # the self.experts() call -- router, framework prep, the routed MXFP4
+            # expert kernels and, because reduce_results=True, the MoE all-reduce.
+            # Gate, down-proj, latent norm, up-proj and shared expert still run, so
+            # `moe` minus this prices the scaffolding GEMMs alone (no router, no AR).
             routed = torch.zeros_like(routed_input)
         else:
             routed = self.experts(routed_input, router_logits)
