@@ -1509,3 +1509,70 @@ re-price scopes the residual to prep+copies+AR ≈ 6.0 ms + scaffolding
 pass (184→71 KB). Methodology: dodoid morning moe/sparse arms cache-inert
 (invalid, retracted); boot scripts now clear the compile cache per ablation
 boot; dodoid arm re-measurement queued. MoE residual OPEN.
+
+## 2026-12-23 (evening) — Gate-GEMM port (dodoid tier 5a + fp16-weight config): c=1 66.4→79.5 tok/s (+19.5%), c=4 152.2→164.5 (+8%); we now BEAT dodoid at c=1
+
+**VERDICT:** `SHIPPED` (commit 16e01ecf7c) — serving A/B is the gate and it is
+decisive. **GATE:** serving wall-clock A/B + device span + acceptance + QA,
+consistent-prompt protocol, med of 3, TP=4 MTP k=1.
+
+### Root cause
+- Our MoE router gate ran `force_fp32_compute=True`. On gfx906
+  `GateLinear.__init__` has no specialized-kernel platform, so that flag
+  forces **fp32 weight storage** and the hipBLAS fp32 fallback
+  (`gate_linear.py`: `if force_fp32_compute and not can_use_specialized_kernels:
+  params_dtype = torch.float32`). dodoid runs the gate with fp16 weight
+  storage + `force_fp32_compute=False` + their tier 5a dispatching M≤4 to
+  `dense_gemv_f32_m_gfx906` (fp16 operands, fp32 accumulation, fp32 out) —
+  their in-code comment quantifies hipBLAS fp32 30.5 µs (M=3) / 45.7 µs
+  (one row) vs the row-parallel kernel 11.7 / 7.5 µs.
+- The kernel itself was already in our csrc (`csrc/rocm/dense_gemv_gfx906.cu`,
+  ported earlier for the fp32 lm_head in `logits_processor.py`) — this was a
+  dispatch/config port, not a kernel port.
+
+### Changes (16e01ecf7c)
+- `amd/moe.py`: gate construction matches dodoid verbatim
+  (`params_dtype=torch.float16, force_fp32_compute=False`,
+  `out_dtype=torch.float32` kept).
+- `gate_linear.py`: new tier 6a before the F.linear fallback, guard verbatim
+  from dodoid's tier 5a (out fp32, unquantized, fp16 weight+x, no bias,
+  1≤M≤4, K%1024==0, N%4==0, on_gfx906, kernel present). At M>4 (c=4 verify)
+  the gate falls through to tier 7 → our dispatch's ported skinny-fp16 tier,
+  same as dodoid.
+
+### Evidence
+- Standalone dispatch microbench (launch-regime evidence, idle clocks;
+  /local/tmp/gate_port_bench2.py): fp32-weight dispatch ~318 µs vs fp16-weight
+  ~128 µs vs tier-6a kernel ~39 µs at M≤4 ([512,3072] gate shape). Numerics
+  vs fp32 reference: max|diff| ~2e-3, rare near-tie topk flips (~2-4% of
+  random rows) — dodoid runs this configuration in production.
+- **Serving A/B (the gate), log /local/tmp/gap_our_gateport.log vs B2
+  /local/tmp/gap_our_defaults.log:**
+
+| metric | B2 (before) | gate port | dodoid |
+|---|---|---|---|
+| tok/s c=1 | 66.4 | **79.5** (+19.5%) | 72.1 |
+| tok/s c=4 | 152.2 | **164.5** (+8.1%) | 174.5 |
+| span c=1 | 21.0 ms | **17.1 ms** (−3.9) | 16.6 |
+| span c=4 | 34.0 ms | **30.4 ms** (−3.6) | 26.6 |
+| acceptance (med) | 1.65 | 1.63 (noise) | 0.656 rate |
+| QA | 4/4 semantic | 4/4 semantic ("Seven"/"7" string artifact) | — |
+
+- **c=1 is now FASTER than dodoid** (79.5 vs 72.1 tok/s; span 17.1 vs 16.6 ms
+  ≈ parity). c=4 gap narrowed to 1.06x tok/s / 3.8 ms span (was 1.14x /
+  7.4 ms). The gate was costing ~3.6-3.9 ms of step span — far more than the
+  standalone ratios implied (production-regime fp32 fallback is worse than
+  the idle-clock microbench suggested; standalone-≠-production again).
+- docs/gfx906/README.md NemoChonk row updated (numbers + refuted IPC/CPU
+  root-cause note replaced with the device-span conclusion).
+
+### Remaining gap map (c=4, span 30.4 vs 26.6 = 3.8 ms)
+- Family ARs: ours 3.5 ms vs theirs ~2.1 ms (~1.4 ms).
+- Router+prep+scaffolding residual after the gate fix: re-price pending
+  (the gate was inside the old 8.6 ms bucket).
+- Non-family non-AR: ~2.4 ms (D906-10 territory).
+- Apply (copies+kernel) and non-family ARs: equal between forks.
+
+VERDICT: SHIPPED — gate-GEMM port (dodoid config + tier 6a): c=1 66.4→79.5
+tok/s (beats dodoid 72.1), c=4 152.2→164.5 (dodoid 174.5), span 21.0/34.0 →
+17.1/30.4 ms, acceptance and QA intact.
