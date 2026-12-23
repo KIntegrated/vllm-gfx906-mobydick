@@ -1445,6 +1445,23 @@ gap_our_b2_moeexp.log, gap_our_b2_router.log.
   MoE" was based on the retracted morning number; with the valid
   re-measurement our non-MoE step is 2.0 ms SLOWER than theirs at c=4.
 
+### Addendum 3: `moe_apply` arm — apply cost EQUAL to dodoid; gap is outside apply
+- New seam `moe_apply` (commit 8fa9030251) at the top of
+  `Gfx906Mxfp4MoEMethod.apply`, mirroring dodoid's `moe_experts` semantics
+  exactly (skips input casts/copies, align, kernel, scatter; router, prep,
+  finalize, AR still run). Boot gap_our_b2_apply.log (clean cache, banner
+  ACTIVE ARMS ['moe_apply']): span **19.6 ms c=1 / 28.0 ms c=4** vs B2
+  21.0/34.0 → **apply = 1.4 ms c=1 / 6.0 ms c=4**.
+- Like-for-like vs dodoid's valid `moe_experts` (6.3 ms c=4, morning, seam
+  verified fired): **apply cost is EQUAL** (6.0 vs 6.3 ms) — copies+kernel
+  are not the gap, consistent with the kernel microbench equality.
+- **Complete c=4 family decomposition (ours, 18.1 ms):** router 1.5 +
+  apply 6.0 + **framework prep + MoE AR 5.4** (＝ moe_experts 12.9 − apply
+  6.0 − router 1.5) + scaffolding GEMMs 5.2 (＝ moe 18.1 − moe_experts
+  12.9). Like-for-like non-apply family work: ours 18.1−6.0 = **12.1 ms**
+  vs dodoid 12.7−6.3 = **6.4 ms** → the ~5.7 ms family gap lives in
+  router+prep+AR+scaffolding, not in the expert math.
+
 ### Next
 - Our `ar` arm re-price: DONE (addendum above) → 4.7 ms c=1 / 7.7 ms c=4
   with custom AR on (D906-11).
