@@ -3008,14 +3008,18 @@ class Scheduler(SchedulerInterface):
             if new_token_ids and not self.structured_output_manager.accept_tokens(
                 request, new_token_ids
             ):
-                logger.error(
-                    "Unexpected: grammar rejected tokens %s for request %s. "
-                    "Terminating request.",
+                # The sampled token is outside the grammar. Permissive grammar
+                # states (e.g. free-text rules in guidance backends) and
+                # speculative decoding make this reachable even when the
+                # bitmask should have prevented it; stop gracefully instead of
+                # surfacing an internal error and losing the whole response.
+                logger.warning(
+                    "Grammar rejected tokens %s for request %s. "
+                    "Stopping request with partial output.",
                     new_token_ids,
                     req_id,
                 )
-                request.status = RequestStatus.FINISHED_ERROR
-                request.resumable = False
+                request.status = RequestStatus.FINISHED_STOPPED
                 stopped = True
 
             routed_experts = None

@@ -693,3 +693,68 @@ under the budget the monolithic path is untouched. Evidence:
   the only path that runs in production on this stack).
 
 VERDICT: SHIPPED
+
+## 2026-12-24 — Grammar-reject HTTP 500s: guidance+lark routing root-caused; graceful-stop fix shipped; debug-print artifact documented
+
+**VERDICT:** SHIPPED (fix) · **GATE:** `test_grammar_reject_stops_request_with_partial_output`
+in `tests/v1/core/test_scheduler.py` — fails on base
+(`assert FINISHED_ERROR == FINISHED_STOPPED`), passes with the fix; 5/5
+grammar scheduler tests green; clean-boot probe matrix pending at write time.
+
+Symptom: agent (pi) requests carrying `response_format` (esp. with images)
+returned HTTP 500; the clean-server log showed `grammar rejected tokens [0]`
+→ `FINISHED_ERROR`. Investigation findings:
+
+1. **Routing**: with `--tool-call-parser mistral` on a tekken tokenizer,
+   `MistralToolParser.adjust_request` (`vllm/parser/mistral.py`) injects a
+   mistral-common **lark grammar** into every tools/response_format request
+   (`structured_outputs = StructuredOutputsParams(grammar=lark)`), and
+   `SamplingParams._validate_structured_outputs` routes lark+tekken+`auto`
+   to the **guidance** backend (`vllm/sampling_params.py` ~1390). So
+   structured output on this server is llguidance enforcing mistral chat
+   grammars — not xgrammar JSON schemas. Schemas with xgrammar-unsupported
+   features (pattern+length bounds) also fall back to guidance under `auto`.
+2. **Grammar shape**: mistral-common chat grammars permit free text
+   (`content: (/(.|\n)+/)+`, `think: <[34]> content <[35]>`); llguidance
+   masks in those states allow ~260k/262144 tokens but exclude nearly all
+   special tokens (fresh state allows only `[TOOL_CALLS]`=9, `[THINK]`=34).
+   Mask/accept consistency fuzz: 0 mismatches in ~12k mask-allowed tokens
+   across 3 states; token 0 (`<unk>`) is mask-excluded AND accept-rejected.
+   Consequence: `response_format` is only softly enforced for this model —
+   the model may legitimately ramble `[THINK]` free text instead of JSON.
+3. **Instrumentation artifact (lesson)**: our GDBG debug print called
+   `list(tokens_to_mask)` where `tokens_to_mask` is a lazy
+   `chain(req_tokens, (-1,))` — consuming the iterator so the fill loop ran
+   zero iterations, bitmask rows stayed at init -1 (all-ones), the model
+   free-ran, and the post-hoc accept rejected → 500. All v5–v8
+   "deterministic repros" were contaminated by this; without the env var the
+   same code writes real masks (verified in-process through the full
+   `StructuredOutputManager` path). Never consume lazy iterators in debug
+   prints.
+
+Fix (`vllm/v1/core/sched/scheduler.py`, `update_from_output`): a post-hoc
+grammar reject now stops the request **gracefully** — `FINISHED_STOPPED`,
+finish_reason "stop", partial output kept, warning log — instead of
+`FINISHED_ERROR` → HTTP 500. Rejects are reachable in production (permissive
+free-text grammar states, spec-decode mask timing), and losing the whole
+response to an internal error helps no one. Existing test
+`test_abort_request_when_structured_output_fsm_cannot_advance` renamed to
+`test_grammar_reject_stops_request_with_partial_output` with updated
+assertions (status/finish_reason); failure-before-fix shown above.
+
+## HYPOTHESIS — clean-server reject mechanism under agent load
+
+If the model sampled mask-excluded token 0 on the *clean* server (no debug
+env), then a stale/all-ones bitmask row was applied to an active logit
+position — candidate: spec-decode deferred-step mask timing
+(`has_structured_output_spec_decode` path in `vllm/v1/engine/core.py`), where
+the bitmask can be computed before draft tokens are known while the worker
+has draft+bonus logits. Not reproduced locally (single-request steps align);
+Fix B makes any such reject non-fatal regardless.
+
+**GATE:** after the clean reboot, run the agent-style concurrent probe
+matrix; grep for `Grammar rejected tokens` warnings.
+
+VERDICT: OPEN
+
+VERDICT: SHIPPED

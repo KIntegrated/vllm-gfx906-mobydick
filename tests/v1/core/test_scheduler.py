@@ -5702,7 +5702,11 @@ def test_grammar_compile_error_finishes_only_request(async_grammar: bool):
     ]
 
 
-def test_abort_request_when_structured_output_fsm_cannot_advance():
+def test_grammar_reject_stops_request_with_partial_output():
+    """A post-hoc grammar rejection must not fail the request with an
+    internal error: permissive grammar states (free-text rules in guidance
+    backends) and speculative decoding make rejects reachable, and the
+    client should keep the partial output with finish_reason "stop"."""
     scheduler = object.__new__(Scheduler)
     sampling_params = SamplingParams(ignore_eos=True, max_tokens=4)
     sampling_params.update_from_generation_config({}, EOS_TOKEN_ID)
@@ -5780,7 +5784,7 @@ def test_abort_request_when_structured_output_fsm_cannot_advance():
         request, [123]
     )
     assert request.resumable is False
-    assert request.status == RequestStatus.FINISHED_ERROR
+    assert request.status == RequestStatus.FINISHED_STOPPED
     assert request.request_id not in scheduler.requests
     assert not scheduler.running
     scheduler._free_request.assert_called_once_with(request)
@@ -5788,7 +5792,7 @@ def test_abort_request_when_structured_output_fsm_cannot_advance():
     engine_core_output = engine_core_outputs[0].outputs[0]
     assert engine_core_output.request_id == request.request_id
     assert engine_core_output.new_token_ids == [123]
-    assert engine_core_output.finish_reason == FinishReason.ERROR
+    assert engine_core_output.finish_reason == FinishReason.STOP
 
 
 @pytest.mark.parametrize(
