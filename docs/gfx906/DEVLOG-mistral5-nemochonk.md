@@ -758,3 +758,24 @@ matrix; grep for `Grammar rejected tokens` warnings.
 VERDICT: OPEN
 
 VERDICT: SHIPPED
+
+### v9 clean-boot verification (2026-12-24, commit 654bfe9eba)
+
+Clean boot (no debug env) + probe matrix (`/local/tmp/probe_matrix_v9.sh`):
+text+tools+response_format 200; tool-call probe 200 with parsed
+`tool_calls=[{...}]`; image+response_format (OOD test image) **200** (was a
+deterministic 500 on the debug-contaminated boots); plain image 200; 8-way
+parallel image+response_format **all 200**. Log shows 10 `Grammar rejected
+tokens [0]` **warnings** — all on image requests — each now a graceful stop
+(finish_reason "stop", partial output) instead of HTTP 500. Local state-walk
+of the mistral chat grammars (plain/tools/tools+rf) finds **no state where
+token 0 (`<unk>`) is mask-allowed**, and mask/accept agree on every token
+tested — so the live `<unk>` sampling means the bitmask row applied to that
+logit position was stale/missing (spec-decode deferred-step timing remains
+the prime suspect; image requests reject ~1–2 steps in, text requests never
+did). Also established: with `--tool-call-parser mistral` **every** request
+gets a mistral-common lark grammar (plain requests included —
+`tool_choice:"none"` + `response_format:{"type":"text"}` still yields
+`start: body; body: think? content`), so all generation on this server runs
+under llguidance. Output-quality consequence: OOD images get early graceful
+stops with junk content; in-distribution images (agent's own) untested.
