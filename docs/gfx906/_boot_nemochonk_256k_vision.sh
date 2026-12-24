@@ -88,6 +88,15 @@ export VLLM_GFX906_MIXED_DECODE_MS=${VLLM_GFX906_MIXED_DECODE_MS:-1000}
 export VLLM_GFX906_MIXED_WAIT_PRIORITY_MS=${VLLM_GFX906_MIXED_WAIT_PRIORITY_MS:-50}
 export VLLM_GFX906_PP_PHASE_PACK=${VLLM_GFX906_PP_PHASE_PACK:-2}  # inert at PP=1
 
+# Dense prefill indexer scoring: tiled Triton kernel (ported from dodoid,
+# 2026-12-24) instead of the pure-torch reference fallback, which materializes
+# [H, M, N] fp32 with padded heads and slices into hundreds of launches at
+# long context. Measured: 34k-prompt TTFT 53.5s -> 38.9s (-27%), QA 4/4,
+# needle 3/3. Numerics: fp32 accumulation (more accurate than the bf16
+# einsum it replaces) can flip near-tie top-k selections (~3% of positions
+# offline) — revert by removing this line if that is ever unwanted.
+export VLLM_GFX906_MQA_LOGITS_TILED=1
+
 # inspector tools (step timer + host timer; span= is the device metric)
 export VLLM_GFX906_HOST_TIMER=1
 export VLLM_GFX906_HOST_TIMER_EVERY=50

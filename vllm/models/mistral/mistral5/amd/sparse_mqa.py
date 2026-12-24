@@ -17,6 +17,7 @@ from vllm.model_executor.layers.attention import Attention
 from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivation
 from vllm.model_executor.layers.linear import QKVParallelLinear, RowParallelLinear
 from vllm.models.mistral.mistral5.amd.indexer import Mistral5Indexer
+from vllm.models.mistral.mistral5.amd.phase_timer import PHASES
 from vllm.models.mistral.mistral5.amd.sparse_mqa_fp8_cache import (
     FP8_ROW_BYTES,
     HEAD_SIZE,
@@ -427,14 +428,22 @@ class MistralSparseMQAAttention(nn.Module):
         hidden_states: torch.Tensor | QuantizedActivation,
         normed_hidden_states: torch.Tensor | None = None,
     ) -> torch.Tensor:
+        t = PHASES.begin()
         qkv, _ = self.qkv_proj(hidden_states)
         q, k, v = qkv.split([self.q_size, self.kv_size, self.v_size], dim=-1)
+        PHASES.end("sqkv", t)
         if self.indexer is not None:
             indexer_input = (
                 hidden_states if normed_hidden_states is None else normed_hidden_states
             )
             assert isinstance(indexer_input, torch.Tensor)
+            t = PHASES.begin()
             self.indexer(indexer_input)
+            PHASES.end("indexer", t)
+        t = PHASES.begin()
         attn_out = self.attn(q, k, v)
+        PHASES.end("sattn", t)
+        t = PHASES.begin()
         output, _ = self.o_proj(attn_out)
+        PHASES.end("soproj", t)
         return output

@@ -60,6 +60,7 @@ from vllm.models.mistral.mistral5.amd.indexer import (
 )
 from vllm.models.mistral.mistral5.amd.mlp import ClampedReLU2FeedForward
 from vllm.models.mistral.mistral5.amd.moe import MistralLatentMoE
+from vllm.models.mistral.mistral5.amd.phase_timer import PHASES
 from vllm.models.mistral.mistral5.amd.sparse_mqa import (
     MistralSparseMQAAttention,
 )
@@ -311,6 +312,7 @@ class Mistral5DecoderLayer(nn.Module):
                 residual_streams, self.mlp.shortcut_norm
             )
 
+        t_mixer = PHASES.begin()
         if isinstance(self.self_attn, MistralGDPAttention):
             if ablate.on("gdp_full"):
                 # Marginal-cost seam (VLLM_GFX906_ABLATE=gdp_full): the whole
@@ -330,6 +332,7 @@ class Mistral5DecoderLayer(nn.Module):
             update = torch.zeros_like(normed)
         else:
             update = self.self_attn(normed, normed_hidden_states=normed)
+        PHASES.end("mixer", t_mixer)
         residual_streams = self.attention_wide_residual.write(residual_streams, update)
 
         if self.mlp is None:
@@ -339,12 +342,14 @@ class Mistral5DecoderLayer(nn.Module):
         ffn_input = self.ffn_wide_residual.read_normed(
             residual_streams, self.post_attention_layernorm
         )
+        t_mlp = PHASES.begin()
         if isinstance(self.mlp, MistralLatentMoE):
             assert shortcut is not None
             routed, shared = self.mlp(ffn_input, shortcut, shortcut)
             update = routed + shared
         else:
             update = self.mlp(ffn_input)
+        PHASES.end("mlp", t_mlp)
         out = self.ffn_wide_residual.write(residual_streams, update)
         return out
 

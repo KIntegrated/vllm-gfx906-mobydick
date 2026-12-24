@@ -4,6 +4,7 @@ import functools
 import importlib
 import inspect
 import math
+import os
 from collections.abc import Callable
 from dataclasses import dataclass
 from importlib.util import find_spec
@@ -1083,8 +1084,7 @@ def _fp8_mqa_logits_torch_sliced(
     # One slice's two [H, M, C] fp32 temporaries stay ~64 MiB in total.
     slice_cols = max(
         1,
-        (64 * 1024 * 1024)
-        // (2 * torch.float32.itemsize * num_heads * max(num_q, 1)),
+        (64 * 1024 * 1024) // (2 * torch.float32.itemsize * num_heads * max(num_q, 1)),
     )
     for n0 in range(0, seq_len_kv, slice_cols):
         n1 = min(n0 + slice_cols, seq_len_kv)
@@ -1115,6 +1115,210 @@ def mqa_logits_module():
         except ImportError:
             return None
     return None
+
+
+# --- Begin port from DodoidOfficial/project-906 (MIT) -------------------
+# Dense prefill indexer scoring for gfx906: tiled Triton kernel, no
+# [H, M, N] intermediate, single launch, fp16 dots after an exact
+# e4m3->fp16 host dequant. Replaces the pure-torch reference fallback
+# (which materializes [H, M, N] fp32 with H = padded heads and slices
+# into hundreds of tiny launches at long context).
+@triton.jit
+def _mqa_logits_tiled_kernel(
+    q_ptr,  # [M, H, D] fp16 (dequantised e4m3; exact, see wrapper)
+    k_ptr,  # [N, D] fp16
+    scale_ptr,  # [N] fp32, per-KV-token scale
+    w_ptr,  # [M, H] fp32, per-query per-head weight
+    ks_ptr,
+    ke_ptr,  # [M] int32/int64, half-open valid K range per query row
+    out_ptr,  # [M, N] fp32, pre-filled with -inf
+    M,
+    N,
+    stride_qm,
+    stride_qh,
+    stride_kn,
+    stride_om,
+    H: tl.constexpr,
+    D: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+):
+    """logits[m, n] = sum_h w[m, h] * relu(dot(q[m, h], k[n]) * scale[n]).
+
+    The relu sits *inside* the sum over heads, so the heads cannot be folded into
+    one GEMM: this loops H times over a [BLOCK_M, D] x [D, BLOCK_N] dot. What it
+    must NOT do is what the torch fallback does -- build [H, M, N] and reduce after
+    the fact. Only [M, N] is ever written, which is the tensor the caller (top-k)
+    needs anyway.
+    """
+    pid_m = tl.program_id(0)
+    pid_n = tl.program_id(1)
+    rows = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
+    cols = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
+    row_ok = rows < M
+    col_ok = cols < N
+
+    # other= keeps masked rows out of both extremes.
+    ks = tl.load(ks_ptr + rows, mask=row_ok, other=2147483647)
+    ke = tl.load(ke_ptr + rows, mask=row_ok, other=0)
+    # A row block shares a causal-ish window, so whole column tiles often lie
+    # outside every row in it. The output is pre-filled with -inf, so returning
+    # here leaves the right values and skips the arithmetic: this is what keeps a
+    # grid over 1M columns from doing 1M columns of work per row block.
+    tile_lo = pid_n * BLOCK_N
+    if tile_lo >= tl.max(ke) or tile_lo + BLOCK_N <= tl.min(ks):
+        return
+
+    offs_d = tl.arange(0, D)
+    # Load K already transposed: [D, BLOCK_N]. tl.trans on a loaded tile works but
+    # costs a shuffle on CDNA1; striding it in directly is free.
+    kt = tl.load(
+        k_ptr + offs_d[:, None] + cols[None, :] * stride_kn,
+        mask=col_ok[None, :],
+        other=0.0,
+    )
+    sc = tl.load(scale_ptr + cols, mask=col_ok, other=0.0)
+
+    acc = tl.zeros([BLOCK_M, BLOCK_N], dtype=tl.float32)
+    for h in range(H):
+        q = tl.load(
+            q_ptr + rows[:, None] * stride_qm + h * stride_qh + offs_d[None, :],
+            mask=row_ok[:, None],
+            other=0.0,
+        )
+        s = tl.dot(q, kt)
+        s = s * sc[None, :]
+        wh = tl.load(w_ptr + rows * H + h, mask=row_ok, other=0.0)
+        acc += tl.maximum(s, 0.0) * wh[:, None]
+
+    valid = (cols[None, :] >= ks[:, None]) & (cols[None, :] < ke[:, None])
+    acc = tl.where(valid & col_ok[None, :], acc, float("-inf"))
+    tl.store(
+        out_ptr + rows[:, None] * stride_om + cols[None, :],
+        acc,
+        mask=row_ok[:, None] & col_ok[None, :],
+    )
+
+
+_PREFILL_SCRATCH: dict[tuple["torch.device", str], torch.Tensor] = {}
+
+
+def _prefill_scratch(
+    device: torch.device, role: str, numel: int, dtype: torch.dtype
+) -> torch.Tensor:
+    key = (device, role)
+    buf = _PREFILL_SCRATCH.get(key)
+    if buf is not None and buf.dtype == dtype and buf.numel() >= numel:
+        return buf
+    _PREFILL_SCRATCH.pop(key, None)
+    del buf
+    # Return the old tensor's cached segments to the driver before growing.
+    # Without this the caching allocator keeps the old size's blocks pinned as
+    # well, and the accumulation this function exists to stop comes straight
+    # back on every growth step.
+    if not torch.cuda.is_current_stream_capturing():
+        torch.accelerator.empty_cache()
+    buf = torch.empty(numel, dtype=dtype, device=device)
+    _PREFILL_SCRATCH[key] = buf
+    return buf
+
+
+def fp8_mqa_logits_tiled(
+    q: torch.Tensor,
+    kv: tuple[torch.Tensor, torch.Tensor],
+    weights: torch.Tensor,
+    cu_seqlen_ks: torch.Tensor,
+    cu_seqlen_ke: torch.Tensor,
+    block_m: int = 32,
+    block_n: int = 128,
+) -> torch.Tensor:
+    """Memory-bounded replacement for fp8_mqa_logits_torch on gfx906.
+
+    Same signature, same [M, N] fp32 result, no [H, M, N] intermediate. The caller
+    hands us e4m3 values; we dequantise to fp16 on the host first because (a) every
+    e4m3 value is exactly representable in fp16, so this is a change of container
+    and not of number -- the torch reference does the same thing to bf16 -- and (b)
+    e4m3 -> fp16 conversion has no hardware instruction on CDNA1, so doing it inside
+    the kernel trades a cheap linear copy for software conversion in the hot loop.
+    The scratch is linear in N and M (a few MB), against the fallback's H*M*N.
+
+    Accumulation differs from the reference in one honest way: torch's bf16 einsum
+    rounds each score to the bf16 grid before the relu and the weighting, and this
+    kernel keeps fp32 after the dot. It is the more accurate of the two, and since
+    top-k selection follows, "more accurate" means it can pick a different token
+    set. tests/gfx906_mqa_logits_tiled.py therefore gates on selection-set overlap,
+    not just closeness -- the same gate shape the indexer dtype port needs.
+    """
+    import os
+
+    if os.environ.get("VLLM_GFX906_MQA_LOGITS_TUNE", "0") == "1":
+        block_m = 16
+        block_n = 64
+        num_warps = 2
+    else:
+        num_warps = 4
+
+    k_fp8, scale = kv
+    M, H, D = q.shape
+    N = k_fp8.shape[0]
+    if M == 0 or N == 0:
+        return torch.full((M, N), float("-inf"), dtype=torch.float32, device=q.device)
+    # Grow-once views: see _prefill_scratch. out is filled with -inf first
+    # because the kernel leaves out-of-range tiles untouched.
+    out = _prefill_scratch(q.device, "prefill_logits", M * N, torch.float32)
+    out = out[: M * N].view(M, N)
+    out.fill_(float("-inf"))
+
+    # dtype policy, and it is a correctness choice rather than a speed one: e4m3
+    # must become fp16 (every e4m3 value is exactly representable, max 448, and it is
+    # the container CDNA1 can actually dot), but anything wider is passed through and
+    # Triton specialises on it. Casting bf16 or fp32 down to fp16 clamps the exponent
+    # at 65504 and turns a large score into +inf -- and on a path whose output is a
+    # top-k, an inf is a token chosen and a token dropped, silently. Same trap as the
+    # bf16->fp16 weight cast rejected in docs/gfx906/glm53-flash.md.
+    _FP8 = (torch.float8_e4m3fn, getattr(torch, "float8_e4m3fnuz", torch.float8_e4m3fn))
+
+    def _narrow_for_cdna1(t, role: str | None = None):
+        if t.dtype not in _FP8:
+            return t
+        if role is None:
+            return t.to(torch.float16)
+        # K is [N, D] with N the context length: also context-sized, so it gets
+        # the same grow-once treatment as the logits.
+        buf = _prefill_scratch(t.device, role, t.numel(), torch.float16)
+        out_ = buf[: t.numel()].view(t.shape)
+        out_.copy_(t)
+        return out_
+
+    q16 = _narrow_for_cdna1(q).contiguous()
+    k16 = _narrow_for_cdna1(k_fp8, "prefill_k16").contiguous()
+    sc = scale.reshape(-1).to(torch.float32).contiguous()
+    w = weights.to(torch.float32).contiguous()
+    ks = cu_seqlen_ks.contiguous()
+    ke = cu_seqlen_ke.contiguous()
+
+    grid = (triton.cdiv(M, block_m), triton.cdiv(N, block_n))
+    _mqa_logits_tiled_kernel[grid](
+        q16,
+        k16,
+        sc,
+        w,
+        ks,
+        ke,
+        out,
+        M,
+        N,
+        q16.stride(0),
+        q16.stride(1),
+        k16.stride(0),
+        out.stride(0),
+        H=H,
+        D=D,
+        BLOCK_M=block_m,
+        BLOCK_N=block_n,
+        num_warps=num_warps,
+    )
+    return out
 
 
 def rocm_fp8_mqa_logits(
@@ -1170,6 +1374,13 @@ def rocm_fp8_mqa_logits(
             q, k_fp8, scale, weights, cu_seqlen_ks, cu_seqlen_ke, clean_logits=False
         )
     else:
+        # gfx906 and other AITER-less targets: the torch reference builds
+        # [H, M, N] fp32 scores (~32x the output with padded heads) and
+        # slices into hundreds of launches at long context; the tiled kernel
+        # is opt-in via VLLM_GFX906_MQA_LOGITS_TILED=1 until the serving A/B
+        # gates a default flip (their fork defaults it on).
+        if os.environ.get("VLLM_GFX906_MQA_LOGITS_TILED", "0") == "1":
+            return fp8_mqa_logits_tiled(q, kv, weights, cu_seqlen_ks, cu_seqlen_ke)
         return fp8_mqa_logits_torch(q, kv, weights, cu_seqlen_ks, cu_seqlen_ke)
 
 

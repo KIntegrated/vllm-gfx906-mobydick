@@ -806,7 +806,19 @@ microbenches at production geometry (D906-8 pattern), then port the winner.
 Also open: (1) A/B `max_num_batched_tokens=8192` vs the spec cap
 (cold-prefill win); (2) pi client-side first-token timeout config;
 (3) MTP drafter prefill overhead (~10-15% of chunk time,
-`gen_draft` 0.3-0.44 s/chunk).
+`gen_draft` 0.3-0.44 s/chunk). **Update (follow-up 7, 2026-12-24 late):
+8192 A/B done — DEAD-END (1.6-1.7x worse; 2048 was our own boot flag, not
+spec-forced). Root cause found via a new env-gated phase timer
+(`VLLM_GFX906_PHASE_TIMER=1`): gfx906 prefill scored the indexer with the
+pure-torch reference (`fp8_mqa_logits_torch`, [H,M,N] fp32 with 32 padded
+heads + hundreds of slices). Ported dodoid's `fp8_mqa_logits_tiled`
+(`VLLM_GFX906_MQA_LOGITS_TILED`, enabled in the production boot script):
+34k TTFT 53.5 → 38.9 s (-27%), gap to dodoid 1.78x → 1.29x, QA 4/4,
+needle 3/3. Numerics caveat flagged (fp32 accum can flip ~3% near-tie
+top-k selections). Remaining 1.29x unattributed (gather, top_k_per_row,
+MoE/GDP prefill); decode-side candidate: their v2 paged HIP logits kernel
+(`fp8_paged_mqa_logits_gfx906_v2`) for the 67 vs 50-52 t/s @34k decode gap;
+1024-token chunks untested.**
 
 ### LING-1 — Ling-3.0-tiny onboarding (L1–L5) · [#30](../../issues/30)
 
