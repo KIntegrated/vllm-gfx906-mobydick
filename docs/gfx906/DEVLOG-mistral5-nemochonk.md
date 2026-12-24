@@ -373,3 +373,48 @@ image+rf clean JSON, 0 grammar rejects, needle 3/3 at ~12k.
   ~12k (finish stop); `Grammar rejected` count **0**.
 
 VERDICT: SHIPPED
+
+## 2026-12-24 (follow-up 4) — "c=1 at 18-30 tok/s" was a logger-metric misread; the real gap is TTFT (prefill), not decode
+
+**VERDICT:** OPEN (prefill/TTFT campaign characterized, fixes not yet tried) ·
+**GATE:** controlled streaming probes on the v17 256k boot
+(`/local/tmp/boot_nemochonk_256k_v17.log`), exact token counts via tekken.
+
+- **c=1 decode is healthy — no defect.** Direct streaming probes
+  (`stream:true`, per-chunk arrival times): 2,667-token prompt → TTFT 3.4 s,
+  decode intervals **median 23 ms** (~80 tok/s at MTP acceptance 1.88);
+  34,207-token prompt → TTFT 55.4 s, decode intervals **median 28 ms, max
+  120 ms** (~65 tok/s). Matches the devlog c=1 records (66.4 → 79.5 → 81.4
+  tok/s at maxlen 8192). The "18-30 tok/s" figure came from vLLM's
+  `Avg generation throughput` logger lines — 10-s **interval** averages that
+  dilute across idle gaps between agent requests. Not a decode rate.
+- **Logger-metric caveat (upstream behavior, not a fork bug — do not quote
+  these lines as rates):** `Avg prompt throughput` is structurally meaningless
+  for chunked prefill. `IterationStats` is only built on steps that emit
+  request outputs (llm_engine.py:370) and `prompt_token_stats` is only updated
+  when a request leaves prefilling (metrics/stats.py `update_from_output`,
+  `is_prefilling` branch), where `prefill_stats` carries the request's
+  *entire* accumulated prompt. Measured: 0.0 tok/s in every interval during a
+  55-s prefill, then 3422.1 tok/s (= the whole 34,207-token prompt) in the
+  single final interval. Same dilution class as the generation-throughput
+  misread.
+- **The real client-timeout cause is TTFT.** 2,667 tok → 3.4 s (784 tok/s
+  effective); 34,207 tok → **55.4 s idle / 129.8 s under concurrent agent
+  load** (617 tok/s). Agents sending long contexts hit client-side first-token
+  timeouts; decode after the first token is fine.
+- **Prefill mechanics:** `max_num_batched_tokens=2048` is **forced by the
+  speculative-decoding settings** (boot log warning: "set to 2048 based on the
+  speculative decoding settings. This may lead to suboptimal performance.
+  Consider increasing max_num_batched_tokens..."). So a 34k prompt = ~18
+  chunks × ~3.1 s. Step timers during prefill: GPU span 2.5-4 s/chunk +
+  `gen_draft` 0.3-0.44 s (the MTP drafter prefills every chunk too, ~10-15%
+  overhead), host phases tiny. Per-chunk time **grows with context**: ~1.7 s
+  @2.7k ctx vs ~3.1 s @34k ctx → a context-dependent attention+indexer
+  component roughly doubles chunk cost at 34k.
+- **Next candidates (roadmap/issue #102, not yet tried):** A/B raising
+  `max_num_batched_tokens` (8192) against the spec-decode cap; client-side
+  first-token timeout config in pi; prefill-geometry kernel work (sparse-MQA
+  prefill M=512 was 10x slower than dodoid's HIP in the D906-8 microbench —
+  launch-regime evidence; indexer cost at long context unmeasured).
+
+VERDICT: OPEN
