@@ -788,12 +788,16 @@ decode is healthy at all context lengths (23 ms/step @2.7k, 28 ms @34k); the
 client-timeout cause is TTFT — 34,207-token prompt → 55.4 s idle / 129.8 s
 under load (~617 tok/s), prefill chunked at **2048 tokens forced by the
 spec-decode settings** (boot-log warning suggests raising
-`max_num_batched_tokens`). Candidates, in order: (1) A/B
-`max_num_batched_tokens=8192` vs the spec cap; (2) pi client-side first-token
-timeout config (no server change); (3) prefill-geometry kernels — sparse-MQA
-prefill M=512 was 10x off dodoid's HIP in the D906-8 microbench
-(launch-regime evidence), indexer cost at long context unmeasured; (4) MTP
-drafter prefill overhead (~10-15% of chunk time, `gen_draft` 0.3-0.44 s/chunk).
+`max_num_batched_tokens`). **Update (follow-up 5): prefix caching flipped ON
+in the 256k boot (v18) — repeat-prefix TTFT 57.4 s → 1.8 s (32x), needle 3/3
+under cache reuse; multi-round agent traffic now only prefills the suffix.
+Cold single-prompt TTFT unchanged.** Remaining candidates, in order:
+(1) A/B `max_num_batched_tokens=8192` vs the spec cap (cold-prefill win);
+(2) pi client-side first-token timeout config (no server change);
+(3) prefill-geometry kernels — sparse-MQA prefill M=512 was 10x off dodoid's
+HIP in the D906-8 microbench (launch-regime evidence), indexer cost at long
+context unmeasured; (4) MTP drafter prefill overhead (~10-15% of chunk time,
+`gen_draft` 0.3-0.44 s/chunk).
 
 ### LING-1 — Ling-3.0-tiny onboarding (L1–L5) · [#30](../../issues/30)
 

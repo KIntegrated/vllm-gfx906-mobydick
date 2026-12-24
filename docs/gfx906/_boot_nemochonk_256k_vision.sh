@@ -36,6 +36,18 @@
 #     the block into message.reasoning_content. adjust_request is guarded by
 #     request._grammar_from_parser, so the two parsers do not double-inject
 #     the lark grammar. Verified with text/tool/image probes (v17 boot).
+#   - Prefix caching ON (--enable-prefix-caching, flipped 2026-12-24 per
+#     Kevin): the flag was inherited OFF from the ablation boot recipe
+#     (measurement hygiene), never justified for production. Multi-round
+#     agent traffic re-sends the full conversation each turn; with caching
+#     ON only the new suffix prefills. Safe for this model because the DSA
+#     indexer K-cache lives in the same unified KV blocks (MLAAttentionSpec
+#     packed hybrid layout, amd/indexer.py), so cached prefixes reuse
+#     indexer state too. Verified v18: needle 3/3 under cache reuse,
+#     repeat-prefix TTFT 57.4s -> 1.8s (32x), decode unchanged
+#     (see DEVLOG-mistral5-nemochonk.md follow-up 5). Note: response
+#     usage exposes no cached_tokens field on this API line; cache hits
+#     are evidenced by TTFT deltas.
 #
 # Usage: _boot_nemochonk_256k_vision.sh [log] [extra vllm args...]
 #        MAX_SEQS=4 _boot_nemochonk_256k_vision.sh   # VRAM fallback
@@ -93,7 +105,7 @@ export VLLM_GFX906_STEP_TIMER_EVERY=20
   --speculative-config '{"method":"mistral5_mtp","num_speculative_tokens":1,"use_local_argmax_reduction":true}' \
   --enable-auto-tool-choice --tool-call-parser mistral \
   --reasoning-parser mistral \
-  --no-enable-prefix-caching \
+  --enable-prefix-caching \
   --port 8320 \
   "$@" \
   > "$LOG" 2>&1
