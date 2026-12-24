@@ -342,3 +342,34 @@ tool calls parsed, 0 grammar rejects, needle 3/3 at ~12k tokens).
   per maintainer direction) → issue #102.
 
 VERDICT: SHIPPED
+
+## 2026-12-24 (follow-up 3) — `--reasoning-parser mistral` on the 256k boot: [THINK]…[/THINK] moves from content to the `reasoning` response field
+
+**VERDICT:** SHIPPED (boot-script config) · **GATE:** v17 boot probes —
+content free of [THINK] markers, `reasoning` populated, tool calls parsed,
+image+rf clean JSON, 0 grammar rejects, needle 3/3 at ~12k.
+
+- Symptom (agent via `pi`): the model's [THINK]…[/THINK] block (tekken
+  special tokens 34/35) landed in `message.content` as literal text.
+- Fix: added `--reasoning-parser mistral` to
+  `docs/gfx906/_boot_nemochonk_256k_vision.sh` next to the existing
+  `--tool-call-parser mistral`. Both flags derive from the same
+  `MistralParser` ParserEngine (auto-detects the special-token reasoning
+  encoding from the vocab); `adjust_request` is guarded by
+  `request._grammar_from_parser`, so the two parsers do not double-inject
+  the lark grammar.
+- **Field-name caveat:** this API line (upstream v0.36.0 included) emits the
+  reasoning block as **`reasoning`**, not `reasoning_content` — the latter is
+  deprecated and only accepted on the *request* side (protocol.py
+  `_normalize_messages_before`). Clients reading only `reasoning_content`
+  (e.g. OpenRouter-style consumers) will not see the block until they read
+  `reasoning` too or the server adds an alias field.
+- Gate evidence (v17, `/local/tmp/boot_nemochonk_256k_v17.log`): complex
+  text request → `reasoning` 1749 chars + clean 201-char answer in content;
+  mid-think truncation (cap 120) → partial thinking preserved in `reasoning`
+  (629 chars), content empty (answer not started — correct); tool call →
+  `reasoning` 157 chars + parsed get_weather({"city":"Paris"}); image+rf →
+  `reasoning` 1021 chars + clean JSON content, finish stop; needle 3/3 at
+  ~12k (finish stop); `Grammar rejected` count **0**.
+
+VERDICT: SHIPPED

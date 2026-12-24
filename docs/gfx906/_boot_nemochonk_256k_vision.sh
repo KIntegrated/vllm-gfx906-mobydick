@@ -28,6 +28,14 @@
 #     content with tool_calls=null; the mistral parser converts it into
 #     OpenAI message.tool_calls. Verified with a get_weather probe
 #     (before: content=[TOOL_CALLS]…, tool_calls=null).
+#   - Reasoning extraction ON (--reasoning-parser mistral, added 2026-12-24):
+#     without it the model's [THINK]…[/THINK] block (tekken special tokens
+#     34/35) stays in message.content as literal text and reasoning_content
+#     is empty; the mistral reasoning parser (same ParserEngine as the tool
+#     parser, auto-detects the special-token encoding from the vocab) moves
+#     the block into message.reasoning_content. adjust_request is guarded by
+#     request._grammar_from_parser, so the two parsers do not double-inject
+#     the lark grammar. Verified with text/tool/image probes (v17 boot).
 #
 # Usage: _boot_nemochonk_256k_vision.sh [log] [extra vllm args...]
 #        MAX_SEQS=4 _boot_nemochonk_256k_vision.sh   # VRAM fallback
@@ -84,6 +92,7 @@ export VLLM_GFX906_STEP_TIMER_EVERY=20
   --compilation-config '{"cudagraph_mode":"FULL_AND_PIECEWISE","cudagraph_capture_sizes":[4,8,16]}' \
   --speculative-config '{"method":"mistral5_mtp","num_speculative_tokens":1,"use_local_argmax_reduction":true}' \
   --enable-auto-tool-choice --tool-call-parser mistral \
+  --reasoning-parser mistral \
   --no-enable-prefix-caching \
   --port 8320 \
   "$@" \
