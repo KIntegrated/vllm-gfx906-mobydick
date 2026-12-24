@@ -662,3 +662,34 @@ Reasoning `[THINK]…[/THINK]` also still rides in `content` (separate
 reasoning-parser knob if wanted).
 
 VERDICT: SHIPPED
+
+## 2026-12-24 — Sparse-MQA torch fallback OOM at long context: fixed by KV-slicing (commit c23a033fce)
+
+**VERDICT:** SHIPPED · **GATE:** `test_fp8_mqa_logits_torch_large_shape_bounded_memory`
+(captures the before/after below) + numerical probes.
+
+An agent load (~100 requests, concurrent image prefills) OOM-killed the 256k
+boot at 07:16 UTC: workers died allocating 2.0–2.5 GiB in
+`fp8_mqa_logits_torch` (`vllm/v1/attention/ops/rocm_aiter_mla_sparse.py`),
+the pure-torch fallback that `rocm_fp8_mqa_logits` takes on this box (no
+AITER installed). Root cause: the fallback materializes two [H, M, N] fp32
+tensors (score, then relu×weights) — H× the [M, N] output that the indexer
+chunk splitter budgets via `VLLM_SPARSE_INDEXER_MAX_LOGITS_MB` (512 MB) —
+so a budget-compliant chunk still peaked at ~4× budget and OOMed once
+concurrent prefills filled the sizer's transient headroom (2.09 GiB free at
+death; torch capped at 22.25 GiB by the extensible-KV sizer).
+
+Fix: above the budget, compute the same equations in KV slices
+(`_fp8_mqa_logits_torch_sliced`), peak = output + one ~64 MiB slice; at or
+under the budget the monolithic path is untouched. Evidence:
+- base FAILS the new test: "peak 1696 MiB exceeds output 128 MiB + 256 MiB
+  slack" (M=256 H=4 N=131072); fixed passes (peak 250 MiB).
+- Output bitwise-identical to the monolithic reference at M≤256 shapes
+  tested; at M=2048 N=131072 max abs diff 4.8e-7 (fp32 ulp) with identical
+  topk-2048 sets in 2048/2048 rows; peak 1.1 GiB vs 12.5 GiB monolithic.
+- Also narrowed the test module's AITER gate to the AITER-dependent test —
+  the module-level skip was silencing pure-torch tests on AITER-less ROCm
+  boxes (this one; AITER is not installed here, so the torch fallback is
+  the only path that runs in production on this stack).
+
+VERDICT: SHIPPED
