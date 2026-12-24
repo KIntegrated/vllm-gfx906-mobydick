@@ -259,3 +259,53 @@ acceptance collapse under async scheduling + spec decode; our boot uses the
 sync scheduler, so it is parked, not ported.
 
 VERDICT: SHIPPED
+
+## 2026-12-24 (follow-up) — Dodoid-fork sweep for further fixes in the vision/grammar/sampling/indexer areas
+
+**VERDICT:** NEUTRAL — one fix ported (vision fp32, b4907184f9); four other
+candidate fixes checked and shown not to apply to this fork; no new ports.
+
+Swept dodoid `project-906` history (567 commits, remote `dodoid`) for fixes
+touching the code parts of the `<unk>`/500 bug and its neighbors:
+
+1. **Vision tower fp16 overflow (2ff1df9bf0, 10fbb5d33c)** — the root cause;
+   ported and verified (entry above). VERDICT: SHIPPED.
+2. **Mistral parser vs mistral-common 2.0 (55df90b4a2, 336ad613e5)** — their
+   `get_lark_from_jinja` signature handling fixes HTTP 400 on every tools
+   request under mistral-common >= 2.0. We run mistral_common **1.13.1** and
+   tool probes pass; not applicable now, required if we ever bump
+   mistral-common to 2.x. VERDICT: NEUTRAL (parked note).
+3. **Async-structured spec draft validation (846470cb75)** — fixes acceptance
+   collapse under async scheduling + PP (their `num_acceptable_drafts` →
+   worker `grammar_invalid_drafts` plumbing, 8 files). We run the sync
+   scheduler; not applicable. VERDICT: NEUTRAL (parked).
+4. **Indexer K cache layout (dd18712e01, 772bdd74f9)** — their paged
+   indexer-logits path defaulted `use_preshuffle = block_size > 1` while the
+   Mistral-5 cache is written flat, scrambling top-2048 above 2048 tokens
+   (needle recall broke at 5.6k). **Verified NOT ours, empirically**: live
+   needle probes on the v15 server recall 2/2 codes at ~8.2k tokens and 3/3
+   at ~12.3k tokens (their failure regime). Our mistral5 AMD indexer uses
+   self-addressed 64-token pages with explicit `cache_layout="NORMAL"`; the
+   shared op's `indexer_k_cache_is_shuffled(block_size)` default is not on
+   our production path (our boot even forces attention block size 320, which
+   would have triggered their bug hard). VERDICT: NEUTRAL (tested).
+5. **`fp8_mqa_logits_tiled` fp16 clamp (c9578cca57)** — their tiled kernel
+   narrowed all inputs to fp16, clamping bf16/fp32 scores at 65504 → +inf →
+   silent wrong top-k. That kernel is theirs; we never ported it (our file
+   has only `fp8_mqa_logits_torch`, which narrows to **bf16** — full fp32
+   exponent range, e4m3 exactly representable — and is not on the mistral5
+   production path). VERDICT: NEUTRAL (not our code).
+6. **Their grammar fill-loop design** (their `structured_output/__init__.py`):
+   on a rejected draft they copy the last-valid-state row to later rows —
+   same semantics as our b4907184f9 fix, implemented by row-copy; on -1
+   padding they still fill allow-all but invalidate those draft positions
+   worker-side (`grammar_invalid_drafts`). For our sync-scheduler path the
+   constrained-rows fix covers the same ground without the scheduler→worker
+   RPC plumbing; the invalidation machinery targets their async+PP config.
+   VERDICT: NEUTRAL (equivalent covered).
+7. Perf items in 55df90b4a2 (ROCm Triton gating, `_gdp_gates_kernel`,
+   `LocalArgmaxMixin` draft head, GEMV M4 single-pass): overlap our own
+   campaign; `dense_gemv_f32_m` (fp32 lm_head) was already ported by us
+   (23858b3dbc) and `use_local_argmax_reduction` is in our boot config.
+
+VERDICT: NEUTRAL
