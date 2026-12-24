@@ -636,3 +636,29 @@ healthy) · **GATE:** `/local/tmp/boot_nemochonk_256k_v3.log` +
   `pkill -9 -f "VLLM::[E]ngineCore"; pkill -9 -f "VLLM::[W]orker"`.
 
 VERDICT: SHIPPED
+
+## 2026-12-24 — OpenAI-style tool calls enabled on the 256k boot (config gap, not a bug)
+
+**VERDICT:** SHIPPED · **GATE:** live probe before/after on port 8320
+(`--enable-auto-tool-choice --tool-call-parser mistral`, commit 2a26108e4a).
+
+An agent (pi) reported tool calls arriving as Mistral `[TOOL_CALLS]…` text in
+`content` with `tool_calls: null`. Reproduced on the running server
+(content=`[TOOL_CALLS]get_weather[ARGS]{"city": "Paris"}`, tool_calls=null) —
+the boot script set no tool parser. Added `--enable-auto-tool-choice
+--tool-call-parser mistral` to `_boot_nemochonk_256k_vision.sh` (parser
+registered as `mistral` → MistralToolParser, `vllm/tool_parsers/__init__.py`;
+flags at `vllm/entrypoints/common/cli_args.py:130,136`), restarted, and the
+same probe now returns `tool_calls=[{id, type: function, function:
+{name: get_weather, arguments: "{\"city\": \"Paris\"}"}}]`. Without a parser,
+raw text in content is vLLM's intended behavior — operator config gap.
+
+Open follow-up seen during retest: 6 requests from the agent host failed with
+`grammar rejected tokens [0]` (constrained decoding engaged — host-timer shows
+a `grammar_bitmask` region) while most requests return 200; a
+`response_format: json_object` probe did NOT reproduce it, so the failing
+requests likely carry `json_schema` response_format or strict tool schemas.
+Reasoning `[THINK]…[/THINK]` also still rides in `content` (separate
+reasoning-parser knob if wanted).
+
+VERDICT: SHIPPED
