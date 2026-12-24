@@ -314,3 +314,52 @@ repeat-prefix TTFT, needle-under-cache-reuse correctness, decode health
   budgets are consumed by thinking and return empty content — use >=256.
 
 VERDICT: SHIPPED
+
+## 2026-12-24 (follow-up 6) — prefill vs dodoid, client-measured: parity at 2k, 1.78x behind at 34k; gap widens with context
+
+**VERDICT:** OPEN (port candidates identified, mechanism not yet isolated) ·
+**GATE:** client wall-clock TTFT, repo client `_bench_chat_serve.py`,
+matched configs, clocks pinned (`gfx906_perf.sh on`), 3 reps/arm/length.
+
+- **Method:** both forks booted matched — TP=4, fp16, gmu 0.90, maxlen
+  262144, seqs 4, batched-tokens 2048, capture [4,8,16], MTP k=1, prefix
+  caching OFF, mixed windows OFF, no parsers, anti-wedge env. Identical
+  prompt files (1999/7959/33810 tekken tokens, sha1-recorded), warmup
+  discarded. Recorded diffs: our `mistral5_mtp`+local-argmax vs their
+  `mtp`; production additionally runs fp32 lm_head, parsers, mixed windows
+  ON, prefix caching ON, seqs 8. Scripts `/local/tmp/prefill_boot_{our,d906}.sh`,
+  runner `/local/tmp/prefill_measure.sh`, results
+  `/local/tmp/prefill_results_{our,d906}.jsonl`, logs
+  `/local/tmp/prefill_{our,d906}.log`. Engine-log numbers not used anywhere
+  (per standing rule; TTFT measured client-side only).
+- **Results (median TTFT of 3):** 1,999 tok — ours 1.735 s vs dodoid
+  1.569 s (**1.11x**); 7,959 tok — 8.124 s vs 6.566 s (**1.24x**);
+  33,810 tok — **53.537 s vs 30.070 s (1.78x**; 632 vs 1124 tok/s).
+  Reps tight (<2% except their p8k rep0). Decode sanity at 64 tok: ours
+  74-76/64-70/50-52 t/s @2k/8k/34k; dodoid 66-71 t/s **flat** — a
+  long-context decode gap too (67 vs 50-52 @34k).
+- **Interpretation:** the gap widens with context (1.11→1.24→1.78x), so
+  per-token GEMM/MoE work is near parity at 2k and the loss is in the
+  context-dependent component: indexer full-context scan per query +
+  sparse-MQA over selected rows. Consistent with the D906-8 microbench
+  (launch-regime evidence): their HIP fp8 sparse-MQA at prefill M=512 =
+  3.7 ms vs our Triton fp8 36.8 ms (10x).
+- **Port candidates (hypotheses, not yet isolated):**
+  1. Sparse-MQA prefill path — theirs dequantizes the selected context
+     ONCE into a shared bf16 workspace with a crossover threshold
+     (`_ROWS_PER_PREFILL_QUERY=256`, `num_fp8_prefills` split,
+     `nvidia/sparse_mqa.py`); ours runs per-query fp8 Triton with
+     on-the-fly dequant (or the HIP decode kernel at large M).
+  2. Indexer at long context — ours launches `topk.fill_(-1)` separately
+     and does `torch.topk` over full-context logits
+     (`amd/indexer.py:442-477`); theirs fuses Q head-pad + UE8M0 quant +
+     weight scale + topk-buffer clear into one kernel
+     (`_fused_indexer_q_quant_scale_kernel`).
+  3. Long-context decode gap (67 vs 50-52 t/s @34k) — same family.
+- **Next:** isolate with `gfx906-op-inventory` + microbenches at
+  production geometry (the D906-8 pattern), then port the winner. Tracked
+  in roadmap NEMO-TTFT + issue #102. Production restored as v19 (prefix
+  caching ON, verified: 14.1 s cold → 1.7 s repeat, QA 4/4, 0 errors);
+  clocks unpinned after the comparison.
+
+VERDICT: OPEN

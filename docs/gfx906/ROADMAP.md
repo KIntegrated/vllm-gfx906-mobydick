@@ -791,12 +791,21 @@ spec-decode settings** (boot-log warning suggests raising
 `max_num_batched_tokens`). **Update (follow-up 5): prefix caching flipped ON
 in the 256k boot (v18) — repeat-prefix TTFT 57.4 s → 1.8 s (32x), needle 3/3
 under cache reuse; multi-round agent traffic now only prefills the suffix.
-Cold single-prompt TTFT unchanged.** Remaining candidates, in order:
-(1) A/B `max_num_batched_tokens=8192` vs the spec cap (cold-prefill win);
-(2) pi client-side first-token timeout config (no server change);
-(3) prefill-geometry kernels — sparse-MQA prefill M=512 was 10x off dodoid's
-HIP in the D906-8 microbench (launch-regime evidence), indexer cost at long
-context unmeasured; (4) MTP drafter prefill overhead (~10-15% of chunk time,
+Cold single-prompt TTFT unchanged.** **Update (follow-up 6): prefill A/B vs
+dodoid, client-measured, matched configs, clocks pinned — TTFT ours vs dodoid:
+1,999 tok 1.735 vs 1.569 s (1.11x); 7,959 tok 8.124 vs 6.566 s (1.24x);
+33,810 tok 53.537 vs 30.070 s (1.78x). Gap widens with context → the loss is
+in the context-dependent component (indexer full-context scan + sparse-MQA
+prefill path), not per-token GEMM/MoE. Port candidates: (a) their
+shared-bf16-workspace prefill dequant with crossover
+(`_ROWS_PER_PREFILL_QUERY=256`) vs our per-query fp8 Triton; (b) their fused
+indexer Q-quant+scale+topk-clear kernel vs our separate `topk.fill_(-1)` +
+`torch.topk` over full-context logits; (c) long-context decode gap (67 vs
+50-52 t/s @34k, same family).** Next: isolate with `gfx906-op-inventory` +
+microbenches at production geometry (D906-8 pattern), then port the winner.
+Also open: (1) A/B `max_num_batched_tokens=8192` vs the spec cap
+(cold-prefill win); (2) pi client-side first-token timeout config;
+(3) MTP drafter prefill overhead (~10-15% of chunk time,
 `gen_draft` 0.3-0.44 s/chunk).
 
 ### LING-1 — Ling-3.0-tiny onboarding (L1–L5) · [#30](../../issues/30)
