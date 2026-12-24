@@ -1029,6 +1029,17 @@ def fp8_mqa_logits_torch(
     k = k_fp8.to(torch.bfloat16)
     q = q.to(torch.bfloat16)
     device = q.device
+    num_q, num_heads = q.shape[0], q.shape[1]
+
+    # The monolithic form below materializes [H, M, N] fp32 twice (score and
+    # the relu*weights product), H× the [M, N] output that the indexer's chunk
+    # splitter budgets. Above that budget, accumulate per head over KV slices
+    # so the peak stays at the output plus one slice.
+    budget = envs.VLLM_SPARSE_INDEXER_MAX_LOGITS_MB * 1024 * 1024
+    if num_heads * num_q * seq_len_kv * 2 * torch.float32.itemsize > budget:
+        return _fp8_mqa_logits_torch_sliced(
+            q, k, scale, weights, cu_seqlen_ks, cu_seqlen_ke
+        )
 
     mask_lo = (
         torch.arange(0, seq_len_kv, device=device)[None, :] >= cu_seqlen_ks[:, None]
@@ -1048,6 +1059,44 @@ def fp8_mqa_logits_torch(
     logits = (score.relu() * weights.unsqueeze(-1).transpose(0, 1)).sum(dim=0)
     logits = logits.masked_fill(~mask, float("-inf"))
 
+    return logits
+
+
+def _fp8_mqa_logits_torch_sliced(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    scale: torch.Tensor,
+    weights: torch.Tensor,
+    cu_seqlen_ks: torch.Tensor,
+    cu_seqlen_ke: torch.Tensor,
+) -> torch.Tensor:
+    """Memory-bounded variant of `fp8_mqa_logits_torch`: same equations,
+    computed in KV slices so the two [H, M, N] fp32 intermediates stay
+    bounded instead of scaling H× the budgeted [M, N] output.
+    """
+    num_q, num_heads = q.shape[0], q.shape[1]
+    seq_len_kv = k.shape[0]
+    device = q.device
+    scale_flat = scale.reshape(-1)
+    weights_t = weights.unsqueeze(-1).transpose(0, 1)
+    logits = torch.empty((num_q, seq_len_kv), dtype=torch.float32, device=device)
+    # One slice's two [H, M, C] fp32 temporaries stay ~64 MiB in total.
+    slice_cols = max(
+        1,
+        (64 * 1024 * 1024)
+        // (2 * torch.float32.itemsize * num_heads * max(num_q, 1)),
+    )
+    for n0 in range(0, seq_len_kv, slice_cols):
+        n1 = min(n0 + slice_cols, seq_len_kv)
+        score = torch.einsum("mhd,nd->hmn", q, k[n0:n1]).float()
+        score *= scale_flat[n0:n1]
+        score.relu_()
+        acc = (score * weights_t).sum(dim=0)
+        cols = torch.arange(n0, n1, device=device)
+        mask = (cols[None, :] >= cu_seqlen_ks[:, None]) & (
+            cols[None, :] < cu_seqlen_ke[:, None]
+        )
+        logits[:, n0:n1] = acc.masked_fill(~mask, float("-inf"))
     return logits
 
 
