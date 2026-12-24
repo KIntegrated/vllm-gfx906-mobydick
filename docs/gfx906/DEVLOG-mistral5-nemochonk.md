@@ -309,3 +309,36 @@ touching the code parts of the `<unk>`/500 bug and its neighbors:
    (23858b3dbc) and `use_local_argmax_reduction` is in our boot config.
 
 VERDICT: NEUTRAL
+
+## 2026-12-24 (follow-up 2) — the 8 pre-existing structured_output test failures were venv drift, not code: xgrammar 0.2.3 installed vs the repo pin 0.2.9
+
+**VERDICT:** SHIPPED (environment fix; no code or test changes) · **GATE:**
+`tests/v1/structured_output/` **385 passed, 0 failed** after aligning the venv
+to the pin (was 8 failed); live v16 boot re-verified (probe matrix all 200,
+tool calls parsed, 0 grammar rejects, needle 3/3 at ~12k tokens).
+
+- Root cause: the venv had **xgrammar 0.2.3** while the repo pins
+  **xgrammar == 0.2.9** (`requirements/common.txt:33`,
+  `requirements/test/rocm.txt:8064`). 0.2.3 removed `Grammar.from_lark` /
+  `GrammarCompiler.compile_lark` (6 tests: the lark file + stop-tokens) and
+  regressed `propertyNames`+`additionalProperties` enforcement and
+  `disable_any_whitespace` (2 tests: PR42904/PR58067 regressions). Upstream
+  v0.36.0 carries the same `from_lark`/`compile_lark` calls — code and tests
+  were written against the pin, so the tests were right and the environment
+  was wrong. No skips/xfails/threshold changes were added.
+- Fix: `uv pip install xgrammar==0.2.9` (pulls apache-tvm-ffi 0.1.16).
+- Gate evidence: full suite 385 passed / 3 xfailed / **0 failed**; lark +
+  stop-token files 18 passed; scheduler grammar tests 4 passed; the b4907184f9
+  bonus-row regression test 4 passed.
+- Live: server rebooted onto 0.2.9 (v16 boot,
+  `/local/tmp/boot_nemochonk_256k_v16.log`) so the running config matches the
+  pin; probe matrix all 200 with parsed `tool_calls` and coherent vision,
+  8/8 concurrent image+rf 200, `Grammar rejected` count **0**, needle 3/3 at
+  ~12k tokens (finish: stop). Note: with `--tool-call-parser mistral` every
+  request's lark grammar routes to llguidance, so xgrammar is not on this
+  boot's production path — the reboot is for config consistency, and the
+  re-verification confirms no behavior change.
+- Tracking: DCP scope decision → issue #101; performance campaign (parked
+  per maintainer direction) → issue #102.
+
+VERDICT: SHIPPED
