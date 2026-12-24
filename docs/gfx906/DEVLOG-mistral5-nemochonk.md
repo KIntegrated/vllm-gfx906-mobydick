@@ -146,7 +146,12 @@ Fix B makes any such reject non-fatal regardless.
 **GATE:** after the clean reboot, run the agent-style concurrent probe
 matrix; grep for `Grammar rejected tokens` warnings.
 
-VERDICT: OPEN
+VERDICT: SUPERSEDED — resolved by the 2026-12-24 entry below (commit
+b4907184f9): the mask rows were applied correctly all along; the sampled
+token 0 came from **NaN logits** (fp16 overflow in the last vision block →
+NaN image embeddings), which break the rejection sampler's block argmax.
+The spec-decode-timing suspect is refuted; the allow-all bonus row was a
+real but secondary gap, also fixed in the same commit.
 
 VERDICT: SHIPPED
 
@@ -162,9 +167,10 @@ tokens [0]` **warnings** — all on image requests — each now a graceful stop
 of the mistral chat grammars (plain/tools/tools+rf) finds **no state where
 token 0 (`<unk>`) is mask-allowed**, and mask/accept agree on every token
 tested — so the live `<unk>` sampling means the bitmask row applied to that
-logit position was stale/missing (spec-decode deferred-step timing remains
-the prime suspect; image requests reject ~1–2 steps in, text requests never
-did). Also established: with `--tool-call-parser mistral` **every** request
+logit position was stale/missing (spec-decode deferred-step timing was the
+prime suspect at the time; **refuted by the b4907184f9 root cause below** —
+the rows were fine, the logits were NaN). Image requests reject ~1–2 steps
+in, text requests never did). Also established: with `--tool-call-parser mistral` **every** request
 gets a mistral-common lark grammar (plain requests included —
 `tool_choice:"none"` + `response_format:{"type":"text"}` still yields
 `start: body; body: think? content`), so all generation on this server runs
