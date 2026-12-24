@@ -22,6 +22,12 @@
 #     a decode window short after this), plus cost-model coefficients
 #     MIXED_PREFILL_A/B and MIXED_DECODE_STEP_MS. PP_PHASE_PACK=2 is set per
 #     spec but is INERT at PP=1 (guarded by pipeline_parallel_size > 1).
+#   - OpenAI-style tool calls ON (--enable-auto-tool-choice
+#     --tool-call-parser mistral, added 2026-12-23): without a parser the
+#     model's [TOOL_CALLS]name[ARGS]{...} output comes back as raw text in
+#     content with tool_calls=null; the mistral parser converts it into
+#     OpenAI message.tool_calls. Verified with a get_weather probe
+#     (before: content=[TOOL_CALLS]…, tool_calls=null).
 #
 # Usage: _boot_nemochonk_256k_vision.sh [log] [extra vllm args...]
 #        MAX_SEQS=4 _boot_nemochonk_256k_vision.sh   # VRAM fallback
@@ -77,6 +83,7 @@ export VLLM_GFX906_STEP_TIMER_EVERY=20
   --gpu-memory-utilization 0.90 \
   --compilation-config '{"cudagraph_mode":"FULL_AND_PIECEWISE","cudagraph_capture_sizes":[4,8,16]}' \
   --speculative-config '{"method":"mistral5_mtp","num_speculative_tokens":1,"use_local_argmax_reduction":true}' \
+  --enable-auto-tool-choice --tool-call-parser mistral \
   --no-enable-prefix-caching \
   --port 8320 \
   "$@" \
