@@ -932,6 +932,10 @@ class MMEncoderAttention(CustomOp):
         max_seqlen: torch.Tensor | None = None,  # Only used for Flash Attention
         sequence_lengths: torch.Tensor | None = None,  # FlashInfer and Triton
     ) -> torch.Tensor:
+        if query.dtype == torch.float32:
+            # fp32 vision blocks (the fp16-overflow guard in pixtral.py) can
+            # only run SDPA; the fused kernels are fp16/bf16-only.
+            return self._forward_sdpa(query, key, value, cu_seqlens)
         if self.fp8_enabled and self.attn_backend == AttentionBackendEnum.ROCM_AITER_FA:
             return self._forward_aiter_fp8(query, key, value, cu_seqlens, max_seqlen)
         elif self.is_flash_attn_backend:

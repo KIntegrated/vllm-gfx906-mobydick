@@ -436,6 +436,39 @@ def test_bitmask_rows_match_worker_mask_stride(tokenizer, skip_verification: boo
 
 
 @pytest.mark.parametrize("backend", BACKENDS)
+@pytest.mark.parametrize("raw_drafts", [("1", "z"), ("1", -1)])
+def test_rows_after_invalid_draft_stay_constrained(
+    tokenizer, backend: StructuredOutputsBackend, raw_drafts: tuple[str | int, ...]
+):
+    """Rows past a grammar-invalid draft must keep the grammar mask.
+
+    The sampler can still reach those positions (bonus sampling after a
+    rejected draft), so an allow-all row there leaves the bonus token
+    unconstrained and lets grammar-illegal tokens through. These rows were
+    filled allow-all ("U") before; they must stay constrained ("C").
+    """
+    manager, request = _build_harness(
+        tokenizer,
+        backend,
+        use_reasoner=False,
+        structured_outputs=StructuredOutputsParams(regex=DIGITS_REGEX),
+    )
+    req_id = request.request_id
+    try:
+        spec_tokens = _to_token_ids(tokenizer, raw_drafts)
+        bitmask = manager.grammar_bitmask(
+            {req_id: request}, [req_id], {req_id: spec_tokens}
+        )
+        assert bitmask is not None
+        # Row i masks sampling position i: row 0 is the fresh digits state,
+        # row 1 the state after "1", row 2 the bonus row past the invalid
+        # draft, which must stay constrained rather than allow-all.
+        assert _row_pattern(bitmask[: len(spec_tokens) + 1]) == "CCC"
+    finally:
+        manager.clear_backend()
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
 @pytest.mark.parametrize(
     ("raw_drafts", "expected_length"),
     [
@@ -549,7 +582,7 @@ FLOW_CASES = [
             prefix='{"a"',
             raw_drafts=(":", ' "', "b", '"}', -1, -1),
             expected_validated=(":", ' "', "b", '"}'),
-            expected_row_pattern="CCCCCUU",
+            expected_row_pattern="CCCCCCC",
             expected_reasoning=True,
             expect_terminated=False,
             reasoning_ended=True,
@@ -561,7 +594,7 @@ FLOW_CASES = [
             prefix='{"a"',
             raw_drafts=("z", ":", ' "', "b"),
             expected_validated=(),
-            expected_row_pattern="CUUUU",
+            expected_row_pattern="CCCCC",
             expected_reasoning=True,
             expect_terminated=False,
             reasoning_ended=True,
@@ -573,7 +606,7 @@ FLOW_CASES = [
             prefix='{"a"',
             raw_drafts=(":", "z", ' "', "b"),
             expected_validated=(":",),
-            expected_row_pattern="CCUUU",
+            expected_row_pattern="CCCCC",
             expected_reasoning=True,
             expect_terminated=False,
             reasoning_ended=True,
@@ -639,7 +672,7 @@ FLOW_CASES = [
         FlowCase(
             raw_drafts=(" ", THINK_END, "z", "{"),
             expected_validated=(" ", THINK_END),
-            expected_row_pattern="UUCUU",
+            expected_row_pattern="UUCCC",
             expected_reasoning=True,
             expect_terminated=False,
         ),
@@ -649,7 +682,7 @@ FLOW_CASES = [
         FlowCase(
             raw_drafts=(" ", THINK_END, "{", "z"),
             expected_validated=(" ", THINK_END, "{"),
-            expected_row_pattern="UUCCU",
+            expected_row_pattern="UUCCC",
             expected_reasoning=True,
             expect_terminated=False,
         ),
@@ -681,7 +714,8 @@ FLOW_CASES = [
             raw_drafts=(" ", IMPLICIT_THINK_END, "{", "}"),
             expected_validated=(" ",),
             # The grammar cannot start with the marker, so reasoning rows mask it.
-            expected_row_pattern="RRUUU",
+            # Rows past the rejected marker stay constrained to the grammar.
+            expected_row_pattern="RRCCC",
             expected_reasoning=False,
             expect_terminated=False,
             engine_reasoner=True,
@@ -873,10 +907,12 @@ def manager():
     ("raw_drafts", "expected_validated", "expected_row_pattern", "terminated"),
     [
         pytest.param(("1", "2"), None, "CCC", False, id="all_valid"),
-        # EOS is only valid once the regex has matched; rows after EOS are
-        # unconstrained since the request stops there.
+        # EOS is only valid once the regex has matched; rows after an accepted
+        # EOS are unconstrained since the request stops there.
         pytest.param(("1", EOS, "2"), ("1", EOS), "CCUU", True, id="terminates"),
-        pytest.param((EOS, "1"), (), "CUU", False, id="early_eos"),
+        # A rejected EOS leaves the request running, so the rows past it stay
+        # constrained to the grammar.
+        pytest.param((EOS, "1"), (), "CCC", False, id="early_eos"),
     ],
 )
 def test_mixed_backend_flows(

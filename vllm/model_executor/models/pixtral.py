@@ -692,6 +692,22 @@ class PixtralForConditionalGeneration(
                 self.vision_args, dim=config.text_config.hidden_size
             )
 
+        # The last vision block's FFN overflows fp16 on real images (its
+        # down_proj output reaches ~8.8e4 against the 65504 ceiling while
+        # earlier layers stay under ~1e3); the inf turns into NaN in the
+        # pre-projector norm and poisons the image embeddings. The last
+        # block and that norm feed each other with no rounding in between,
+        # so run both in float32 when the tower is float16 and cast the
+        # normalized features back to the model dtype right after the norm.
+        self._vision_out_dtype = vllm_config.model_config.dtype
+        if (
+            self._vision_out_dtype == torch.float16
+            and self.pre_mm_projector_norm is not None
+            and len(self.vision_encoder.transformer.layers) > 0
+        ):
+            self.vision_encoder.transformer.layers[-1].to(torch.float32)
+            self.pre_mm_projector_norm.to(torch.float32)
+
         self.make_empty_intermediate_tensors = (
             self.language_model.make_empty_intermediate_tensors
         )
@@ -718,6 +734,8 @@ class PixtralForConditionalGeneration(
         image_features = torch.cat(image_features)
         if self.pre_mm_projector_norm is not None:
             image_features = self.pre_mm_projector_norm(image_features)
+            if image_features.dtype != self._vision_out_dtype:
+                image_features = image_features.to(self._vision_out_dtype)
         if self.patch_merger is not None:
             patch_size = self.vision_args.patch_size
             spatial_merge_size_square = self.vision_args.spatial_merge_size**2
@@ -762,6 +780,8 @@ class PixtralForConditionalGeneration(
     ) -> torch.Tensor:
         if self.pre_mm_projector_norm is not None:
             features = self.pre_mm_projector_norm(features)
+            if features.dtype != self._vision_out_dtype:
+                features = features.to(self._vision_out_dtype)
         if self.patch_merger is not None:
             assert merge_indices is not None
             features = self.patch_merger.forward_packed(features, merge_indices)
@@ -1239,6 +1259,9 @@ class Transformer(nn.Module):
         sequence_lengths: torch.Tensor | None,
     ) -> torch.Tensor:
         for layer in self.layers:
+            layer_dtype = next(layer.parameters()).dtype
+            if x.dtype != layer_dtype:
+                x = x.to(layer_dtype)
             x = layer(
                 x,
                 freqs_cis=freqs_cis,

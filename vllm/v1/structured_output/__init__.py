@@ -452,7 +452,15 @@ class StructuredOutputManager:
                 padding_or_grammar_invalid = False
                 for i, token in enumerate(tokens_to_mask):
                     if padding_or_grammar_invalid:
-                        self._fill_bitmasks(((grammar, base_index + i, False, ()),))
+                        # Keep constraining with the current grammar state
+                        # instead of an allow-all row: the sampler can still
+                        # reach these positions (e.g. bonus sampling after a
+                        # rejected draft), and an allow-all row leaves them
+                        # unconstrained. Fall back to allow-all only if the
+                        # state masks every token (avoids all-(-inf) logits).
+                        self._fill_bitmasks(((grammar, base_index + i, True, ()),))
+                        if not bool((self._grammar_bitmask[base_index + i] != 0).any()):
+                            self._fill_bitmasks(((grammar, base_index + i, False, ()),))
                         continue
 
                     apply_bitmask = i >= constraint_start
