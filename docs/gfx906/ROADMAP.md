@@ -818,7 +818,16 @@ needle 3/3. Numerics caveat flagged (fp32 accum can flip ~3% near-tie
 top-k selections). Remaining 1.29x unattributed (gather, top_k_per_row,
 MoE/GDP prefill); decode-side candidate: their v2 paged HIP logits kernel
 (`fp8_paged_mqa_logits_gfx906_v2`) for the 67 vs 50-52 t/s @34k decode gap;
-1024-token chunks untested.**
+1024-token chunks untested.** **Update (follow-up 8, 2026-12-25): attribution
+campaign with op-internal phase sub-tags (eager diagnostic boot, tiled ON,
+clocks pinned) — prefill `idx_logits` 9→126 ms/call linear in ctx (~10.4 s of
+40.9 s eager TTFT), gather/topk small (HIP top-k port deprioritized); decode
+`idx_dlogits` 0.20→0.70 ms/call ≈ +5.6 ms/step = the decode gap. Root cause
+for both: our `n_heads_padded = max(32, …)` puts 28 zero heads through the
+logits kernels (8× waste) where dodoid pads only for DeepGEMM (Hopper/
+Blackwell-only) and runs H=4 on gfx906. Fix designed (platform-aware padding
++ decode-kernel head-loop restructure), awaiting validation boot; v2 HIP
+kernel stays parked unless post-fix decode still gaps.**
 
 ### LING-1 — Ling-3.0-tiny onboarding (L1–L5) · [#30](../../issues/30)
 

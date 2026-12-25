@@ -259,3 +259,46 @@ QA 4/4 + needle 3/3 + graph capture OK.
   the instrument that found the root cause; keep for future attribution.
 
 VERDICT: SHIPPED
+
+## 2026-12-25 (follow-up 8) — attribution campaign: both remaining gaps are one root cause — 32-head padding waste in the indexer logits kernels
+
+Diagnostic boot (eager, tiled kernel ON, MTP k=1, matched comparison config,
+clocks pinned) with new op-internal sub-tags: `idx_gather`/`idx_logits`/
+`idx_topk` (prefill) and `idx_dlogits`/`idx_dtopk` (decode) around the
+corresponding calls in `rocm_aiter_sparse_attn_indexer`; phase timer moved to
+`vllm/v1/attention/ops/phase_timer.py` (neutral home; model files and the ops
+file all import it) plus `VLLM_GFX906_PHASE_TIMER_FLUSH` knob. Probes via the
+repo client; eager prefill TTFT 40.89 s vs 38.90 s compiled → attribution
+transfers (eager overhead ~5% on prefill).
+
+- **Prefill:** `idx_logits` dominates the indexer and scales linearly with
+  ctx: 9.0 ms/call @4k → 126 ms @34k (~3.7 ms per 1k ctx), ≈10.4 s of the
+  40.9 s eager 34k TTFT (~25%). `idx_gather` ≤0.25 ms, `idx_topk` 0.22→1.03 ms
+  (reproduces dodoid's 234–376 µs @8k claim — 0.37–0.43 ms — but it is a
+  small share on our stack and shows no quadratic tie blowup at 34k).
+  sattn ~14.7 ms flat, mlp ~26.5 ms flat. → their HIP top-k port
+  deprioritized (measured small).
+- **Decode:** `idx_dlogits` 0.20 → 0.70 ms/call from 2k→34k ctx
+  (×~11 calls/step ≈ +5.6 ms/step — matches the production 5–6 ms/step
+  long-context decode gap); `idx_dtopk` flat at 0.08 ms. Eager-mode caveat:
+  launch-heavy phases (mixer) show inflated deltas; single-kernel phases are
+  the clean signal.
+- **Root cause (both gaps):** head padding. Our `amd/indexer.py` hardcodes
+  `n_heads_padded = max(32, next_pow2(4)) = 32`; q_fp8 carries 28 zero heads
+  and the tiled prefill kernel loops `for h in range(H)` over all 32 (8×
+  waste), the decode paged Triton kernel puts NUM_HEADS=32 in `tl.dot`'s N
+  dim (8× waste). Dodoid pads only for DeepGEMM
+  (`_padded_indexer_num_heads`: `if not is_deep_gemm_supported(): return
+  num_heads`; DeepGEMM asserts 32/64 heads and is Hopper/Blackwell-only) →
+  **H=4 unpadded on gfx906**, same kernel source. Arithmetic closes both
+  gaps: 126/8 ≈ 16 ms/call → idx_logits 10.4 s → ~1.3 s → TTFT ≈ 31–32 s
+  vs dodoid 30.07 s; decode 0.70/8 → ~5 ms/step saved → ≈ their flat 66–71
+  t/s.
+- **Next (pending Kevin's go-ahead):** platform-aware `n_heads_padded`
+  (gfx906 → 4; keep 32 where DeepGEMM/AITER needs it) + decode-kernel head
+  reduction restructure (`tl.dot` N dim must be ≥16; per-head mul-reduce
+  loop loses nothing on the gfx906 f32 path). Validation boot re-runs the
+  same probes; their v2 paged HIP logits kernel stays parked unless the
+  post-fix decode still gaps.
+
+VERDICT: OPEN (root cause identified and arithmetic-checked; de-padding fix designed, awaiting validation boot)

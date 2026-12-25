@@ -34,6 +34,7 @@ from vllm.v1.attention.backends.mla.indexer import (
 from vllm.v1.attention.ops.common import pack_seq_triton, unpack_seq_triton
 from vllm.v1.attention.ops.mxfp4_mla.read import load_mxfp4_rows
 from vllm.v1.attention.ops.pcp import maybe_gather_indexer_k
+from vllm.v1.attention.ops.phase_timer import PHASES
 from vllm.v1.worker.workspace import current_workspace_manager
 
 if current_platform.is_rocm():
@@ -2052,6 +2053,7 @@ def rocm_aiter_sparse_attn_indexer(
             # Query-split sub-chunks of one request share the K workspace
             # filled by the first sub-chunk.
             if not chunk.skip_kv_gather and local_length > 0:
+                t = PHASES.begin()
                 cp_gather_indexer_k_quant_cache_triton(
                     kv_cache,
                     k_fp8,
@@ -2061,6 +2063,7 @@ def rocm_aiter_sparse_attn_indexer(
                     token_to_seq=token_to_seq,
                     cache_layout=resolved_cache_layout,
                 )
+                PHASES.end("idx_gather", t)
             if deinterleave_idx is not None:
                 from vllm.model_executor.layers.sparse_attn_indexer import (
                     dcp_gather_kv_rows,
@@ -2073,6 +2076,7 @@ def rocm_aiter_sparse_attn_indexer(
                 k_scale = dcp_gather_kv_rows(
                     k_scale, deinterleave_idx, gathered_scale, out_scale
                 )
+            t = PHASES.begin()
             logits = rocm_fp8_mqa_logits(
                 prefill_q[chunk.token_start : chunk.token_end],
                 (k_fp8, k_scale.view(torch.float32)),
@@ -2080,6 +2084,7 @@ def rocm_aiter_sparse_attn_indexer(
                 chunk.cu_seqlen_ks,
                 chunk.cu_seqlen_ke,
             )
+            PHASES.end("idx_logits", t)
             if candidate_blocks is not None:
                 from vllm.model_executor.layers.sparse_attn_indexer import (
                     _apply_candidate_mask,
@@ -2110,6 +2115,7 @@ def rocm_aiter_sparse_attn_indexer(
 
             num_rows = logits.shape[0]
 
+            t = PHASES.begin()
             if rocm_aiter_ops.is_indexer_top_k_supported(
                 is_prefill=True,
                 compress_ratio=compress_ratio,
@@ -2135,6 +2141,7 @@ def rocm_aiter_sparse_attn_indexer(
                     logits.stride(1),
                     topk_tokens,
                 )
+            PHASES.end("idx_topk", t)
             if deinterleave_idx is None:
                 _merge_dcp_topk_global(
                     logits,
@@ -2175,6 +2182,7 @@ def rocm_aiter_sparse_attn_indexer(
         assert batch_size == decode_metadata.seq_lens.shape[0]
         num_padded_tokens = batch_size * next_n
 
+        t = PHASES.begin()
         logits = rocm_fp8_paged_mqa_logits(
             padded_q_fp8_decode_tokens,
             kv_cache,
@@ -2187,6 +2195,7 @@ def rocm_aiter_sparse_attn_indexer(
             cache_layout=cache_layout,
             dcp_world_size=dcp_world_size,
         )
+        PHASES.end("idx_dlogits", t)
 
         if candidate_blocks is not None:
             from vllm.model_executor.layers.sparse_attn_indexer import (
@@ -2230,6 +2239,7 @@ def rocm_aiter_sparse_attn_indexer(
             max_compressed_seq_len = decode_max_model_len
         else:
             max_compressed_seq_len = layer_attn_metadata.max_seq_len // compress_ratio
+        t = PHASES.begin()
         if rocm_aiter_ops.is_indexer_top_k_supported(
             is_prefill=False,
             compress_ratio=compress_ratio,
@@ -2259,6 +2269,7 @@ def rocm_aiter_sparse_attn_indexer(
                 logits.stride(1),
                 topk_tokens,
             )
+        PHASES.end("idx_dtopk", t)
 
         _merge_dcp_topk_global(
             logits,

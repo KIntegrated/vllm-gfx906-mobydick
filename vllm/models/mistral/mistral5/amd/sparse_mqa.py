@@ -17,7 +17,6 @@ from vllm.model_executor.layers.attention import Attention
 from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivation
 from vllm.model_executor.layers.linear import QKVParallelLinear, RowParallelLinear
 from vllm.models.mistral.mistral5.amd.indexer import Mistral5Indexer
-from vllm.models.mistral.mistral5.amd.phase_timer import PHASES
 from vllm.models.mistral.mistral5.amd.sparse_mqa_fp8_cache import (
     FP8_ROW_BYTES,
     HEAD_SIZE,
@@ -47,6 +46,7 @@ from vllm.v1.attention.backends.mla.sparse_utils import (
     triton_convert_req_index_to_global_index,
 )
 from vllm.v1.attention.backends.registry import register_backend
+from vllm.v1.attention.ops.phase_timer import PHASES
 from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheSpec
 from vllm.v1.kv_cache_layout import KVCacheLayout
 

@@ -15,7 +15,7 @@ from vllm.logger import init_logger
 
 logger = init_logger(__name__)
 
-_FLUSH = 400
+_FLUSH = int(os.environ.get("VLLM_GFX906_PHASE_TIMER_FLUSH", "400"))
 
 
 class PhaseTimer:

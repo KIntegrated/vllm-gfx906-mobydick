@@ -60,7 +60,6 @@ from vllm.models.mistral.mistral5.amd.indexer import (
 )
 from vllm.models.mistral.mistral5.amd.mlp import ClampedReLU2FeedForward
 from vllm.models.mistral.mistral5.amd.moe import MistralLatentMoE
-from vllm.models.mistral.mistral5.amd.phase_timer import PHASES
 from vllm.models.mistral.mistral5.amd.sparse_mqa import (
     MistralSparseMQAAttention,
 )
@@ -71,6 +70,7 @@ from vllm.models.mistral.mistral5.amd.wide_residual import (
 from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.platforms import current_platform
 from vllm.sequence import IntermediateTensors
+from vllm.v1.attention.ops.phase_timer import PHASES
 
 _SUBLAYER_WEIGHT = re.compile(r"^layers\.(\d+)\.(.+)$")
 _CONNECTION_LOGIT = re.compile(
