@@ -713,10 +713,25 @@ def _fp8_paged_mqa_logits_decode_kernel(
 
         # fp8 upcasts exactly; bit-identical on gfx942, ~1e-5 rel on gfx950
         # (accum order), top-k unchanged.
-        s = tl.dot(kv, tl.trans(q))  # [BLOCK_KV, H]
-        s = tl.maximum(s, 0.0)
-        s = s * w[None, :]
-        s = tl.sum(s, axis=1)  # [BLOCK_KV]
+        if NUM_HEADS >= 16:
+            s = tl.dot(kv, tl.trans(q))  # [BLOCK_KV, H]
+            s = tl.maximum(s, 0.0)
+            s = s * w[None, :]
+            s = tl.sum(s, axis=1)  # [BLOCK_KV]
+        else:
+            # tl.dot requires every dim >= 16, which is why the head count was
+            # padded to 32 — 8x waste at 4 real heads on gfx906, where tl.dot
+            # lowers to the same f32 path this loop writes explicitly (devlog
+            # follow-up 8). Per-head mul+reduce keeps any head count exact;
+            # summation order differs from tl.dot by ~1 ulp.
+            kvf = kv.to(tl.float32)
+            s = tl.zeros([BLOCK_KV], dtype=tl.float32)
+            for hh in tl.static_range(NUM_HEADS):
+                qh = tl.load(
+                    q_ptr + b * stride_q_b + n * stride_q_n + hh * stride_q_h + d
+                ).to(tl.float32)
+                wh = tl.load(weights_ptr + row * stride_w_row + hh).to(tl.float32)
+                s += tl.maximum(tl.sum(kvf * qh[None, :], axis=1), 0.0) * wh
         s = s * sc
         tl.store(logits_ptr + row * stride_logits_row + pos, s, mask=mask_pos)
 

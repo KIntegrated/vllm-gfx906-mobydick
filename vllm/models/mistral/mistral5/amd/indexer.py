@@ -25,6 +25,7 @@ from vllm.models.kimi_k3.common.dsa_cache import (
 )
 from vllm.models.mistral.common.layer_pattern import get_mistral5_layer_specs
 from vllm.models.mistral.mistral5.amd.sparse_mqa_fp8_cache import _pow2_scale
+from vllm.platforms.rocm import on_gfx906
 from vllm.triton_utils import tl, triton
 from vllm.utils.math_utils import cdiv
 from vllm.utils.torch_utils import (
@@ -577,8 +578,17 @@ class Mistral5Indexer(nn.Module):
             raise NotImplementedError(
                 "AMD ML5 does not support PCP or DCP with BF16 indexer keys"
             )
-        # The paged FP8 logits kernel needs a power-of-two MFMA head tile.
-        self.n_heads_padded = max(32, triton.next_power_of_2(self.n_heads))
+        # Head padding exists only for consumers that require a wide head
+        # tile (DeepGEMM asserts 32/64 heads; AITER MFMA tiles). On gfx906
+        # neither exists — the tiled prefill kernel loops over heads and the
+        # paged decode kernel reduces per head, so padded heads are pure
+        # waste (measured 8x on the indexer logits at 4 real heads; devlog
+        # follow-up 8). Keep the wide tile everywhere else.
+        self.n_heads_padded = (
+            self.n_heads
+            if on_gfx906()
+            else max(32, triton.next_power_of_2(self.n_heads))
+        )
         self.q_amax_floor = float(
             getattr(
                 config,
