@@ -16,28 +16,10 @@ experts are real **MXFP4** (U8 + E8M0 scales), everything else is **BF16 + FP32
 
 ---
 
-> Archive passes 2 (2026-12-23) and 3 (2026-12-24): all 2026-12-22
-> and 2026-12-23 campaign sections moved to
-> [`DEVLOG-mistral5-nemochonk-archive-2026-12-23.md`](DEVLOG-mistral5-nemochonk-archive-2026-12-23.md);
-> 2026-12-21 sessions are in `...-archive-2026-12-21.md`. This file now
-> holds only the 2026-12-24 entries plus new ones.
-
-
-> Settled 2026-12-23 sections (custom-AR default-on, Gate-GEMM port,
-> slice-to-real-tokens port, night-2/night-3 sessions) live in
-> [`DEVLOG-mistral5-nemochonk-archive-2026-12-23.md`](DEVLOG-mistral5-nemochonk-archive-2026-12-23.md).
-
-
-
-> Archive pass 4 (2026-12-24 evening): the early 2026-12-24 sections
-> (tool-call config, sparse-MQA OOM fix, grammar-500 root cause, reject
-> hypothesis) moved to
-> [`DEVLOG-mistral5-nemochonk-archive-2026-12-24.md`](DEVLOG-mistral5-nemochonk-archive-2026-12-24.md).
-
-
-> Archive pass 5 (2026-12-24 late): image/500 root cause, dodoid
-> sweep and xgrammar sections moved to
-> [`DEVLOG-mistral5-nemochonk-archive-2026-12-24.md`](DEVLOG-mistral5-nemochonk-archive-2026-12-24.md).
+> Archive passes 2-5 (2026-12-23..24): all 2026-12-21..24 sections before
+> follow-up 3 live in `DEVLOG-mistral5-nemochonk-archive-2026-12-21.md`,
+> `...-archive-2026-12-23.md` and `...-archive-2026-12-24.md`. This file
+> holds follow-ups 3+ only. Pass 6 (2026-12-25) condensed this header.
 
 ## 2026-12-24 (follow-up 3) — `--reasoning-parser mistral` on the 256k boot: [THINK]…[/THINK] moves from content to the `reasoning` response field
 
@@ -347,3 +329,43 @@ fix; their v2 paged HIP logits kernel stays parked unless the residual
 decode sliver justifies it; 1024-token chunks untested.
 
 VERDICT: SHIPPED
+
+## 2026-12-25 (follow-up 10) — README-protocol re-measure post-fix + bisect: parser tax isolated (~12% c=1 / ~20% c=4); mixed windows free
+
+Re-measure of the README c=1/c=4 records (gap_bench.py protocol: single
+512-token photosynthesis prompt, usage.completion_tokens, interleaved c=1/c=4,
+med of 3, clocks pinned) on the post-de-padding build, maxlen 8192 / seqs 4 /
+prefix-caching OFF boot. Three configs bisected:
+
+| boot config | c=1 med | c=4 med agg | c=1 span | c=4 span |
+|---|---|---|---|---|
+| 12-23 record (pre-fix build) | 81.4 | 166.9 | 16.54 ms | 29.91 ms |
+| mixed ON + parsers ON (= current production) | 67.3 | 140.5 | 15.56 ms | ~25.4 ms |
+| mixed ON + parsers OFF | 76.7 | 175.4 | — | — |
+| mixed OFF + parsers OFF (12-23-closest) | 76.7 | 171.8 | — | — |
+
+- **Parser tax isolated:** the mistral tool+reasoning parsers cost ~12% (c=1)
+  / ~20% (c=4) wall-inclusive tok/s on this 6-core host — per-token parser CPU
+  on the API-server process competes with the 4 TP workers. Mixed windows is
+  free in no-prefill-pressure protocols (ON vs OFF identical within noise).
+  Production keeps parsers ON (required for agent tool calls); the tax is the
+  price of structured output, and a parser fast-path/dedicated-core is a
+  candidate optimization.
+- **GPU step time improved at both concurrencies post-fix:** c=1 span 15.56 ms
+  vs record 16.54; c=4 ~25.4 ms vs 29.91 — consistent with the de-padding win
+  (standalone: decode kernel 3.1x @34k, parity at short ctx 0.98-1.03x).
+- The wall-inclusive c=1 delta vs the 12-23 record (67.3/76.7 vs 81.4) is
+  TTFT-composition + boot drift (documented drift floor ~4.8 ms span), not GPU
+  regression: decode-phase c=1 measures 78.4-78.9 t/s with TTFT 1.26-1.32 s,
+  and standalone kernel benches show parity at short ctx.
+- Long-ctx c=4 re-measure (production v23 config, 4 concurrent 34k prompts,
+  ignore_eos, 2048 tokens each): ~165 agg t/s decode-phase (~41 t/s per
+  request), 8192 tokens in 57.6 s wall. First probe design was polluted by
+  prefill stagger + early-EOS on the filler prompt ("Reply with exactly: OK");
+  fixed with ignore_eos + tail-window measurement.
+- Probe tooling: /local/tmp/c4_longctx_probe.py (streaming tail-window),
+  /local/tmp/gap_bench.py (protocol script), boots /local/tmp/boot_readme_protocol.sh,
+  boot_bisect.sh, boot_bisect2.sh; results /local/tmp/gap_bench_depad.jsonl,
+  c4_longctx_v23.jsonl, logs boot_readme_protocol.log, boot_bisect{,2}.log.
+
+VERDICT: SHIPPED (re-measure recorded; parser tax finding OPEN as an optimization candidate)
