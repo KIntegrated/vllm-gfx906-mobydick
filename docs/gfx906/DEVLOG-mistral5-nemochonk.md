@@ -302,3 +302,48 @@ transfers (eager overhead ~5% on prefill).
   post-fix decode still gaps.
 
 VERDICT: OPEN (root cause identified and arithmetic-checked; de-padding fix designed, awaiting validation boot)
+
+## 2026-12-25 (follow-up 9) — de-padding fix SHIPPED: prefill TTFT at dodoid parity (29.97 vs 30.07 s @34k), decode ~97% of dodoid
+
+Fix (commit `0b30222f94`), root cause from follow-up 8:
+- `amd/indexer.py`: `n_heads_padded` is now platform-aware — `n_heads` (4) on
+  gfx906, `max(32, next_pow2(...))` elsewhere (DeepGEMM asserts 32/64 heads;
+  AITER MFMA tiles). Mirrors dodoid's `_padded_indexer_num_heads` gating.
+- Decode paged kernel (`rocm_aiter_mla_sparse.py`): `NUM_HEADS >= 16` keeps
+  the `tl.dot` path unchanged; below 16 takes a per-head mul+reduce loop
+  (`tl.dot` requires every dim >= 16, which is what forced the padding).
+
+Standalone gates (production shapes, identical real-head data): prefill tiled
+kernel **bit-identical** (max|diff| 0.0, top-k overlap 1.0), 6.5x @34k
+(147.9 -> 22.7 ms/call); decode kernel max|diff| 1.5e-5, top-k(2048) overlap
+1.0000, 3.1x @34k (rows=8: 1.82 -> 0.59 ms/launch), near ctx-flat at rows=2.
+
+Engine validation (compiled comparison config, identical protocol to the
+follow-up 6/7 arms, clocks pinned, client-measured, 3 reps):
+
+| prompt | tiled baseline | **depad fix** | dodoid |
+|---|---|---|---|
+| 1,999 tok TTFT | 1.610 s | **1.565 s** | 1.569 s |
+| 7,959 tok TTFT | 7.082 s | **6.563 s** | 6.566 s |
+| 33,810 tok TTFT | 38.90 s | **29.97 s (-23%)** | 30.07 s |
+| 34k decode c=1 | 54.1-55.5 t/s | **63.9-65.7 t/s** | 66.8-67.0 t/s |
+
+Correctness: QA 4/4 semantic, needle 3/3 at 33,893-token depth, standalone
+kernel parity above. **Prefill gap closed at all lengths; decode at ~97% of
+dodoid (was 81%)** — remaining sliver ~1-2 t/s @34k.
+
+Boot hazards learned: (1) the phase timer must stay OFF in compiled boots —
+with it enabled, dynamo cannot trace `torch.cuda.is_current_stream_capturing()`
+inside fullgraph capture and the boot fails (docstring updated; eager-only
+tool by design); (2) after moving `phase_timer.py`, clear
+`~/.cache/vllm/torch_compile_cache` — stale AOT entries reference the old
+module path (recovers by recompiling, but costs boot time). (3) A c=4
+long-ctx decode probe with mixed windows OFF is polluted by prefill stagger
+(TTFTs 30-120 s across the 4 requests) — needs a staggered-start or
+all-decoding-window design; not yet re-measured.
+
+Open: README c=1/c=4 records (maxlen-8192 protocol, 2026-12-23) pre-date the
+fix; their v2 paged HIP logits kernel stays parked unless the residual
+decode sliver justifies it; 1024-token chunks untested.
+
+VERDICT: SHIPPED

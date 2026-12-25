@@ -827,7 +827,16 @@ for both: our `n_heads_padded = max(32, …)` puts 28 zero heads through the
 logits kernels (8× waste) where dodoid pads only for DeepGEMM (Hopper/
 Blackwell-only) and runs H=4 on gfx906. Fix designed (platform-aware padding
 + decode-kernel head-loop restructure), awaiting validation boot; v2 HIP
-kernel stays parked unless post-fix decode still gaps.**
+kernel stays parked unless post-fix decode still gaps.** **Update (follow-up 9,
+2026-12-25): de-padding fix SHIPPED (`0b30222f94`) — platform-aware
+`n_heads_padded` (gfx906 → 4) + decode-kernel per-head mul-reduce branch for
+NUM_HEADS<16. Standalone: prefill tiled kernel bit-identical, 6.5x @34k;
+decode kernel top-k overlap 1.0000, 3.1x @34k. Engine (same protocol as the
+A/B arms): TTFT 1.565/6.563/**29.97** s vs dodoid 1.569/6.566/30.07 —
+**prefill parity at all lengths**; decode @34k c=1 63.9-65.7 vs dodoid
+66.8-67.0 t/s (~97%, was 81%). QA 4/4, needle 3/3 @33.9k. Open: README
+c=1/c=4 records pre-date the fix; c=4 long-ctx decode re-measure needs a
+staggered-start probe design; v2 HIP kernel parked; 1024-token chunks.**
 
 ### LING-1 — Ling-3.0-tiny onboarding (L1–L5) · [#30](../../issues/30)
 

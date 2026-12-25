@@ -1,11 +1,15 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright Kevin Read <me@kevin-read.com>
-"""Env-gated CUDA-event phase timer for prefill attribution diagnostics.
+"""Env-gated CUDA-event phase timer for prefill/decode attribution diagnostics.
 
 Enabled with VLLM_GFX906_PHASE_TIMER=1 (default off, no steady-state cost).
 Records CUDA events around named phases and logs mean ms per call every
-FLUSH events. No-ops during CUDA-graph capture. Diagnostic only — use with
---enforce-eager so the Python phase markers actually execute per call.
+FLUSH events (VLLM_GFX906_PHASE_TIMER_FLUSH, default 400). No-ops during
+CUDA-graph capture. Eager-only diagnostic: use with --enforce-eager so the
+Python phase markers execute per call, and keep the timer OFF in compiled
+boots — with it enabled, dynamo cannot trace
+torch.cuda.is_current_stream_capturing() inside fullgraph capture and the
+boot fails (seen 2026-12-25).
 """
 import os
 
