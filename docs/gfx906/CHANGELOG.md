@@ -8,6 +8,17 @@ the date an investigation began. Since 2026-09-27 open work is tracked as
 GitHub issues on `KIntegrated/vllm-gfx906-mobydick`; `ROADMAP.md` is the ordered
 index, and closing an item means recording it here and deleting its roadmap line.
 
+## 2026-12-26 (upstream v0.36.0 FINAL merged — rc1..final: 4 commits, 0 conflicts)
+
+- **`gfx906/v0.36.0` updated from v0.36.0rc1 to the final v0.36.0 tag**
+  (`770a0d5eab`). The rc1..final delta is only **4 commits / 8 files**:
+  MiniMax-M3 vision-tower chunking bugfix (#77106, additive, model-specific —
+  NemoChonk unaffected), DeepEP Docker build-arg bump (#76844, venv-irrelevant),
+  and 2 CI/Build HF-mirror commits. **Zero conflicts; zero fork-touched files
+  in the delta; no csrc/ changes → no rebuild required.** Post-merge sweep
+  PASS; vision_tower import smoke OK. Devlog follow-up 11 +
+  archive pass 7 (live log 22.9→15.9 KB) recorded in the same session.
+
 ## 2026-12-20 (Mistral 5 ported onto 0.36; project-906 pull all-reduce ported and measured)
 
 - **Mistral 5 / NemoChonk ported onto the 0.36 line** (`a23aa2c26b`, `993eb97f2f`,
