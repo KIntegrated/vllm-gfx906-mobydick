@@ -286,3 +286,27 @@ no csrc/ changes → no rebuild required.
 
 VERDICT: SHIPPED
 
+## 2026-12-26 (follow-up 12) — Docker image built and pushed: unverbraucht/vllm-gfx906:0.36.0-rocm-7.14
+
+**VERDICT:** SHIPPED (4 tags pushed to docker.io/unverbraucht) · **GATE:**
+build rc=0 · all 4 tags verified in registry via `docker buildx imagetools
+inspect`.
+
+- Built from `gfx906/v0.36.0` @ `21a5dc65cd` (includes the v0.36.0 final
+  merge from follow-up 11) using the ML-gfx906/vllm-v2 build system.
+  New preset: `preset.0.36.0-rocm-7.14-kintegrated.sh`; requirements
+  pinset: `build-context/requirements/KIntegrated_vllm-gfx906-mobydick/
+  21a5dc65cd.txt` (transformers==5.18.0, matching the validated venv).
+- Base image: `mixa3607/pytorch-gfx906:v2.13.0-rocm-7.14`. Triton 3.8.0
+  stock upstream, FA 2.8.3 gfx906 fork @ `0ac8e77` (same pins as 0.32.1).
+- Build time ~65 min (rust 788s, triton ~1630s, FA 238s, vllm C++ ~580s,
+  final assembly ~55s). MAX_JOBS=4, peak RAM ~10GB of 32GB.
+- Tags pushed (all same image `ad0094b11008`, 11GB):
+  - `unverbraucht/vllm-gfx906:0.36.0-rocm-7.14` (clean version tag)
+  - `unverbraucht/vllm-gfx906:0.36.0-21a5dc65cd` (commit-pinned)
+  - `unverbraucht/vllm-gfx906:0.36.0-21a5dc65cd-rocm-7.14-kintegrated`
+  - `unverbraucht/vllm-gfx906:0.36.0-21a5dc65cd-rocm-7.14-kintegrated-1453aea`
+- ML-gfx906/vllm-v2 README.md updated with the new current line.
+
+VERDICT: SHIPPED
+
