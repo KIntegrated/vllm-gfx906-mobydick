@@ -220,6 +220,19 @@ TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, rocm_ops) {
       "Tensor! final_state, float scale) -> ()");
   rocm_ops.impl("rdna35_gdn_chunked", torch::kCUDA, &rdna35_gdn_chunked);
 #endif
+
+  // Dodoid port (7e9730acd5 + 700ce1e80a + bf4060f950): gfx906 paged MQA
+  // logits HIP kernel and 2048-bin radix top-k. Apache-2.0.
+  rocm_ops.def(
+      "fp8_paged_mqa_logits_gfx906_v2(Tensor q, Tensor kv_cache, Tensor weights, "
+      "Tensor context_lens, Tensor block_tables, Tensor! out, bool preshuffle) -> ()");
+  rocm_ops.impl("fp8_paged_mqa_logits_gfx906_v2", torch::kCUDA,
+                &fp8_paged_mqa_logits_gfx906_v2);
+  rocm_ops.def(
+      "top_k_per_row_2048_gfx906(Tensor logits, Tensor row_starts, Tensor row_ends, "
+      "Tensor! indices, int num_rows, int stride0, int stride1, int topk) -> ()");
+  rocm_ops.impl("top_k_per_row_2048_gfx906", torch::kCUDA,
+                &top_k_per_row_2048_gfx906);
 }
 
 // take_moe_m1_dispatch_path takes no tensors, so device dispatch has nothing

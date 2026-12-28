@@ -197,3 +197,15 @@ void rdna35_gdn_chunked(torch::Tensor& q, torch::Tensor& k, torch::Tensor& v,
                         std::optional<torch::Tensor> initial_state,
                         torch::Tensor& cu_seqlens, torch::Tensor& out,
                         torch::Tensor& final_state, double scale);
+
+// Dodoid port (7e9730acd5 + 700ce1e80a): gfx906 paged MQA logits HIP kernels
+// and 2048-bin radix top-k. Ported from DodoidOfficial/project-906 (Apache-2.0).
+void fp8_paged_mqa_logits_gfx906_v2(
+    torch::Tensor q, torch::Tensor kv_cache, torch::Tensor weights,
+    torch::Tensor context_lens, torch::Tensor block_tables,
+    torch::Tensor out, bool preshuffle);
+
+void top_k_per_row_2048_gfx906(
+    torch::Tensor logits, torch::Tensor row_starts, torch::Tensor row_ends,
+    torch::Tensor indices, int64_t num_rows, int64_t stride0, int64_t stride1,
+    int64_t topk);
