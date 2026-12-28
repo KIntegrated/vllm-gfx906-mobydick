@@ -310,3 +310,39 @@ inspect`.
 
 VERDICT: SHIPPED
 
+## 2026-12-28 (follow-up 13) — dodoid port survey: 3 of 5 targets already ported or shipped, 1 new port, 2 blocked
+
+**VERDICT:** SHIPPED (1 new port) · **GATE:** syntax check + content verification on all changed files.
+
+Dodoid fork (`/local/git/vllm-d906` @ `61a8baa77a`) is 240 commits ahead of
+our merge-base `72293803f1`. Surveyed the 5 highest-value targets:
+
+| # | Commit | Status |
+|---|--------|--------|
+| 1 | `aa97f26260` mixed-window livelock + PP phase balance | **Already ported** — `_mixed_window_prefill_stalled` at scheduler.py:106, call site at :2138, PP balance in `_gf_assign_phases` |
+| 2 | `dd18712e01` flat indexer K cache layout | **Ported this session** (commit `75d2e405b9`) — 4 files, +40/-3 |
+| 3 | `2ff1df9bf0` vision fp32 last block | **Already ported** — `_vision_out_dtype` at pixtral.py:702, SDPA fallback at mm_encoder_attention.py:924+, Transformer dtype cast at pixtral.py:1262 |
+| 4 | `bf4060f950` top-k 2048-bin radix decode (-6% step) | **Blocked** — needs `top_k_per_row_2048_gfx906` HIP kernel from prerequisite `7e9730acd5` (+3943 lines, 14 files) |
+| 5 | `700ce1e80a` block_size 1024 + strided pages (+75% KV) | **Blocked** — needs `csrc/rocm/mla_multitoken_gfx906.cu` from same prerequisite `7e9730acd5` |
+
+**Port 2 details** (`dd18712e01`, commit `75d2e405b9` on
+`gfx906/dodoid-ports-2026-12-28`): Mistral Large 5's fp8 indexer K cache is
+written FLAT (token-major), not 16x16 SHUFFLE like GLM/DeepSeek. The
+`block_size > 1` auto-default for preshuffle scrambles every indexer score
+above `dsa.topk=2048`. Fix: `MistralIndexerCache.indexer_cache_preshuffled =
+False` (both amd+nvidia indexer.py), `SparseAttnIndexer` reads it from
+k_cache (default True), `rocm_aiter_mla_sparse` forces
+`resolved_cache_layout="NORMAL"` when False (both prefill gather and decode
+paged logits paths). Not yet serving-validated — needs a boot + needle probe
+at >2048 context.
+
+**Blocker for ports 4+5**: prerequisite commit `7e9730acd5` ("gfx906: add
+M4/M5/M6 decode HIP kernels") adds 3 new HIP kernel files
+(`mla_multitoken_gfx906.cu` 1111 lines, `moe_m9_full_gfx906.cu` 1543 lines,
+`fp16_gemm_skinny_gfx906.cu` 713 lines) plus CMake/torch-binding/Python
+wiring — +3943 lines across 14 files. These register in `torch.ops._rocm_C`
+namespace which doesn't exist in our fork (our kernels use `torch.ops._C`).
+Porting this is a separate effort-sized task, not a simple cherry-pick.
+
+VERDICT: SHIPPED (port 2); ports 4+5 OPEN (blocked on `7e9730acd5` prerequisite)
+
