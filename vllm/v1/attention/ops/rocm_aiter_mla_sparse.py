@@ -902,6 +902,54 @@ def rocm_fp8_paged_mqa_logits(
     batch_size, next_n = q_fp8.shape[:2]
     block_size = kv_cache_fp8.shape[1]
 
+    # Dodoid port (7e9730acd5 + 700ce1e80a): native HIP paged MQA logits
+    # kernel for gfx906. Supports block_size 16..1024 (power of 2) and
+    # strided pages. Opt-in via VLLM_GFX906_PAGED_MQA_HIP=1 until serving
+    # A/B gates a default flip. Apache-2.0.
+    if (
+        _ON_GFX906
+        and os.environ.get("VLLM_GFX906_PAGED_MQA_HIP", "0") == "1"
+        and hasattr(torch.ops._rocm_C, "fp8_paged_mqa_logits_gfx906_v2")
+    ):
+        heads = q_fp8.shape[2]
+        dim = q_fp8.shape[3]
+        if (
+            dim == 128
+            and heads <= 64
+            and block_size in (16, 32, 64, 128, 256, 512, 1024)
+            and kv_cache_fp8.dim() == 4
+            and kv_cache_fp8.shape[3] == 132
+            and kv_cache_fp8.stride(3) == 1
+            and kv_cache_fp8.stride(1) == 132
+            and kv_cache_fp8.stride(0) >= block_size * 132
+            and (kv_cache_fp8.stride(0) % 4 == 0)
+            and ((kv_cache_fp8.data_ptr() & 3) == 0)
+        ):
+            preshuffle = cache_layout != "NORMAL"
+            out = torch.empty(
+                (batch_size * next_n, max_model_len),
+                dtype=torch.float32,
+                device=q_fp8.device,
+            )
+            logger.info_once(
+                "gfx906 paged indexer logits backend: HIP v2 "
+                "(fp8_paged_mqa_logits_gfx906_v2, block_size=%d, stride0=%d, "
+                "preshuffle=%s)",
+                block_size,
+                kv_cache_fp8.stride(0),
+                preshuffle,
+            )
+            torch.ops._rocm_C.fp8_paged_mqa_logits_gfx906_v2(
+                q_fp8.contiguous().view(torch.uint8),
+                kv_cache_fp8,
+                weights.reshape(-1, heads).contiguous(),
+                context_lens.reshape(-1).contiguous(),
+                block_tables.contiguous(),
+                out,
+                preshuffle,
+            )
+            return out
+
     # Block-flat (NORMAL) caches take the Triton path: C4A by ratio, others
     # by explicit cache_layout. Flash/DSv3.2 also skip insert but write SHUFFLE.
     # gfx906 takes it too: it has no fp8 matrix cores, so `tl.dot` on fp8 lowers
