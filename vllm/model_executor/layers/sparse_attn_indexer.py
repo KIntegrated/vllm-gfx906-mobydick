@@ -1415,6 +1415,15 @@ class SparseAttnIndexer(CustomOp):
         self.skip_topk_buffer_clear = skip_topk_buffer_clear
         self.use_fp4_cache = use_fp4_cache
         self.compress_ratio = compress_ratio
+        # Whether the indexer K cache is stored in the 16x16 SHUFFLE layout.
+        # Cache modules whose writer stores flat rows declare
+        # ``indexer_cache_preshuffled = False``; GLM's pool-compressed cache
+        # and DeepSeek's ``indexer_k_quant_and_cache_triton`` writer are
+        # preshuffled when block_size > 1, so the default stays True.
+        # Ported from DodoidOfficial/project-906 (Apache-2.0).
+        self.indexer_cache_preshuffled = bool(
+            getattr(k_cache, "indexer_cache_preshuffled", True)
+        )
         # Physical layout override for the insert/gather kernels ("NORMAL" =
         # block-flat), for caches whose layout cannot be inferred from the
         # tensor alone, e.g. a strided section view of a larger allocation.
@@ -1620,6 +1629,7 @@ class SparseAttnIndexer(CustomOp):
                 candidate_blocks=self.candidate_blocks,
                 candidate_block_size=self.candidate_block_size,
                 candidate_write=self.candidate_write,
+                indexer_cache_preshuffled=self.indexer_cache_preshuffled,
                 use_pcp=self.use_pcp,
                 pcp_shard_decode_requests=self.pcp_shard_decode_requests,
                 cache_layout=self.cache_layout,

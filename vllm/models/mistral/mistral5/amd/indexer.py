@@ -505,6 +505,15 @@ direct_register_custom_op(
 class MistralIndexerCache(nn.Module, AttentionLayerBase):
     """Index keys use 64-token self-addressed pages, not manager slots."""
 
+    #: The rows are written FLAT (token-major: ``token * 128 + dim``, scales in
+    #: a per-block tail) by ``_fp8_quant_and_cache_write``. Readers must not
+    #: assume the 16x16 SHUFFLE layout that GLM's kpool / DeepSeek's
+    #: ``indexer_k_quant_and_cache_triton`` writers produce -- that default is
+    #: derived from ``block_size > 1`` and is wrong for this model, which
+    #: scrambles the decode/prefill indexer scores above ``dsa.topk``.
+    #: Ported from DodoidOfficial/project-906 (Apache-2.0).
+    indexer_cache_preshuffled = False
+
     def __init__(
         self,
         *,
