@@ -1818,6 +1818,7 @@ def rocm_aiter_sparse_attn_indexer_fake(
     dcp_rank: int = 0,
     dcp_world_size: int = 1,
     cp_interleave: int = 1,
+    indexer_cache_preshuffled: bool = True,
 ) -> torch.Tensor:
     return topk_indices_buffer
 
@@ -1848,6 +1849,7 @@ def rocm_aiter_sparse_attn_indexer(
     dcp_rank: int = 0,
     dcp_world_size: int = 1,
     cp_interleave: int = 1,
+    indexer_cache_preshuffled: bool = True,
 ) -> torch.Tensor:
     from vllm._aiter_ops import rocm_aiter_ops
     from vllm.model_executor.layers.sparse_attn_indexer import (
@@ -1993,9 +1995,16 @@ def rocm_aiter_sparse_attn_indexer(
         )
 
     # C4A caches are block-flat by ratio; other block-flat callers pass
-    # cache_layout="NORMAL" explicitly. The rest keep the auto-selected layout.
+    # cache_layout="NORMAL" explicitly. Caches whose writer stores flat rows
+    # (indexer_cache_preshuffled=False, e.g. Mistral Large 5) also take NORMAL
+    # -- the block_size>1 auto-default assumes GLM/DeepSeek's 16x16 SHUFFLE
+    # layout and would scramble every indexer score above dsa.topk.
+    # Ported from DodoidOfficial/project-906 (Apache-2.0).
     resolved_cache_layout = cache_layout
-    if resolved_cache_layout is None and _indexer_k_is_c4a_block_flat(compress_ratio):
+    if resolved_cache_layout is None and (
+        not indexer_cache_preshuffled
+        or _indexer_k_is_c4a_block_flat(compress_ratio)
+    ):
         resolved_cache_layout = "NORMAL"
 
     if has_prefill:
@@ -2207,7 +2216,7 @@ def rocm_aiter_sparse_attn_indexer(
             decode_metadata.schedule_metadata,
             max_model_len=decode_max_model_len,
             compress_ratio=compress_ratio,
-            cache_layout=cache_layout,
+            cache_layout=resolved_cache_layout,
             dcp_world_size=dcp_world_size,
         )
         PHASES.end("idx_dlogits", t)
