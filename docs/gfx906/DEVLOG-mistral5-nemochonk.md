@@ -346,3 +346,40 @@ Porting this is a separate effort-sized task, not a simple cherry-pick.
 
 VERDICT: SHIPPED (port 2); ports 4+5 OPEN (blocked on `7e9730acd5` prerequisite)
 
+## 2026-12-28 (follow-up 14) — all 5 dodoid ports landed + 128k long-context test
+
+**VERDICT:** SHIPPED (ports) · **GATE:** build rc=0, op registration verified,
+top-k smoke test 100% set overlap, 128k serving test 4/4 needles.
+
+**Ports landed** (commits `8a7b3eede7`, `3082ead8c2`, `1e4aad2a1b`):
+- `7e9730acd5` prerequisite: `csrc/rocm/mla_multitoken_gfx906.cu` (1116 lines,
+  self-contained) with `top_k_per_row_2048_gfx906` +
+  `fp8_paged_mqa_logits_gfx906_v2` + `mla_sparse_paged_decode_gfx906_v2`.
+  Registered in `torch.ops._rocm_C`. Build OK.
+- `bf4060f950` top-k radix decode: wired into decode top-k path between AITER
+  and `_C` fallback. Guards: gfx906, topk=2048, fp32, stride(1)==1,
+  `VLLM_GFX906_TOPK_2048_HIP_DECODE=1` (default on). Smoke test: 100% top-k
+  set overlap vs torch reference.
+- `700ce1e80a` HIP paged MQA logits: opt-in branch in
+  `rocm_fp8_paged_mqa_logits` via `VLLM_GFX906_PAGED_MQA_HIP=1` (default off).
+  Supports block_size 16..1024 + strided pages.
+
+**128k long-context test** (production boot, 135,335-token prompt,
+`/local/tmp/probe_128k.py`, log `/local/tmp/boot_128k_test.log`):
+
+| Metric | Value |
+|---|---|
+| Cold TTFT @ 135k | **151.98s** (~890 tok/s) |
+| Decode rate | 54.09 tok/s (26.8ms span/step) |
+| Needle correctness | **4/4** at 135k ✓ |
+| Cached prefix TTFT | 6.46s (23x speedup) |
+
+**Prefill scaling is the bottleneck.** Per-chunk (2048-token) device span
+grows linearly with context: 224ms @ ~40k → 1540ms @ ~60k → 1743ms @ ~98k →
+2024ms @ ~143k. This is the attention + DSA indexer cost — each chunk attends
+to all prior tokens and the indexer scores all prior positions. The HIP
+kernels (`VLLM_GFX906_PAGED_MQA_HIP=1`) were NOT activated during this test
+(opt-in default off); an A/B with them enabled is the next step.
+
+VERDICT: SHIPPED (ports + 128k baseline recorded); HIP kernel A/B at 128k OPEN
+
