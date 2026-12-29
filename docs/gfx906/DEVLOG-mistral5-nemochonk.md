@@ -383,3 +383,45 @@ kernels (`VLLM_GFX906_PAGED_MQA_HIP=1`) were NOT activated during this test
 
 VERDICT: SHIPPED (ports + 128k baseline recorded); HIP kernel A/B at 128k OPEN
 
+## 2026-12-28 (follow-up 15) — HIP kernel A/B at 128k: decode +31%, early prefill -39..-59%, late prefill ~0%
+
+**VERDICT:** SHIPPED (A/B recorded) · **GATE:** serving wall-clock A/B at
+135k context, same protocol both arms (`/local/tmp/probe_128k.py`, boots
+`/local/tmp/boot_128k_test.log` baseline vs `/local/tmp/boot_128k_hip.log`
+HIP-enabled).
+
+| Metric | Baseline | HIP enabled | Delta |
+|---|---|---|---|
+| Cold TTFT @ 135k | 151.98s | 148.73s | -2.1% |
+| **Decode rate** | 54.09 tok/s | **70.82 tok/s** | **+30.9%** |
+| **Decode span** | 26.8ms | **18.1ms** | **-33%** |
+| Cached prefix TTFT | 6.46s | 3.33s | -48% |
+| Needle correctness | 4/4 | 4/4 | same |
+
+**Prefill chunk span A/B** (device time per 2048-token chunk):
+
+| Step | ~Context | Baseline | HIP | Delta |
+|---|---|---|---|---|
+| 1 | ~2k | 3258ms | 1344ms | **-59%** |
+| 20 | ~40k | 224ms | 137ms | **-39%** |
+| 31 | ~63k | ~1540ms | 1528ms | -1% |
+| 57 | ~117k | 1848ms | 1850ms | ~0% |
+| 72 | ~147k | 2024ms | 2036ms | +1% |
+
+**Finding:** the HIP paged MQA logits kernel (`fp8_paged_mqa_logits_gfx906_v2`)
+dramatically speeds up low-context prefill (where indexer logits computation
+dominates) but has **zero effect at high context** (where quadratic attention
+dominates). The top-k radix decode kernel (`top_k_per_row_2048_gfx906`) gives
+a consistent **-33% decode step** at all context lengths. TTFT at 135k is
+essentially unchanged (-2.1%) because late-chunk attention cost dominates.
+
+**Recommendation:** flip `VLLM_GFX906_TOPK_2048_HIP_DECODE=1` to default-on
+(already default). Keep `VLLM_GFX906_PAGED_MQA_HIP=1` opt-in — it helps short/
+medium context prefill but not the 128k+ case that motivated the test. The
+128k TTFT bottleneck is attention scaling, not indexer logits — addressing it
+needs a different lever (e.g. larger `max_num_batched_tokens`, FlashAttention
+prefill kernel, or sparse attention patterns).
+
+VERDICT: SHIPPED (A/B recorded; top-k radix default-on confirmed; HIP paged
+MQA stays opt-in; 128k TTFT root cause = attention scaling, not indexer)
+
